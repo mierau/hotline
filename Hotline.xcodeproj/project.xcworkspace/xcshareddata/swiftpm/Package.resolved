@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/mierau/netsocket",
       "state" : {
-        "revision" : "f9d268b541602ada82d7c7bba1b0992e26a752c2",
-        "version" : "0.1.0"
+        "revision" : "1a2f74aa80f1213d9b3404b95cdcf1c4c91acda9",
+        "version" : "0.2.0"
       }
     },
     {
