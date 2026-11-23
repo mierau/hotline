@@ -726,13 +726,9 @@ public actor HotlineClient {
   private func sendTransaction(_ transaction: HotlineTransaction, timeout: TimeInterval = 30.0) async throws -> HotlineTransaction {
     print("HotlineClient: => \(transaction.type) [\(transaction.id)]")
 
-    let transactionID = transaction.id
-
-    try await self.send(transaction)
-
     do {
       return try await Task.withTimeout(seconds: timeout) {
-        try await self.awaitReply(for: transactionID)
+        try await self.sendAndAwaitReply(transaction)
       }
     } catch is TaskTimeoutError {
       throw HotlineClientError.timeout
@@ -748,13 +744,29 @@ public actor HotlineClient {
     self.pendingTransactions[id] = continuation
   }
 
-  private func awaitReply(for transactionID: UInt32) async throws -> HotlineTransaction {
-    try await withTaskCancellationHandler {
+  /// Sends a transaction and waits for its reply, which is expected before the transaction goes
+  /// out. A reply that comes straight back, as from a server on this Mac, could otherwise arrive
+  /// while the send is finishing and be dropped as a reply to nothing, leaving the wait to time out.
+  private func sendAndAwaitReply(_ transaction: HotlineTransaction) async throws -> HotlineTransaction {
+    let transactionID = transaction.id
+    return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         self.storePendingTransaction(id: transactionID, continuation: continuation)
+        Task {
+          await self.sendExpectingReply(transaction)
+        }
       }
     } onCancel: { [weak self] in
       Task { await self?.failPendingTransaction(id: transactionID, error: HotlineClientError.timeout) }
+    }
+  }
+
+  /// Sends a transaction whose reply is already expected, and stops expecting it if the send fails.
+  private func sendExpectingReply(_ transaction: HotlineTransaction) async {
+    do {
+      try await self.send(transaction)
+    } catch {
+      self.failPendingTransaction(id: transaction.id, error: error)
     }
   }
 
