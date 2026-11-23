@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 struct GeneralSettingsView: View {
@@ -6,6 +7,7 @@ struct GeneralSettingsView: View {
 
     Form {
       Section {
+        OpenAtLoginToggle()
         Toggle("Show recent servers", isOn: $preferences.showRecentServers)
         // Themes are only on macOS 27 and later.
         if #available(macOS 27, *) {
@@ -68,6 +70,63 @@ struct GeneralSettingsView: View {
     }
     .formStyle(.grouped)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+  }
+}
+
+/// Opening Hotline at login, as macOS keeps it, in System Settings ▸ General ▸ Login Items, where
+/// it can be changed too, and where macOS may want it allowed first. A server that was on when
+/// Hotline quit comes back on with it.
+private struct OpenAtLoginToggle: View {
+  @State private var status = SMAppService.mainApp.status
+  @State private var problem: String?
+
+  var body: some View {
+    Toggle(isOn: Binding {
+      self.status == .enabled || self.status == .requiresApproval
+    } set: { opens in
+      self.open(atLogin: opens)
+    }) {
+      Text("Open at login")
+      if let problem = self.problem {
+        Text(problem)
+      }
+    }
+    .onAppear(perform: self.refresh)
+    // Login Items can be changed in System Settings while Hotline's open.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      self.refresh()
+    }
+    if self.status == .requiresApproval {
+      LabeledContent {
+        Button("Open Login Items…") {
+          SMAppService.openSystemSettingsLoginItems()
+        }
+      } label: {
+        Text("macOS is waiting for you to allow it.")
+      }
+    }
+  }
+
+  private func open(atLogin opens: Bool) {
+    let service = SMAppService.mainApp
+    self.problem = nil
+    do {
+      if opens, service.status != .enabled {
+        try service.register()
+      } else if !opens, service.status != .notRegistered {
+        try service.unregister()
+      }
+    } catch {
+      // Waiting to be allowed isn't a failure: the row under it says so.
+      if service.status != .requiresApproval {
+        self.problem = error.localizedDescription
+      }
+    }
+    self.refresh()
+  }
+
+  private func refresh() {
+    self.status = SMAppService.mainApp.status
   }
 }
 

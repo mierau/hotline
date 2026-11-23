@@ -1,0 +1,654 @@
+#if os(macOS)
+import Foundation
+import SQLite3
+
+/// Everything a server keeps that grows: accounts, bans, its activity, what's happened on it, and
+/// its statistics, how busy it's been.
+/// One SQLite file, written ahead (WAL), and moved forward a version at a time with
+/// `user_version`.
+public actor HotlineServerDatabase {
+  /// Its own queue, which SQLite's work waits on the disk in, apart from everyone else's.
+  nonisolated let queue = DispatchSerialQueue(label: "Hotline Server Database", qos: .utility)
+  public nonisolated var unownedExecutor: UnownedSerialExecutor {
+    self.queue.asUnownedSerialExecutor()
+  }
+
+  public enum Failure: Error, Equatable {
+    case sqlite(code: Int32, message: String)
+    /// There's already an account with that login.
+    case accountExists(String)
+    /// There's no account with that login.
+    case noSuchAccount(String)
+    /// It was moved on to a version a newer Hotline made, which this one doesn't know.
+    case newerVersion(Int32)
+  }
+
+  /// The version the tables are at, as `user_version`.
+  static let currentVersion: Int32 = 1
+
+  private var db: OpaquePointer?
+  private var statements: [String: OpaquePointer] = [:]
+  /// What's happened, waiting to be written, which `writeActivity()` writes.
+  nonisolated let activity: HotlineServerActivityLog
+  /// How busy it's been, counted and waiting to be written, which `writeStatistics()` writes.
+  nonisolated let statistics = HotlineServerCounter()
+
+  /// Opens the database at `url`, making it if needed, or one in memory when `url` is nil.
+  public init(url: URL?) throws {
+    var handle: OpaquePointer?
+    let path = url?.path(percentEncoded: false) ?? ":memory:"
+    if let url {
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK, let handle else {
+      let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "Couldn't open the database."
+      sqlite3_close(handle)
+      throw Failure.sqlite(code: SQLITE_CANTOPEN, message: message)
+    }
+    self.db = handle
+    do {
+      try Self.execute("PRAGMA journal_mode = WAL", on: handle)
+      try Self.execute("PRAGMA foreign_keys = ON", on: handle)
+      try Self.migrate(handle)
+      self.activity = HotlineServerActivityLog(after: try Self.select("SELECT MAX(id) FROM activity", on: handle) { $0.int64(0) }.first ?? 0)
+    } catch {
+      sqlite3_close(handle)
+      self.db = nil
+      throw error
+    }
+  }
+
+  deinit {
+    for statement in self.statements.values {
+      sqlite3_finalize(statement)
+    }
+    if let db = self.db {
+      sqlite3_close(db)
+    }
+  }
+
+  // MARK: - Accounts
+
+  public func accounts() throws -> [HotlineServerAccount] {
+    try self.rows("SELECT login, name, access, password_salt, password_hash, password_iterations FROM accounts ORDER BY name COLLATE NOCASE, login_key") { row in
+      Self.account(from: row)
+    }
+  }
+
+  /// The account whose login is `login`, however it's typed, as `HotlineServerAccount.key(for:)`
+  /// has it.
+  public func account(login: String) throws -> HotlineServerAccount? {
+    try self.rows("SELECT login, name, access, password_salt, password_hash, password_iterations FROM accounts WHERE login_key = ?1", [.text(HotlineServerAccount.key(for: login))]) { row in
+      Self.account(from: row)
+    }.first
+  }
+
+  public func countAccounts() throws -> Int {
+    try self.rows("SELECT COUNT(*) FROM accounts") { $0.int(0) }.first ?? 0
+  }
+
+  /// Adds an account, or throws `accountExists` if its login is taken, however it's typed.
+  public func insert(_ account: HotlineServerAccount) throws {
+    guard try self.account(login: account.login) == nil else {
+      throw Failure.accountExists(account.login)
+    }
+    try self.run("INSERT INTO accounts (login_key, login, name, access, password_salt, password_hash, password_iterations, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 Self.values(for: account) + [.double(Date.now.timeIntervalSince1970)])
+  }
+
+  /// Saves changes to the account that had `login`, which can include a new login, as long as no
+  /// other account has it.
+  public func update(_ account: HotlineServerAccount, login: String) throws {
+    guard try self.account(login: login) != nil else {
+      throw Failure.noSuchAccount(login)
+    }
+    if account.id != HotlineServerAccount.key(for: login), try self.account(login: account.login) != nil {
+      throw Failure.accountExists(account.login)
+    }
+    try self.run("UPDATE accounts SET login_key = ?1, login = ?2, name = ?3, access = ?4, password_salt = ?5, password_hash = ?6, password_iterations = ?7 WHERE login_key = ?8",
+                 Self.values(for: account) + [.text(HotlineServerAccount.key(for: login))])
+  }
+
+  public func deleteAccount(login: String) throws {
+    guard try self.account(login: login) != nil else {
+      throw Failure.noSuchAccount(login)
+    }
+    try self.run("DELETE FROM accounts WHERE login_key = ?1", [.text(HotlineServerAccount.key(for: login))])
+  }
+
+  private static func values(for account: HotlineServerAccount) -> [Value] {
+    [
+      .text(account.id),
+      .text(account.login),
+      .text(account.name),
+      .integer(Int64(bitPattern: account.access.rawValue)),
+      account.password.map { .blob($0.salt) } ?? .null,
+      account.password.map { .blob($0.hash) } ?? .null,
+      account.password.map { .integer(Int64($0.iterations)) } ?? .null,
+    ]
+  }
+
+  private static func account(from row: Row) -> HotlineServerAccount {
+    var password: HotlineServerPassword?
+    if let salt = row.blob(3), let hash = row.blob(4) {
+      password = HotlineServerPassword(salt: salt, hash: hash, iterations: row.int(5))
+    }
+    return HotlineServerAccount(
+      login: row.text(0) ?? "",
+      name: row.text(1) ?? "",
+      access: HotlineUserAccessOptions(rawValue: UInt64(bitPattern: row.int64(2))),
+      password: password
+    )
+  }
+
+  // MARK: - Bans
+
+  public func bans() throws -> [HotlineServerBan] {
+    try self.rows("SELECT id, address, name, login, created, expires FROM bans ORDER BY created DESC") { row in
+      HotlineServerBan(
+        id: row.int64(0),
+        address: row.text(1) ?? "",
+        name: row.text(2),
+        login: row.text(3),
+        created: Date(timeIntervalSince1970: row.double(4)),
+        expires: row.optionalDouble(5).map(Date.init(timeIntervalSince1970:))
+      )
+    }
+  }
+
+  /// Saves a ban, and gives it back with its id.
+  @discardableResult
+  public func add(_ ban: HotlineServerBan) throws -> HotlineServerBan {
+    try self.run("INSERT INTO bans (address, name, login, created, expires) VALUES (?1, ?2, ?3, ?4, ?5)", [
+      .text(ban.address),
+      ban.name.map(Value.text) ?? .null,
+      ban.login.map(Value.text) ?? .null,
+      .double(ban.created.timeIntervalSince1970),
+      ban.expires.map { .double($0.timeIntervalSince1970) } ?? .null,
+    ])
+    var saved = ban
+    saved.id = sqlite3_last_insert_rowid(self.db)
+    return saved
+  }
+
+  public func removeBan(id: Int64) throws {
+    try self.run("DELETE FROM bans WHERE id = ?1", [.integer(id)])
+  }
+
+  // MARK: - Copies
+
+  /// Puts what was read from another database into this one, which should be new, all at once.
+  public func insert(_ contents: Contents) throws {
+    try self.transaction {
+      for account in contents.accounts where try self.account(login: account.login) == nil {
+        try self.insert(account)
+      }
+      for ban in contents.bans {
+        try self.add(ban)
+      }
+      for entry in contents.activity {
+        try self.write(entry)
+      }
+      for (hour, counts) in contents.statistics {
+        try self.add(counts, to: hour)
+      }
+    }
+    if let last = contents.activity.map(\.id).max() {
+      self.activity.advance(past: last)
+    }
+  }
+
+  /// Runs `work` in one transaction: all of it's kept, or none of it if it throws.
+  func transaction(_ work: () throws -> Void) throws {
+    guard let db = self.db else {
+      return
+    }
+    try Self.execute("BEGIN IMMEDIATE", on: db)
+    do {
+      try work()
+      try Self.execute("COMMIT", on: db)
+    } catch {
+      try? Self.execute("ROLLBACK", on: db)
+      throw error
+    }
+  }
+
+  /// Closes it, after which it can't be used, so its file can be moved.
+  public func close() {
+    for statement in self.statements.values {
+      sqlite3_finalize(statement)
+    }
+    self.statements.removeAll()
+    sqlite3_close(self.db)
+    self.db = nil
+  }
+
+  /// Writes a consistent copy of the whole database to `url`, which mustn't exist yet.
+  public func copy(to url: URL) throws {
+    guard let db = self.db else {
+      return
+    }
+    let path = url.path(percentEncoded: false).replacingOccurrences(of: "'", with: "''")
+    try Self.execute("VACUUM INTO '\(path)'", on: db)
+  }
+
+  // MARK: - Statements
+
+  enum Value {
+    case null
+    case integer(Int64)
+    case double(Double)
+    case text(String)
+    case blob(Data)
+  }
+
+  /// A row being read, by column.
+  struct Row {
+    let statement: OpaquePointer
+
+    func isNull(_ column: Int32) -> Bool {
+      sqlite3_column_type(self.statement, column) == SQLITE_NULL
+    }
+
+    func int(_ column: Int32) -> Int {
+      Int(sqlite3_column_int64(self.statement, column))
+    }
+
+    func int64(_ column: Int32) -> Int64 {
+      sqlite3_column_int64(self.statement, column)
+    }
+
+    func optionalInt64(_ column: Int32) -> Int64? {
+      self.isNull(column) ? nil : self.int64(column)
+    }
+
+    func double(_ column: Int32) -> Double {
+      sqlite3_column_double(self.statement, column)
+    }
+
+    func optionalDouble(_ column: Int32) -> Double? {
+      self.isNull(column) ? nil : self.double(column)
+    }
+
+    func text(_ column: Int32) -> String? {
+      guard let text = sqlite3_column_text(self.statement, column) else {
+        return nil
+      }
+      return String(cString: text)
+    }
+
+    func blob(_ column: Int32) -> Data? {
+      guard !self.isNull(column) else {
+        return nil
+      }
+      let count = Int(sqlite3_column_bytes(self.statement, column))
+      guard count > 0, let bytes = sqlite3_column_blob(self.statement, column) else {
+        return Data()
+      }
+      return Data(bytes: bytes, count: count)
+    }
+  }
+
+  private func prepared(_ sql: String) throws -> OpaquePointer {
+    if let statement = self.statements[sql] {
+      sqlite3_reset(statement)
+      sqlite3_clear_bindings(statement)
+      return statement
+    }
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(self.db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+      throw self.failure()
+    }
+    self.statements[sql] = statement
+    return statement
+  }
+
+  private func bind(_ values: [Value], to statement: OpaquePointer) throws {
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    for (index, value) in values.enumerated() {
+      let position = Int32(index + 1)
+      let result: Int32
+      switch value {
+      case .null:
+        result = sqlite3_bind_null(statement, position)
+      case .integer(let integer):
+        result = sqlite3_bind_int64(statement, position, integer)
+      case .double(let double):
+        result = sqlite3_bind_double(statement, position, double)
+      case .text(let text):
+        result = sqlite3_bind_text(statement, position, text, -1, transient)
+      case .blob(let data):
+        result = data.withUnsafeBytes { bytes in
+          sqlite3_bind_blob(statement, position, bytes.baseAddress, Int32(bytes.count), transient)
+        }
+      }
+      guard result == SQLITE_OK else {
+        throw self.failure()
+      }
+    }
+  }
+
+  func run(_ sql: String, _ values: [Value] = []) throws {
+    let statement = try self.prepared(sql)
+    defer { sqlite3_reset(statement) }
+    try self.bind(values, to: statement)
+    guard sqlite3_step(statement) == SQLITE_DONE else {
+      throw self.failure()
+    }
+  }
+
+  func rows<T>(_ sql: String, _ values: [Value] = [], _ read: (Row) -> T) throws -> [T] {
+    let statement = try self.prepared(sql)
+    defer { sqlite3_reset(statement) }
+    try self.bind(values, to: statement)
+    var results: [T] = []
+    while true {
+      let step = sqlite3_step(statement)
+      if step == SQLITE_ROW {
+        results.append(read(Row(statement: statement)))
+      } else if step == SQLITE_DONE {
+        return results
+      } else {
+        throw self.failure()
+      }
+    }
+  }
+
+  private func failure() -> Failure {
+    Failure.sqlite(code: sqlite3_errcode(self.db), message: String(cString: sqlite3_errmsg(self.db)))
+  }
+
+  private static func execute(_ sql: String, on db: OpaquePointer) throws {
+    var message: UnsafeMutablePointer<CChar>?
+    guard sqlite3_exec(db, sql, nil, nil, &message) == SQLITE_OK else {
+      let text = message.map { String(cString: $0) } ?? "SQLite failed."
+      sqlite3_free(message)
+      throw Failure.sqlite(code: sqlite3_errcode(db), message: text)
+    }
+  }
+
+  // MARK: - Versions
+
+  /// Brings the tables up to `currentVersion`, a version at a time, each in one transaction. One
+  /// that a newer Hotline's moved on further is left alone, rather than used as if it were this
+  /// version, which could lose what the newer one keeps.
+  private static func migrate(_ db: OpaquePointer) throws {
+    var statement: OpaquePointer?
+    var version: Int32 = 0
+    if sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &statement, nil) == SQLITE_OK, sqlite3_step(statement) == SQLITE_ROW {
+      version = sqlite3_column_int(statement, 0)
+    }
+    sqlite3_finalize(statement)
+    guard version <= Self.currentVersion else {
+      throw Failure.newerVersion(version)
+    }
+
+    while version < Self.currentVersion {
+      let next = version + 1
+      try execute("BEGIN IMMEDIATE", on: db)
+      do {
+        try execute(Self.migrations[Int(next)], on: db)
+        try execute("PRAGMA user_version = \(next)", on: db)
+        try execute("COMMIT", on: db)
+      } catch {
+        try? execute("ROLLBACK", on: db)
+        throw error
+      }
+      version = next
+    }
+  }
+
+  /// What each version adds, by version number. Earlier entries never change once released.
+  private static let migrations: [String] = [
+    "",
+    """
+    CREATE TABLE accounts (
+      login_key TEXT PRIMARY KEY,
+      login TEXT NOT NULL,
+      name TEXT NOT NULL,
+      access INTEGER NOT NULL,
+      password_salt BLOB,
+      password_hash BLOB,
+      password_iterations INTEGER,
+      created REAL NOT NULL
+    );
+    CREATE TABLE bans (
+      id INTEGER PRIMARY KEY,
+      address TEXT NOT NULL,
+      name TEXT,
+      login TEXT,
+      created REAL NOT NULL,
+      expires REAL
+    );
+    CREATE INDEX bans_by_address ON bans(address);
+    CREATE TABLE activity (
+      id INTEGER PRIMARY KEY,
+      kind TEXT NOT NULL,
+      visitor TEXT,
+      started REAL NOT NULL,
+      ended REAL,
+      name TEXT,
+      icon INTEGER,
+      login TEXT,
+      address TEXT,
+      detail TEXT,
+      count INTEGER NOT NULL DEFAULT 1,
+      actor TEXT,
+      actor_name TEXT,
+      client INTEGER,
+      secure INTEGER
+    );
+    CREATE INDEX activity_by_time ON activity(started);
+    CREATE INDEX activity_by_visitor ON activity(visitor, started);
+    CREATE INDEX activity_by_actor ON activity(actor, started) WHERE actor IS NOT NULL;
+    CREATE TABLE statistics (
+      hour INTEGER PRIMARY KEY,
+      visits INTEGER NOT NULL DEFAULT 0,
+      chat_messages INTEGER NOT NULL DEFAULT 0,
+      private_messages INTEGER NOT NULL DEFAULT 0,
+      downloads INTEGER NOT NULL DEFAULT 0,
+      uploads INTEGER NOT NULL DEFAULT 0,
+      bytes_sent INTEGER NOT NULL DEFAULT 0,
+      bytes_received INTEGER NOT NULL DEFAULT 0
+    );
+    """,
+  ]
+}
+
+// MARK: - From Elsewhere
+
+extension HotlineServerDatabase {
+  /// What's read from a database from somewhere else, ready to go into a new one.
+  public struct Contents: Sendable {
+    public var accounts: [HotlineServerAccount] = []
+    public var bans: [HotlineServerBan] = []
+    public var activity: [HotlineServerActivity] = []
+    /// How busy it was, by the hour, as hours since 1970.
+    public var statistics: [Int64: HotlineServerStatistics] = [:]
+  }
+
+  /// Reads a database that came from somewhere else, as an imported server's, trusting nothing
+  /// about it. It's opened only to read, with nothing in it allowed to run, and only so much time
+  /// to answer. Only the columns a server has are read, from tables, not anything posing as one,
+  /// and no more rows than a server keeps, each as a server would have made it.
+  public static func readUntrusted(_ url: URL, within timeout: Duration = .seconds(30)) throws -> Contents {
+    var handle: OpaquePointer?
+    guard sqlite3_open_v2(url.path(percentEncoded: false), &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let db = handle else {
+      sqlite3_close(handle)
+      throw Failure.sqlite(code: SQLITE_CANTOPEN, message: "That isn't a server's database.")
+    }
+    defer { sqlite3_close(db) }
+
+    // Nothing in it runs, nothing it holds is huge, and nothing takes longer than `timeout`.
+    try Self.execute("PRAGMA trusted_schema = OFF", on: db)
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024 * 1024)
+    let deadline = Deadline(ContinuousClock.now + timeout)
+    sqlite3_progress_handler(db, 10_000, { context in
+      guard let context else {
+        return 0
+      }
+      return ContinuousClock.now >= Unmanaged<Deadline>.fromOpaque(context).takeUnretainedValue().end ? 1 : 0
+    }, Unmanaged.passUnretained(deadline).toOpaque())
+
+    return try withExtendedLifetime(deadline) {
+      guard try Self.select("PRAGMA quick_check", on: db, { $0.text(0) }).first == "ok" else {
+        throw Failure.sqlite(code: SQLITE_CORRUPT, message: "That server's database is damaged.")
+      }
+      let version = try Self.select("PRAGMA user_version", on: db, { $0.int(0) }).first ?? 0
+      guard version <= Int(Self.currentVersion) else {
+        throw Failure.sqlite(code: SQLITE_CANTOPEN, message: "That server was made by a newer Hotline.")
+      }
+      let tables = Set(try Self.select("SELECT name FROM sqlite_master WHERE type = 'table'", on: db, { $0.text(0) }).compactMap { $0 })
+
+      var contents = Contents()
+      var keys = Set<String>()
+      if tables.contains("accounts") {
+        let accounts = try Self.select("SELECT login, name, access, password_salt, password_hash, password_iterations FROM accounts LIMIT \(HotlineServer.maxAccounts)", on: db) { row in
+          Self.untrustedAccount(from: row)
+        }
+        for account in accounts.compactMap({ $0 }) where keys.insert(account.id).inserted {
+          contents.accounts.append(account)
+        }
+      }
+      if tables.contains("bans") {
+        contents.bans = try Self.select("SELECT address, name, login, created, expires FROM bans ORDER BY created DESC LIMIT 10000", on: db) { row in
+          let address = HotlineServerText.name(row.text(0) ?? "")
+          guard !address.isEmpty, address.count <= 64 else {
+            return nil
+          }
+          return HotlineServerBan(
+            address: address,
+            name: row.text(1).map { HotlineServerText.name($0) },
+            login: row.text(2).map { HotlineServerText.name($0) },
+            created: Self.date(row.double(3)) ?? .now,
+            expires: row.optionalDouble(4).flatMap(Self.date)
+          )
+        }.compactMap { $0 }
+      }
+      if tables.contains("activity") {
+        let kept = HotlineServer.activityKept.chat + HotlineServer.activityKept.other
+        contents.activity = try Self.select("SELECT \(Self.activityColumns) FROM activity ORDER BY id DESC LIMIT \(kept)", on: db) { row in
+          Self.untrustedActivity(from: row)
+        }.compactMap { $0 }.reversed()
+      }
+      if tables.contains("statistics") {
+        // Hours from 1970 to well past now, no more than are kept.
+        let hours = Int64(HotlineServerDatabase.statisticsKept / 3_600)
+        let rows = try Self.select("SELECT \(Self.statisticsColumns) FROM statistics WHERE hour BETWEEN 0 AND 10000000 ORDER BY hour DESC LIMIT \(hours)", on: db) { row in
+          (row.int64(0), Self.statistics(from: row))
+        }
+        contents.statistics = Dictionary(rows, uniquingKeysWith: +)
+      }
+      return contents
+    }
+  }
+
+  /// An account as a server would have made it, from a row of one that came from elsewhere, or
+  /// nil for one no server could have. A password that isn't one a server makes is kept as it is,
+  /// so it can't be logged in with, rather than left out, which would leave the account open.
+  private static func untrustedAccount(from row: Row) -> HotlineServerAccount? {
+    let login = HotlineServerText.name(row.text(0) ?? "")
+    guard !login.isEmpty else {
+      return nil
+    }
+    var password: HotlineServerPassword?
+    if !row.isNull(3) || !row.isNull(4) {
+      password = HotlineServerPassword(salt: row.blob(3) ?? Data(), hash: row.blob(4) ?? Data(), iterations: row.int(5))
+    }
+    let name = HotlineServerText.name(row.text(1) ?? "")
+    return HotlineServerAccount(
+      login: login,
+      name: name.isEmpty ? login : name,
+      access: HotlineServer.access(UInt64(bitPattern: row.int64(2))),
+      password: password
+    )
+  }
+
+  /// An entry of activity as a server would have made it, from a row of one that came from
+  /// elsewhere, or nil for one no server could have.
+  private static func untrustedActivity(from row: Row) -> HotlineServerActivity? {
+    guard let kind = HotlineServerActivity.Kind(rawValue: row.text(1) ?? ""), let started = Self.date(row.double(3)), row.int64(0) > 0 else {
+      return nil
+    }
+    func visitor(_ column: Int32) -> HotlineServerVisitor.ID? {
+      row.text(column).flatMap { HotlineServerVisitor.isWellFormed($0) ? HotlineServerText.name($0, limit: (characters: 300, bytes: 300)) : nil }
+    }
+    func number(_ column: Int32, in range: ClosedRange<Int64>) -> Int64? {
+      row.optionalInt64(column).map { range.clamp($0) }
+    }
+    let detailLimit = HotlineServerActivity.maxDetailBytes
+    return HotlineServerActivity(
+      id: row.int64(0),
+      kind: kind,
+      visitor: visitor(2),
+      started: started,
+      ended: row.optionalDouble(4).flatMap(Self.date),
+      name: row.text(5).map { HotlineServerText.name($0) },
+      iconID: number(6, in: 0...Int64(UInt16.max)).map(UInt16.init),
+      login: row.text(7).map { HotlineServerText.name($0) },
+      address: row.text(8).map { HotlineServerText.name($0) },
+      detail: row.text(9).map { HotlineServerText.fitting(HotlineServerText.text($0, limit: detailLimit * 2), characters: detailLimit, bytes: detailLimit) },
+      count: Int(number(10, in: 1...Int64(Int32.max)) ?? 1),
+      actor: visitor(11),
+      actorName: row.text(12).map { HotlineServerText.name($0) },
+      clientVersion: number(13, in: 0...Int64(UInt16.max)).map(Int.init),
+      isSecure: row.optionalInt64(14).map { $0 != 0 }
+    )
+  }
+
+  /// A date from a database from elsewhere, if it's one.
+  private static func date(_ seconds: Double) -> Date? {
+    seconds.isFinite && abs(seconds) < 1e11 ? Date(timeIntervalSince1970: seconds) : nil
+  }
+
+  static func select<T>(_ sql: String, on db: OpaquePointer, _ read: (Row) -> T) throws -> [T] {
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+      sqlite3_finalize(statement)
+      throw Failure.sqlite(code: sqlite3_errcode(db), message: "That isn't a server's database.")
+    }
+    defer { sqlite3_finalize(statement) }
+    var results: [T] = []
+    while true {
+      switch sqlite3_step(statement) {
+      case SQLITE_ROW:
+        results.append(read(Row(statement: statement)))
+      case SQLITE_DONE:
+        return results
+      default:
+        throw Failure.sqlite(code: sqlite3_errcode(db), message: String(cString: sqlite3_errmsg(db)))
+      }
+    }
+  }
+
+  private final class Deadline {
+    let end: ContinuousClock.Instant
+
+    init(_ end: ContinuousClock.Instant) {
+      self.end = end
+    }
+  }
+}
+
+/// Someone kept off a server, by the address they connected from.
+public struct HotlineServerBan: Sendable, Equatable, Identifiable {
+  public var id: Int64 = 0
+  public var address: String
+  /// Who it was, when they were banned while connected.
+  public var name: String?
+  public var login: String?
+  public var created: Date = .now
+  /// When it ends, or nil for never.
+  public var expires: Date?
+
+  public init(id: Int64 = 0, address: String, name: String? = nil, login: String? = nil, created: Date = .now, expires: Date? = nil) {
+    self.id = id
+    self.address = address
+    self.name = name
+    self.login = login
+    self.created = created
+    self.expires = expires
+  }
+}
+#endif

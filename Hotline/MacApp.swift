@@ -68,6 +68,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     // hour from an address that isn't signed in, which the About box's contributors need too.
     if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
       AppUpdate.shared.start()
+      // Your server, if Hotline opened at login to start it, or it was running when Hotline quit,
+      // but never for tests, which would open a real one in your folder each run.
+      ServerHost.shared.startAtLaunch()
     }
   }
   
@@ -354,6 +357,10 @@ struct Application: App {
     .defaultPosition(.topTrailing)
     .keyboardShortcut(.init("T"), modifiers: [.shift, .command])
         
+    // MARK: Your Server's Activity Window and Menu Bar Item
+    HostActivityWindow()
+    HostMenuBarExtra()
+
     // MARK: Text Preview Window
     WindowGroup(id: "preview-text", for: PreviewFileInfo.self) { $info in
       FilePreviewTextView(info: $info)

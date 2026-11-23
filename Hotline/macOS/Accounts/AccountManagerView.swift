@@ -3,7 +3,8 @@ import SwiftUI
 let DEFAULT_ACCOUNT_NAME = "Untitled Account"
 
 struct AccountManagerView: View {
-  @Environment(HotlineState.self) private var model: HotlineState
+  /// Where the accounts are: a server over the network, or the one this Mac hosts.
+  @Environment(\.accountManager) private var manager
   @Environment(\.dismiss) private var dismiss
   
   @State private var accounts: [HotlineAccount] = []
@@ -53,7 +54,10 @@ struct AccountManagerView: View {
     .task {
       if self.loading {
         do {
-          self.accounts = try await self.model.getAccounts()
+          guard let manager = self.manager else {
+            throw HotlineClientError.notConnected
+          }
+          self.accounts = try await manager.getAccounts()
         }
         catch {
           self.dismiss()
@@ -199,7 +203,7 @@ struct AccountManagerView: View {
           
           if account.persisted {
             do {
-              try await self.model.deleteUser(login: account.login)
+              try await self.manager?.deleteUser(login: account.login)
             }
             catch {
               // The server didn't delete it, so it stays.
@@ -225,7 +229,7 @@ struct AccountManagerView: View {
         self.accountToEdit = nil
       }
       .id(account.id)
-      .environment(self.model)
+      .environment(\.accountManager, self.manager)
       .frame(width: 480)
       .frame(minHeight: 300, idealHeight: 400)
       .presentationSizing(.fitted)
@@ -236,7 +240,7 @@ struct AccountManagerView: View {
         self.accounts.sort { $0.name < $1.name }
         self.selection = newAccount
       }
-      .environment(self.model)
+      .environment(\.accountManager, self.manager)
       .frame(width: 480)
       .frame(minHeight: 300, idealHeight: 400)
       .presentationSizing(.fitted)
@@ -306,4 +310,26 @@ private extension View {
   func accountHeaderJoined() -> some View {
     self.glassEffect(.regular, in: .capsule)
   }
+}
+
+// MARK: - Where Accounts Are Managed
+
+/// Where the account screens manage accounts: a server over the network, through the client's
+/// admin requests, or the server this Mac hosts, directly.
+@MainActor
+protocol AccountManaging: AnyObject {
+  /// What whoever's managing them can do, or nil before it's known.
+  var access: HotlineUserAccessOptions? { get }
+  func getAccounts() async throws -> [HotlineAccount]
+  func createUser(name: String, login: String, password: String?, access: UInt64) async throws
+  /// - Parameter password: Nil to leave it as it is, empty to remove it, or a new one.
+  func setUser(name: String, login: String, newLogin: String?, password: String?, access: UInt64) async throws
+  func deleteUser(login: String) async throws
+}
+
+extension HotlineState: AccountManaging {}
+
+extension EnvironmentValues {
+  /// Where the account screens manage accounts.
+  @Entry var accountManager: (any AccountManaging)? = nil
 }

@@ -44,7 +44,7 @@ class HotlineTrackerClient {
   ///   - port: Tracker port (default: 5498)
   /// - Returns: AsyncThrowingStream of servers as they arrive from the tracker
   /// - Throws: Network or protocol errors
-  func fetchServers(address: String, port: Int) -> AsyncThrowingStream<HotlineServer, Error> {
+  func fetchServers(address: String, port: Int) -> AsyncThrowingStream<HotlineTrackerListing, Error> {
     return AsyncThrowingStream { continuation in
       let task = Task {
         await self.fetchServersInternal(address: address, port: port, continuation: continuation)
@@ -56,7 +56,7 @@ class HotlineTrackerClient {
     }
   }
   
-  private func fetchServersInternal(address: String, port: Int, continuation: AsyncThrowingStream<HotlineServer, Error>.Continuation) async {
+  private func fetchServersInternal(address: String, port: Int, continuation: AsyncThrowingStream<HotlineTrackerListing, Error>.Continuation) async {
     do {
       try await Task.withTimeout(seconds: 30) {
         try await self.doFetch(address: address, port: port, continuation: continuation)
@@ -67,7 +67,7 @@ class HotlineTrackerClient {
     }
   }
   
-  private func doFetch(address: String, port: Int, continuation: AsyncThrowingStream<HotlineServer, Error>.Continuation) async throws {
+  private func doFetch(address: String, port: Int, continuation: AsyncThrowingStream<HotlineTrackerListing, Error>.Continuation) async throws {
     // Connect to tracker (plaintext, no TLS), on a port there is, as a bookmark could say any.
     guard let trackerPort = UInt16(exactly: port), trackerPort > 0 else {
       throw HotlineClientError.invalidPort(port)
@@ -128,7 +128,7 @@ class HotlineTrackerClient {
       for _ in 0..<Int(serverCount2) {
         do {
           // Decode server entry directly from socket stream
-          let server = try await socket.receive(HotlineServer.self)
+          let server = try await socket.receive(HotlineTrackerListing.self)
           
           batchEntriesParsed += 1
           totalEntriesParsed += 1

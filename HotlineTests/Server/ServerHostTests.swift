@@ -1,0 +1,264 @@
+import Foundation
+import Network
+import NetSocket
+import Testing
+import UniformTypeIdentifiers
+@testable import Hotline
+
+/// The server as the app hosts it: started and stopped from Settings, saving what's set, managing
+/// accounts through the account screens, and moved from Mac to Mac.
+@MainActor
+@Suite(.serialized, .timeLimit(.minutes(1)))
+struct ServerHostTests {
+  @Test func itStartsStopsAndShowsWhosOn() async throws {
+    try await withHost { host in
+      await host.start()
+      #expect(host.state == .running)
+      #expect(host.problem == nil)
+      #expect(host.certificate != nil)
+
+      let client = try await self.connect(to: host, name: "Ada")
+      #expect(await eventually { @MainActor in host.people.map(\.name) == ["Ada"] ? true : nil } == true)
+
+      await host.stop()
+      #expect(host.state == .stopped)
+      #expect(host.people.isEmpty)
+      #expect(await client.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "The server is shutting down.")
+    }
+  }
+
+  @Test func howItListensOnlyChangesWhileItsStopped() async throws {
+    try await withHost { host in
+      let port = host.configuration.port
+      #expect(host.canChangeListening)
+      await host.start()
+      #expect(!host.canChangeListening)
+      host.update {
+        $0.port = port + 10
+        $0.encryption.isRequired = true
+        $0.name = "Still Changes"
+      }
+      // What can change while it runs does, and how it listens waits.
+      #expect(host.configuration.port == port)
+      #expect(host.configuration.encryption.isRequired == false)
+      #expect(host.configuration.name == "Still Changes")
+      #expect(host.status.port == port)
+
+      await host.stop()
+      host.update { $0.port = port + 10 }
+      #expect(host.configuration.port == port + 10)
+    }
+  }
+
+  @Test func whatsSetIsSavedAndReadBack() async throws {
+    try await withHost { host in
+      host.update {
+        $0.name = "The Rusty Modem"
+        $0.trackers = [.init(host: "hltracker.com")]
+      }
+      let again = ServerHost(folder: host.folder, keychainLabel: "unused", affectsThisMac: false)
+      #expect(again.configuration.name == "The Rusty Modem")
+      #expect(again.configuration.trackers.map(\.host) == ["hltracker.com"])
+    }
+  }
+
+  @Test func aPortInUseIsExplained() async throws {
+    let blocker = try await NetSocket.listen(interface: .loopback)
+    defer { Task { await blocker.stop() } }
+    try await withHost(port: blocker.port) { host in
+      await host.start()
+      #expect(host.state == .stopped)
+      #expect(host.problem == "Port \(blocker.port) is being used by another app. Quit it, or choose other ports for your server.")
+    }
+  }
+
+  @Test func accountsAreManagedThroughTheAccountScreens() async throws {
+    try await withHost { host in
+      let manager: any AccountManaging = host
+      try await manager.createUser(name: "Bea", login: "bea", password: "hunter2", access: HotlineUserAccessOptions.guest.rawValue)
+      let listed = try await manager.getAccounts()
+      // With the accounts every server starts with, made with its database.
+      #expect(Set(listed.map(\.login)) == ["admin", "bea", "guest"])
+      #expect(listed.first { $0.login == "bea" }?.persisted == true)
+
+      await host.start()
+      // Renamed, keeping the password, as the account screen does with an unchanged one.
+      try await manager.setUser(name: "Beatrice", login: "bea", newLogin: "bee", password: nil, access: HotlineUserAccessOptions.guest.rawValue)
+      let client = try await self.connect(to: host, name: "Bee", login: "bee", password: "hunter2")
+      await client.disconnect()
+
+      try await manager.deleteUser(login: "bee")
+      #expect(try await manager.getAccounts().contains { $0.login == "bee" } == false)
+    }
+  }
+
+  @Test func connectingAsAdminFromThisMacNeedsNoPassword() async throws {
+    try await withHost { host in
+      await host.start()
+      let server = try #require(await host.adminServer())
+      #expect(server.address == "127.0.0.1")
+      #expect(server.login == HotlineServer.adminLogin)
+      let client = try await self.connect(to: host, name: "Host", login: server.login, password: server.password)
+      let access = await client.events.first { event -> HotlineUserAccessOptions? in
+        if case .userAccess(let access) = event { access } else { nil }
+      }
+      #expect(access == .admin)
+      await client.disconnect()
+    }
+  }
+
+  @Test func bannersAreMadeKeptAndRemoved() async throws {
+    try await withHost { host in
+      let picture = FileManager.default.temporaryDirectory.appending(component: "Banner-\(UUID()).png")
+      try HostedBannerTests.picture(width: 900, height: 300, encodedAs: .png).write(to: picture)
+      defer { try? FileManager.default.removeItem(at: picture) }
+
+      #expect(!host.configuration.showsBanner)
+      await host.addBanners(from: [picture])
+      let banner = try #require(host.configuration.banners.first)
+      #expect(banner.kind == .jpeg)
+      #expect(FileManager.default.fileExists(atPath: host.bannerURL(banner).path(percentEncoded: false)))
+      // The first turns it on, and the last going turns it off.
+      #expect(host.configuration.showsBanner)
+
+      host.removeBanner(banner)
+      #expect(host.configuration.banners.isEmpty)
+      #expect(!host.configuration.showsBanner)
+      #expect(!FileManager.default.fileExists(atPath: host.bannerURL(banner).path(percentEncoded: false)))
+    }
+  }
+
+  @Test func aServerMovesWholeInOneFile() async throws {
+    try await withHost { host in
+      host.update { $0.name = "Moving Day" }
+      try await (host as any AccountManaging).createUser(name: "Bea", login: "bea", password: "hunter2", access: HotlineUserAccessOptions.guest.rawValue)
+      await host.start()
+      await host.stop()
+      let key = try Data(contentsOf: host.folder.identityURL.appending(component: "Key.pem"))
+
+      let archive = FileManager.default.temporaryDirectory.appending(component: "Moving-\(UUID()).hotlineserver")
+      defer { try? FileManager.default.removeItem(at: archive) }
+      try await host.export(to: archive, password: "correct horse")
+
+      try await withHost { other in
+        await #expect(throws: HotlineServerArchive.Failure.wrongPassword) {
+          try await other.importServer(from: archive, password: "wrong")
+        }
+        try await other.importServer(from: archive, password: "correct horse")
+        #expect(other.configuration.name == "Moving Day")
+        #expect(try Data(contentsOf: other.folder.identityURL.appending(component: "Key.pem")) == key)
+        let account = try await HotlineServerDatabase(url: other.folder.databaseURL).account(login: "bea")
+        #expect(account?.password?.matches("hunter2") == true)
+      }
+    }
+  }
+
+  @Test func archivesNeverWriteOutsideTheServersFolder() throws {
+    #expect(HotlineServerArchive.isServerFile("Server.json"))
+    #expect(HotlineServerArchive.isServerFile("Banners/Logo.jpg"))
+    for path in ["../Evil", "Banners/../../Evil", "/etc/passwd", "Banners/Deeper/File", "Identity/..", "Other/File"] {
+      #expect(!HotlineServerArchive.isServerFile(path), "\(path)")
+    }
+    let sealed = try HotlineServerArchive.seal([("Banners/../../Evil", Data("x".utf8))], password: "pw")
+    #expect(throws: HotlineServerArchive.Failure.unexpectedFile("Banners/../../Evil")) {
+      _ = try HotlineServerArchive.open(sealed, password: "pw")
+    }
+  }
+
+  @Test func activityIsKeptAsLongAsItsSetToBeWhileItsOff() async throws {
+    try await withHost { host in
+      let database = try await host.prepare().database
+      let long = Date.now.addingTimeInterval(-10 * 86_400)
+      database.activity.note(HotlineServerActivity(kind: .started, started: long, ended: long))
+      database.activity.note(HotlineServerActivity(kind: .stopped))
+      try await database.writeActivity()
+      #expect(try await host.activity(of: nil).count == 2)
+
+      // Off, and kept for a week from now on: what's older goes, and what shows it looks again.
+      let version = host.activityVersion
+      host.update { $0.activityDays = 7 }
+      #expect(await eventually { @MainActor in host.activityVersion > version ? true : nil } == true)
+      #expect(try await host.activity(of: nil).map(\.kind) == [.stopped])
+    }
+  }
+
+  @Test func someoneWhosLeftCanBeBannedAndLetBackInWhileItsOff() async throws {
+    try await withHost { host in
+      let visitor = HotlineServerVisitor(id: HotlineServerVisitor.address("203.0.113.5"), name: "Ada", address: "203.0.113.5", lastSeen: .now, visits: 1)
+      #expect(visitor.canBeBanned)
+      await host.ban(visitor, permanently: true)
+      #expect(host.isBanned(visitor))
+      // Saved, so it's known as banned the next time Hotline opens.
+      let again = ServerHost(folder: host.folder, keychainLabel: "unused", affectsThisMac: false)
+      _ = try await again.prepare()
+      #expect(again.isBanned(visitor))
+
+      await host.liftBan(visitor)
+      #expect(!host.isBanned(visitor))
+      let kinds = try await host.activity(of: visitor.id).map(\.kind)
+      #expect(kinds == [.unbanned, .bannedForGood])
+      // This Mac never can be.
+      #expect(!HotlineServerVisitor(id: HotlineServerVisitor.host, address: "127.0.0.1", lastSeen: .now).canBeBanned)
+    }
+  }
+
+  @Test func howItFitsInOnThisMacIsLeftAloneByTests() async throws {
+    try await withHost { host in
+      let keys = ["server in menu bar", "server keeps mac awake", "server running", "server has started", "server last on"]
+      let before = keys.map { UserDefaults.standard.object(forKey: $0).map { "\($0)" } }
+      host.showMenuBarItem(true)
+      host.keepMacAwake(true)
+      #expect(host.showsMenuBarItem && host.keepsMacAwake)
+      // Never on before, it's welcomed, with the name a test's own server keeps.
+      #expect(!host.hasStarted && host.lastOn == nil)
+      #expect(host.configuration.name == HotlineServerConfiguration().name)
+      await host.start()
+      #expect(host.hasStarted)
+      #expect(host.startedAt != nil)
+      #expect(host.statusText == "On")
+      #expect(host.link?.hasPrefix("hotlines://") == true)
+      await host.stop()
+      #expect(host.startedAt == nil)
+      #expect(host.link == nil)
+      #expect(host.hasStarted)
+      #expect(host.lastOn.map { abs($0.timeIntervalSinceNow) < 60 } == true)
+      // This Mac's own preferences are only the app's to change.
+      #expect(keys.map { UserDefaults.standard.object(forKey: $0).map { "\($0)" } } == before)
+    }
+  }
+
+  // MARK: -
+
+  /// A host with a folder and a keychain label of its own, on a free port on this Mac only, gone
+  /// afterwards.
+  private func withHost(port: UInt16? = nil, _ body: (ServerHost) async throws -> Void) async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Hotline Server Test \(UUID())")
+    let label = "Hotline Server Test \(UUID())"
+    let host = ServerHost(folder: HotlineServerFolder(url: folder), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = port ?? UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: folder)
+    }
+    do {
+      try await body(host)
+    } catch {
+      await host.stop()
+      throw error
+    }
+    await host.stop()
+  }
+
+  private func connect(to host: ServerHost, name: String, login: String = "", password: String = "") async throws -> TestClient {
+    let client = try await HotlineClient.connect(
+      host: "127.0.0.1", port: host.configuration.port, connectTimeout: 5,
+      login: HotlineLogin(login: login, password: password, username: name, iconID: 128)
+    )
+    return await TestClient(client: client)
+  }
+}

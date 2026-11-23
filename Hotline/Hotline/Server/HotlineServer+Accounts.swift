@@ -1,0 +1,379 @@
+#if os(macOS)
+import Foundation
+
+extension HotlineServer {
+  // MARK: - Accounts, From Clients
+
+  func listAccounts(_ request: HotlineTransaction, from id: Int) async {
+    guard self.sessions[id]?.access.contains(.canOpenUsers) == true else {
+      self.replyError(to: request, in: id, "You can't see accounts on this server.")
+      return
+    }
+    let accounts = (try? await self.database.accounts()) ?? []
+    self.reply(to: request, in: id) { reply, encoding in
+      for account in accounts {
+        reply.setFieldData(type: .data, val: Self.record(of: account, encoding: encoding))
+      }
+    }
+  }
+
+  /// One account, as classic admin windows open it.
+  func openAccount(_ request: HotlineTransaction, from id: Int) async {
+    guard self.sessions[id]?.access.contains(.canOpenUsers) == true else {
+      self.replyError(to: request, in: id, "You can't see accounts on this server.")
+      return
+    }
+    // Classic clients send this login as it is, though they invert every other one.
+    let plain = request.getField(type: .userLogin)?.getString() ?? ""
+    let inverted = HotlineServerText.deobfuscated(request.getField(type: .userLogin)) ?? ""
+    let found: HotlineServerAccount?
+    if let account = try? await self.database.account(login: plain) {
+      found = account
+    } else {
+      found = try? await self.database.account(login: inverted)
+    }
+    guard let account = found else {
+      self.replyError(to: request, in: id, "There's no account called \(HotlineServerText.name(plain)).")
+      return
+    }
+    self.reply(to: request, in: id) { reply, encoding in
+      reply.setFieldText(type: .userName, val: account.name, encoding: encoding)
+      reply.fields.append(HotlineServerText.obfuscatedField(.userLogin, account.login, encoding: encoding))
+      if account.password != nil {
+        reply.fields.append(HotlineServerText.obfuscatedField(.userPassword, "x", encoding: encoding))
+      }
+      reply.setFieldUInt64(type: .userAccess, val: account.access.rawValue)
+    }
+  }
+
+  func createAccount(_ request: HotlineTransaction, from id: Int) async {
+    await self.accountChanges.take(isolation: self) {
+      await self.createAccountNow(request, from: id)
+    }
+  }
+
+  private func createAccountNow(_ request: HotlineTransaction, from id: Int) async {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    guard session.access.contains(.canCreateUsers) else {
+      self.replyError(to: request, in: id, "You can't make accounts on this server.")
+      return
+    }
+    let login = HotlineServerText.name(HotlineServerText.deobfuscated(request.getField(type: .userLogin)) ?? "")
+    guard !login.isEmpty else {
+      self.replyError(to: request, in: id, "An account needs a login.")
+      return
+    }
+    guard (try? await self.database.countAccounts()) ?? 0 < Self.maxAccounts else {
+      self.replyError(to: request, in: id, "This server has as many accounts as it can keep.")
+      return
+    }
+    // No one can give an account more than they can do themselves.
+    let access = Self.access(request.getField(type: .userAccess)?.getUInt64() ?? 0)
+    guard access.isSubset(of: session.access) else {
+      self.replyError(to: request, in: id, "You can't give an account access you don't have.")
+      return
+    }
+    let password = HotlineServerText.deobfuscated(request.getField(type: .userPassword)) ?? ""
+    guard let hash = await self.hashForAccount(password, replying: request, in: id) else {
+      return
+    }
+    let name = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
+    let account = HotlineServerAccount(login: login, name: name.isEmpty ? login : name, access: access, password: hash)
+    do {
+      try await self.database.insert(account)
+    } catch HotlineServerDatabase.Failure.accountExists {
+      self.replyError(to: request, in: id, "There's already an account called \(login).")
+      return
+    } catch {
+      self.replyError(to: request, in: id, "The account couldn't be saved.")
+      return
+    }
+    self.reply(to: request, in: id)
+    self.noteAccount(.accountCreated, account.login, by: session)
+    self.eventSink.yield(.accountsChanged)
+  }
+
+  /// Saves changes to an account: its name, access, login, or password, which is left alone,
+  /// removed, or replaced, as the client says.
+  func changeAccount(_ request: HotlineTransaction, from id: Int) async {
+    await self.accountChanges.take(isolation: self) {
+      await self.changeAccountNow(request, from: id)
+    }
+  }
+
+  private func changeAccountNow(_ request: HotlineTransaction, from id: Int) async {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    guard session.access.contains(.canModifyUsers) else {
+      self.replyError(to: request, in: id, "You can't change accounts on this server.")
+      return
+    }
+    let newLogin = HotlineServerText.name(HotlineServerText.deobfuscated(request.getField(type: .userLogin)) ?? "")
+    // When the login changes, the old one comes in the data field.
+    let login = request.getField(type: .data).flatMap { HotlineServerText.deobfuscated($0) } ?? newLogin
+    guard let existing = try? await self.database.account(login: login), !newLogin.isEmpty else {
+      self.replyError(to: request, in: id, "There's no account called \(HotlineServerText.name(login)).")
+      return
+    }
+    // No one can change an account that can do more than they can, or give it more than that.
+    guard existing.access.isSubset(of: session.access) else {
+      self.replyError(to: request, in: id, "You can't change an account that can do more than you can.")
+      return
+    }
+
+    var account = existing
+    account.login = newLogin
+    let name = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
+    account.name = name.isEmpty ? existing.name : name
+    if let access = request.getField(type: .userAccess)?.getUInt64() {
+      account.access = Self.access(access)
+      guard account.access.isSubset(of: session.access) else {
+        self.replyError(to: request, in: id, "You can't give an account access you don't have.")
+        return
+      }
+    }
+    switch request.getField(type: .userPassword) {
+    case nil:
+      account.password = nil
+    case let field? where field.data == [0]:
+      // A single zero byte leaves the password as it was.
+      break
+    case let field?:
+      guard let hash = await self.hashForAccount(HotlineServerText.deobfuscated(field) ?? "", replying: request, in: id) else {
+        return
+      }
+      account.password = hash
+    }
+
+    if existing.managesAccounts, !account.managesAccounts, await self.isLastAccountManager(existing) {
+      self.replyError(to: request, in: id, "That would leave no account that can manage accounts.")
+      return
+    }
+    do {
+      try await self.database.update(account, login: login)
+    } catch HotlineServerDatabase.Failure.accountExists {
+      self.replyError(to: request, in: id, "There's already an account called \(newLogin).")
+      return
+    } catch {
+      self.replyError(to: request, in: id, "The account couldn't be saved.")
+      return
+    }
+    self.reply(to: request, in: id)
+    self.noteAccount(.accountChanged, account.login, was: existing.login, by: session)
+    self.applyAccountChange(from: existing, to: account)
+  }
+
+  func deleteAccount(_ request: HotlineTransaction, from id: Int) async {
+    await self.accountChanges.take(isolation: self) {
+      await self.deleteAccountNow(request, from: id)
+    }
+  }
+
+  private func deleteAccountNow(_ request: HotlineTransaction, from id: Int) async {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    guard session.access.contains(.canDeleteUsers) else {
+      self.replyError(to: request, in: id, "You can't delete accounts on this server.")
+      return
+    }
+    let login = HotlineServerText.deobfuscated(request.getField(type: .userLogin)) ?? ""
+    guard let account = try? await self.database.account(login: login) else {
+      self.replyError(to: request, in: id, "There's no account called \(HotlineServerText.name(login)).")
+      return
+    }
+    guard account.access.isSubset(of: session.access) else {
+      self.replyError(to: request, in: id, "You can't delete an account that can do more than you can.")
+      return
+    }
+    if account.managesAccounts, await self.isLastAccountManager(account) {
+      self.replyError(to: request, in: id, "That's the last account that can manage accounts.")
+      return
+    }
+    do {
+      try await self.database.deleteAccount(login: login)
+    } catch {
+      self.replyError(to: request, in: id, "The account couldn't be deleted.")
+      return
+    }
+    self.reply(to: request, in: id)
+    self.noteAccount(.accountDeleted, account.login, by: session)
+    self.eventSink.yield(.accountsChanged)
+    await self.endSessions(of: account)
+  }
+
+  /// Notes an account was made, changed or deleted, by someone on the server, or the host for nil.
+  ///
+  /// - Parameter old: Its login before, if a change gave it a new one.
+  func noteAccount(_ kind: HotlineServerActivity.Kind, _ login: String, was old: String? = nil, by admin: Session?) {
+    self.activity.note(HotlineServerActivity(
+      kind: kind, visitor: HotlineServerVisitor.account(login), login: login, detail: old ?? login,
+      actor: admin?.visitor ?? HotlineServerVisitor.host, actorName: admin?.name
+    ))
+  }
+
+  // MARK: - Accounts, From the App
+
+  /// Saves an account the server's host made or changed, as `login` before the change, or nil for
+  /// a new one. Throws `accountExists` for a login that's taken, and `lastAccountManager` for a
+  /// change that would leave no account able to manage accounts.
+  public func save(_ account: HotlineServerAccount, replacing login: String?) async throws {
+    try await self.accountChanges.take(isolation: self) {
+      try await self.saveNow(account, replacing: login)
+    }
+  }
+
+  private func saveNow(_ account: HotlineServerAccount, replacing login: String?) async throws {
+    var account = account
+    account.login = HotlineServerText.name(account.login)
+    account.name = HotlineServerText.name(account.name)
+    guard !account.login.isEmpty else {
+      throw AccountFailure.noLogin
+    }
+    if let login {
+      guard let existing = try await self.database.account(login: login) else {
+        throw HotlineServerDatabase.Failure.noSuchAccount(login)
+      }
+      if existing.managesAccounts, !account.managesAccounts, await self.isLastAccountManager(existing) {
+        throw AccountFailure.lastAccountManager
+      }
+      try await self.database.update(account, login: login)
+      self.noteAccount(.accountChanged, account.login, was: existing.login, by: nil)
+      self.applyAccountChange(from: existing, to: account)
+    } else {
+      guard try await self.database.countAccounts() < Self.maxAccounts else {
+        throw AccountFailure.tooManyAccounts
+      }
+      try await self.database.insert(account)
+      self.noteAccount(.accountCreated, account.login, by: nil)
+      self.eventSink.yield(.accountsChanged)
+    }
+    await self.writeActivity()
+  }
+
+  /// Deletes an account the server's host chose. Throws `lastAccountManager` for the last one
+  /// that can manage accounts.
+  public func deleteAccount(login: String) async throws {
+    try await self.accountChanges.take(isolation: self) {
+      try await self.deleteAccountNow(login: login)
+    }
+  }
+
+  private func deleteAccountNow(login: String) async throws {
+    guard let account = try await self.database.account(login: login) else {
+      throw HotlineServerDatabase.Failure.noSuchAccount(login)
+    }
+    if account.managesAccounts, await self.isLastAccountManager(account) {
+      throw AccountFailure.lastAccountManager
+    }
+    try await self.database.deleteAccount(login: login)
+    self.noteAccount(.accountDeleted, account.login, by: nil)
+    self.eventSink.yield(.accountsChanged)
+    await self.endSessions(of: account)
+    await self.writeActivity()
+  }
+
+  /// The most accounts a server keeps, which is still a list that goes out in one reply.
+  static let maxAccounts = 10_000
+
+  /// Disconnects everyone logged in with an account that's been deleted, who'd otherwise keep
+  /// everything it let them do. The host's own Hotline isn't, as it doesn't need an account.
+  private func endSessions(of account: HotlineServerAccount) async {
+    for session in Array(self.sessions.values) where !session.isHost && session.login.map(HotlineServerAccount.key) == account.id {
+      var notice = self.newTransaction(.disconnectMessage)
+      notice.setFieldText(type: .data, val: "Your account was deleted.", encoding: session.textEncoding)
+      session.connection.send(notice)
+      self.activity.note(self.entry(.disconnected, about: session, detail: HotlineServerActivity.Reason.accountDeleted.rawValue))
+      await self.end(session.connection.id, closeAtOnce: false)
+    }
+  }
+
+  public enum AccountFailure: Error {
+    /// It would leave no account that can manage accounts.
+    case lastAccountManager
+    /// An account needs a login.
+    case noLogin
+    /// It's longer than `HotlineServerPassword.maximumLength`.
+    case passwordTooLong
+    /// There are as many accounts as a server keeps, `maxAccounts`.
+    case tooManyAccounts
+  }
+
+  /// Access as accounts can have it: only what there is, whatever else a client sets.
+  static func access(_ bits: UInt64) -> HotlineUserAccessOptions {
+    HotlineUserAccessOptions(rawValue: bits).intersection(.admin)
+  }
+
+  /// The hash of a password a client gave an account, worked out on the server's threads for
+  /// hashing: nil for no password, or, replying with why, nothing when it's too long, or too many
+  /// are being worked out already.
+  private func hashForAccount(_ password: String, replying request: HotlineTransaction, in id: Int) async -> HotlineServerPassword?? {
+    guard !password.isEmpty else {
+      return .some(nil)
+    }
+    guard password.utf8.count <= HotlineServerPassword.maximumLength else {
+      self.replyError(to: request, in: id, "Passwords can be up to \(HotlineServerPassword.maximumLength) characters.")
+      return nil
+    }
+    guard let hash = await HotlineServerWork.hash({ HotlineServerPassword(password) }) else {
+      self.replyError(to: request, in: id, "The server is busy. Try again in a moment.")
+      return nil
+    }
+    return .some(hash)
+  }
+
+  // MARK: -
+
+  private func isLastAccountManager(_ account: HotlineServerAccount) async -> Bool {
+    let managers = ((try? await self.database.accounts()) ?? []).filter(\.managesAccounts)
+    return managers.count <= 1 && managers.first?.id == account.id
+  }
+
+  /// Brings everyone logged in with an account up to date with its changes: what they can do, and
+  /// how they show.
+  private func applyAccountChange(from old: HotlineServerAccount, to new: HotlineServerAccount) {
+    for session in self.sessions.values where !session.isHost && session.login.map(HotlineServerAccount.key) == old.id {
+      let id = session.connection.id
+      let before = session.flags
+      self.sessions[id]?.login = new.login
+      self.sessions[id]?.access = new.access
+      if !new.access.contains(.canUseAnyName) {
+        self.sessions[id]?.name = new.name
+      }
+      guard let updated = self.sessions[id], updated.stage == .active else {
+        continue
+      }
+      var access = self.newTransaction(.userAccess)
+      access.setFieldUInt64(type: .userAccess, val: new.access.rawValue)
+      self.send(access, to: updated)
+      if before != updated.flags || session.name != updated.name {
+        self.announceChange(of: id)
+      }
+    }
+    self.eventSink.yield(.accountsChanged)
+  }
+
+  /// An account as a list of accounts has it: its own little list of fields.
+  static func record(of account: HotlineServerAccount, encoding: HotlineTextEncoding) -> Data {
+    var fields = [
+      HotlineTransactionField(type: .userName, text: account.name, encoding: encoding),
+      HotlineServerText.obfuscatedField(.userLogin, account.login, encoding: encoding),
+      HotlineTransactionField(type: .userAccess, val: account.access.rawValue),
+    ]
+    if account.password != nil {
+      fields.append(HotlineServerText.obfuscatedField(.userPassword, "x", encoding: encoding))
+    }
+    var data = Data()
+    data.append(UInt16(fields.count), endian: .big)
+    for field in fields {
+      data.append(field.type.rawValue, endian: .big)
+      data.append(field.dataSize, endian: .big)
+      data.append(contentsOf: field.data)
+    }
+    return data
+  }
+}
+#endif

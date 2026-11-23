@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
   private enum Section: Hashable {
-    case identity, general, chat, sound, notifications, privacy
+    case identity, general, chat, sound, notifications, privacy, server
   }
 
   @State private var selection: Section = .identity
@@ -56,6 +56,11 @@ struct SettingsView: View {
             .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
         }
         .tag(Section.privacy)
+
+        Divider()
+
+        HostSettingsLabel()
+          .tag(Section.server)
       }
       .listStyle(.sidebar)
       .navigationSplitViewColumnWidth(180)
@@ -73,6 +78,15 @@ struct SettingsView: View {
         NotificationSettingsView()
       case .privacy:
         PrivacySettingsView()
+      case .server:
+        HostSettingsView()
+      }
+    }
+    // Your server's pane, when the menu bar opens Settings for it.
+    .onChange(of: ServerHost.shared.settingsRequest, initial: true) { _, request in
+      if request != nil {
+        self.selection = .server
+        ServerHost.shared.settingsRequest = nil
       }
     }
   }

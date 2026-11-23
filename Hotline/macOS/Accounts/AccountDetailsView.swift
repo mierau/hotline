@@ -22,7 +22,7 @@ enum AccountDetailsError: Error {
 }
 
 struct AccountDetailsView: View {
-  @Environment(HotlineState.self) private var model: HotlineState
+  @Environment(\.accountManager) private var manager
   @Environment(\.dismiss) private var dismiss
   
   @State var account: HotlineAccount = HotlineAccount(DEFAULT_ACCOUNT_NAME, "", HotlineUserAccessOptions.defaultAccess)
@@ -110,14 +110,14 @@ struct AccountDetailsView: View {
       // Update existing account
       if self.account.persisted {
         if self.password == PASSWORD_PLACEHOLDER {
-          try await self.model.setUser(name: accountName, login: self.account.login, newLogin: nil, password: nil, access: self.account.access.rawValue)
+          try await self.manager?.setUser(name: accountName, login: self.account.login, newLogin: nil, password: nil, access: self.account.access.rawValue)
         } else {
-          try await model.setUser(name: accountName, login: self.account.login, newLogin: nil, password: self.password, access: self.account.access.rawValue)
+          try await self.manager?.setUser(name: accountName, login: self.account.login, newLogin: nil, password: self.password, access: self.account.access.rawValue)
         }
         
       } else {
         // Create new existing account
-        try await model.createUser(name: accountName, login: self.account.login, password: self.password, access: self.account.access.rawValue)
+        try await self.manager?.createUser(name: accountName, login: self.account.login, password: self.password, access: self.account.access.rawValue)
       }
     }
     catch {
@@ -130,7 +130,7 @@ struct AccountDetailsView: View {
   }
   
   private var isEditable: Bool {
-    self.model.access?.contains(.canModifyUsers) == true
+    self.manager?.access?.contains(.canModifyUsers) == true
   }
   
   private var detailsView: some View {

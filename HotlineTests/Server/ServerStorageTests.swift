@@ -1,0 +1,144 @@
+import Foundation
+import SQLite3
+import Testing
+@testable import Hotline
+
+/// What a server keeps: its configuration file and its database.
+struct ServerStorageTests {
+  @Test func accountsRoundTripAndLoginsIgnoreCase() async throws {
+    let database = try HotlineServerDatabase(url: nil)
+    let password = HotlineServerPassword("hunter2", iterations: 1_000)
+    try await database.insert(HotlineServerAccount(login: "Bea", name: "Bea", access: .admin, password: password))
+
+    let read = try #require(try await database.account(login: "bea"))
+    #expect(read.login == "Bea")
+    #expect(read.access == .admin)
+    #expect(read.password == password)
+
+    await #expect(throws: HotlineServerDatabase.Failure.accountExists("BEA")) {
+      try await database.insert(HotlineServerAccount(login: "BEA", name: "Other", access: .guest))
+    }
+
+    try await database.update(HotlineServerAccount(login: "bee", name: "Beatrice", access: .guest, password: password), login: "Bea")
+    #expect(try await database.account(login: "bea") == nil)
+    #expect(try await database.account(login: "bee")?.name == "Beatrice")
+
+    try await database.deleteAccount(login: "bee")
+    #expect(try await database.accounts().isEmpty)
+  }
+
+  @Test func bansAndActivityAreKept() async throws {
+    let database = try HotlineServerDatabase(url: nil)
+    let ban = try await database.add(HotlineServerBan(address: "10.0.0.9", name: "Spammer", expires: .now.addingTimeInterval(3_600)))
+    let saved = try await database.bans()
+    #expect(saved.map(\.id) == [ban.id])
+    #expect(saved.first?.address == "10.0.0.9")
+    #expect(saved.first?.name == "Spammer")
+    #expect(abs((saved.first?.expires?.timeIntervalSince1970 ?? 0) - (ban.expires?.timeIntervalSince1970 ?? 1)) < 0.001)
+    try await database.removeBan(id: ban.id)
+    #expect(try await database.bans().isEmpty)
+
+    // A visit long ago, and one going on, which is written again when it ends.
+    let log = database.activity
+    let old = Date.now.addingTimeInterval(-40 * 86_400)
+    log.note(HotlineServerActivity(kind: .visit, visitor: HotlineServerVisitor.address("10.0.0.1"), started: old, ended: old.addingTimeInterval(60), name: "Ada", address: "10.0.0.1"))
+    let visit = log.beginVisit(HotlineServerActivity(kind: .visit, visitor: HotlineServerVisitor.account("Bea"), name: "Bea", login: "Bea", address: "10.0.0.2"))
+    #expect(try await database.writeActivity())
+    #expect(try await database.writeActivity() == false)
+    #expect(try await database.activity(of: nil).map(\.name) == ["Bea", "Ada"])
+    #expect(try await database.activity(of: nil).first?.ended == nil)
+    log.endVisit(visit)
+    try await database.writeActivity()
+    // Found by their account however it's typed.
+    #expect(try await database.activity(of: HotlineServerVisitor.account("BEA")).first?.ended != nil)
+
+    try await database.pruneActivity(before: .now.addingTimeInterval(-30 * 86_400), keepingChat: 10, keepingOther: 10)
+    #expect(try await database.activity(of: nil).map(\.name) == ["Bea"])
+    try await database.clearActivity()
+    #expect(try await database.activity(of: nil).isEmpty)
+  }
+
+  @Test func theDatabaseReopensAndCopiesWhole() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+
+    var written: Int64 = 0
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      try await database.insert(HotlineServerAccount(login: "bea", name: "Bea", access: .guest))
+      written = try #require(database.activity.note(HotlineServerActivity(kind: .started)))
+      try await database.writeActivity()
+      try await database.copy(to: folder.appending(component: "Copy.sqlite"))
+    }
+    for path in ["Server.sqlite", "Copy.sqlite"] {
+      let reopened = try HotlineServerDatabase(url: folder.appending(component: path))
+      #expect(try await reopened.accounts().map(\.login) == ["bea"])
+      #expect(try await reopened.activity(of: nil).map(\.kind) == [.started])
+      // What's noted next comes after what's there.
+      #expect(try #require(reopened.activity.note(HotlineServerActivity(kind: .stopped))) > written)
+    }
+  }
+
+  @Test func dataFromANewerHotlineIsLeftAlone() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      try await database.insert(HotlineServerAccount(login: "bea", name: "Bea", access: .guest))
+      await database.close()
+    }
+    // As a newer Hotline would leave it, a version on.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
+    sqlite3_exec(db, "PRAGMA user_version = \(HotlineServerDatabase.currentVersion + 1)", nil, nil, nil)
+    sqlite3_close(db)
+
+    #expect(throws: HotlineServerDatabase.Failure.newerVersion(HotlineServerDatabase.currentVersion + 1)) {
+      _ = try HotlineServerDatabase(url: url)
+    }
+  }
+
+  @Test func configurationReadsOlderAndNewerFiles() throws {
+    let folder = HotlineServerFolder(url: FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())"))
+    defer { try? FileManager.default.removeItem(at: folder.url) }
+
+    // Nothing saved yet: the defaults.
+    #expect(try folder.loadConfiguration() == HotlineServerConfiguration())
+
+    var configuration = HotlineServerConfiguration()
+    configuration.name = "The Rusty Modem"
+    configuration.trackers = [.init(host: "hltracker.com")]
+    configuration.limits.textBurst = 3_000
+    try folder.save(configuration)
+    #expect(try folder.loadConfiguration() == configuration)
+
+    // A file from an older version, missing what's been added since, and with something a newer
+    // one added, still reads.
+    let older = #"{"version": 1, "configuration": {"name": "Old", "port": 6000, "agreement": "Be kind.", "somethingNew": true, "limits": {"textBurst": 4000}}}"#
+    try Data(older.utf8).write(to: folder.configurationURL)
+    let read = try folder.loadConfiguration()
+    #expect(read.name == "Old")
+    // From before they could be turned off: shown if there's one to show.
+    #expect(read.showsAgreement)
+    #expect(!read.showsBanner)
+    #expect(read.port == 6000)
+    #expect(read.encryption == HotlineServerConfiguration.Encryption())
+    #expect(read.limits.textBurst == 4_000)
+    #expect(read.limits.maxConnections == HotlineServerLimits().maxConnections)
+
+    // One changed by hand, or from somewhere else, is kept to what a server can have.
+    let wild = #"{"version": 1, "configuration": {"port": 65535, "activityDays": 100000, "encryption": {"port": 0}, "bannerInterval": [9223372036854775807, 0], "limits": {"maxConnections": 9223372036854775807, "requestsPerSecond": 0, "handshakeTimeout": [9223372036854775807, 0]}}}"#
+    try Data(wild.utf8).write(to: folder.configurationURL)
+    let kept = try folder.loadConfiguration()
+    #expect(kept.port == 65_534)
+    #expect(kept.activityDays == 366)
+    #expect(kept.recordsChat == false)
+    #expect(kept.encryption.port == 1)
+    #expect(kept.bannerInterval == .seconds(86_400))
+    #expect(kept.limits.maxConnections == 10_000)
+    #expect(kept.limits.requestsPerSecond == 0.1)
+    #expect(kept.limits.handshakeTimeout == .seconds(86_400))
+  }
+}

@@ -4,6 +4,8 @@ import NetSocket
 struct HotlinePorts {
   static let DefaultServerPort: Int = 5500
   static let DefaultTrackerPort: Int = 5498
+  /// The port trackers take servers' listings on, over UDP.
+  static let DefaultTrackerRegistrationPort: Int = 5499
   /// The port servers usually take TLS connections on, as Mobius does unless it's set otherwise,
   /// with their file transfers on the one after.
   static let DefaultTLSPort: Int = 5600
@@ -24,6 +26,45 @@ struct HotlinePorts {
       throw HotlineTransferClientError.failedToConnect
     }
     return UInt16(port + 1)
+  }
+}
+
+/// How text goes over the wire: UTF-8, as this client and newer servers write it, or Mac OS Roman,
+/// as classic clients and servers did.
+public enum HotlineTextEncoding: Sendable, Equatable {
+  case utf8
+  case macOSRoman
+
+  /// The bytes for `text`, cut short at a whole character to fit in `limit` bytes. Mac OS Roman
+  /// writes characters it doesn't have as "?".
+  func bytes(_ text: String, limit: Int = Int.max) -> [UInt8] {
+    switch self {
+    case .utf8:
+      let bytes = Array(text.utf8)
+      guard bytes.count > limit else {
+        return bytes
+      }
+      // Don't cut a character in half, which would make the whole field read as Mac OS Roman. A
+      // continuation byte just past the cut means it's inside one, so cut before that one starts.
+      var end = limit
+      while end > 0, bytes[end] & 0b1100_0000 == 0b1000_0000 {
+        end -= 1
+      }
+      return Array(bytes[..<end])
+    case .macOSRoman:
+      let bytes = text.data(using: .macOSRoman, allowLossyConversion: true) ?? Data()
+      return Array(bytes.prefix(limit))
+    }
+  }
+
+  /// What text someone sent says about how they write: UTF-8 when it has bytes beyond ASCII that
+  /// are valid UTF-8, Mac OS Roman when they aren't, or nil when it's all ASCII, which reads the
+  /// same either way.
+  static func evidence(in bytes: [UInt8]) -> HotlineTextEncoding? {
+    guard bytes.contains(where: { $0 >= 0x80 }) else {
+      return nil
+    }
+    return String(validating: bytes, as: UTF8.self) != nil ? .utf8 : .macOSRoman
   }
 }
 
@@ -201,7 +242,7 @@ public struct HotlineUserAccessOptions: OptionSet, Sendable {
   static let canSendMessages = HotlineUserAccessOptions(rawValue: 1 << HotlineUserAccessOptions.accessIndexToBit(40))
 }
 
-struct HotlineServer: Identifiable, Hashable, NetSocketDecodable {
+struct HotlineTrackerListing: Identifiable, Hashable, NetSocketDecodable {
   let id = UUID()
   let address: String
   let port: UInt16
@@ -213,7 +254,7 @@ struct HotlineServer: Identifiable, Hashable, NetSocketDecodable {
   let name: String?
   let description: String?
 
-  static func == (lhs: HotlineServer, rhs: HotlineServer) -> Bool {
+  static func == (lhs: HotlineTrackerListing, rhs: HotlineTrackerListing) -> Bool {
     return lhs.id == rhs.id
   }
 
@@ -281,46 +322,23 @@ public struct HotlineAccount: Identifiable {
   }
 
   mutating func decodeFields(from data: [UInt8]) {
-    var fieldData = data
-    
-    guard fieldData.count > 0,
-          let fieldCount = fieldData.consume(UInt16.self),
-          fieldCount > 0 else {
-      return
-    }
-    
-    for _ in 0..<fieldCount {
-      if
-        let fieldID = fieldData.consume(UInt16.self),
-        let fieldSize = fieldData.consume(UInt16.self),
-        let fieldRemainingData: [UInt8] = fieldData.consumeBytes(Int(fieldSize)) {
-        
-        if let fieldType = HotlineTransactionFieldType(rawValue: fieldID) {
-          
-          let field = HotlineTransactionField(type: fieldType, dataSize: fieldSize, data: fieldRemainingData)
-          
-          if fieldType == .userName {
-            self.name = field.getString() ?? ""
-          }
-          
-          if fieldType == .userLogin {
-            self.login = field.getObfuscatedString() ?? ""
-          }
-          
-          if fieldType == .userPassword {
-            self.password = field.getObfuscatedString() ?? ""
-          }
-                   
-          if fieldType == .userAccess, let opts = field.getUInt64(){
-            self.access = HotlineUserAccessOptions(rawValue: opts)
-            
-            HotlineUserAccessOptions.printAccessOptions(self.access)
-          }
-          
-          
-          self.fields.append(HotlineTransactionField(type: fieldType, dataSize: fieldSize, data: fieldRemainingData))
+    for field in HotlineTransaction.fields(in: data) {
+      switch field.type {
+      case .userName:
+        self.name = field.getString() ?? ""
+      case .userLogin:
+        self.login = field.getObfuscatedString() ?? ""
+      case .userPassword:
+        self.password = field.getObfuscatedString() ?? ""
+      case .userAccess:
+        if let opts = field.getUInt64() {
+          self.access = HotlineUserAccessOptions(rawValue: opts)
+          HotlineUserAccessOptions.printAccessOptions(self.access)
         }
+      default:
+        break
       }
+      self.fields.append(field)
     }
   }
 
@@ -574,12 +592,24 @@ public struct HotlineUser: Identifiable, Hashable, Sendable {
     hasher.combine(self.id)
   }
 
+  /// The user as servers list them, with their name in `textEncoding`.
+  func encoded(textEncoding: HotlineTextEncoding) -> [UInt8] {
+    var data: [UInt8] = []
+    data.append(self.id, endian: .big)
+    data.append(self.iconID, endian: .big)
+    data.append(self.status, endian: .big)
+    let name = textEncoding.bytes(self.name, limit: HotlineTransactionField.maximumDataSize - 8)
+    data.append(UInt16(name.count), endian: .big)
+    data.append(contentsOf: name)
+    return data
+  }
+
   func encoded() -> [UInt8] {
     var data: [UInt8] = []
     data.append(self.id, endian: .big)
     data.append(self.iconID, endian: .big)
     data.append(self.status, endian: .big)
-    
+
     let userNameData = name.data(using: .ascii, allowLossyConversion: true)!
     
     data.append(UInt16(userNameData.count), endian: .big)
@@ -652,6 +682,12 @@ struct HotlineTransactionField {
   
   init(type: HotlineTransactionFieldType, string: String, encrypt: Bool) {
     self.init(type: type, string: string, encoding: .ascii, encrypt: encrypt)
+  }
+
+  /// Text in `encoding`, cut short at a whole character to fit in a field.
+  init(type: HotlineTransactionFieldType, text: String, encoding: HotlineTextEncoding) {
+    let bytes = encoding.bytes(text, limit: Self.maximumDataSize)
+    self.init(type: type, dataSize: UInt16(bytes.count), data: bytes)
   }
   
   init?(type: HotlineTransactionFieldType, path: String) {
@@ -802,28 +838,39 @@ struct HotlineTransaction {
   }
   
   mutating func decodeFields(from data: [UInt8]) {
-    var fieldData = data
-    
-    guard fieldData.count > 0,
-          let fieldCount = fieldData.consume(UInt16.self),
-          fieldCount > 0 else {
-      return
+    self.fields.append(contentsOf: Self.fields(in: data))
+  }
+
+  /// The fields in a list of them, as transactions and the records in them have it: a count, then
+  /// for each its type, size and bytes. Fields of types this doesn't know are skipped.
+  ///
+  /// It's read in one pass, and only as far as the bytes go, however many the count says, so the
+  /// time it takes only grows with the bytes.
+  static func fields(in bytes: [UInt8]) -> [HotlineTransactionField] {
+    guard bytes.count >= 2 else {
+      return []
     }
-    
-    for _ in 0..<fieldCount {
-      if
-        let fieldID = fieldData.consume(UInt16.self),
-        let fieldSize = fieldData.consume(UInt16.self),
-        let fieldRemainingData: [UInt8] = fieldData.consumeBytes(Int(fieldSize)) {
-        
-        if let fieldType = HotlineTransactionFieldType(rawValue: fieldID) {
-          self.fields.append(HotlineTransactionField(type: fieldType, dataSize: fieldSize, data: fieldRemainingData))
-        }
-        else {
-          print("HotlineClient: UNKNOWN FIELD TYPE!", fieldID, fieldSize)
-        }
+    let count = Int(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
+    var fields: [HotlineTransactionField] = []
+    fields.reserveCapacity(min(count, (bytes.count - 2) / 4))
+    var offset = 2
+    for _ in 0..<count {
+      guard offset + 4 <= bytes.count else {
+        break
+      }
+      let type = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
+      let size = UInt16(bytes[offset + 2]) << 8 | UInt16(bytes[offset + 3])
+      let start = offset + 4
+      let end = start + Int(size)
+      guard end <= bytes.count else {
+        break
+      }
+      offset = end
+      if let fieldType = HotlineTransactionFieldType(rawValue: type) {
+        fields.append(HotlineTransactionField(type: fieldType, dataSize: size, data: Array(bytes[start..<end])))
       }
     }
+    return fields
   }
   
   init(type: HotlineTransactionType, flags: UInt8, isReply: UInt8, id: UInt32, errorCode: UInt32, totalSize: UInt32, dataSize: UInt32) {
@@ -859,6 +906,11 @@ struct HotlineTransaction {
   mutating func setFieldString(type: HotlineTransactionFieldType, val: String, encoding: String.Encoding = .utf8) {
     self.fields.append(HotlineTransactionField(type: type, string: val, encoding: encoding, encrypt: false))
   }
+
+  /// Adds text in `encoding`, which is honored, unlike `setFieldString`'s, which is always UTF-8.
+  mutating func setFieldText(type: HotlineTransactionFieldType, val: String, encoding: HotlineTextEncoding) {
+    self.fields.append(HotlineTransactionField(type: type, text: val, encoding: encoding))
+  }
   
   /// Adds a path, or throws `tooLong` for one the protocol can't say, rather than a different one.
   mutating func setFieldPath(type: HotlineTransactionFieldType, val: [String]) throws {
@@ -869,7 +921,9 @@ struct HotlineTransaction {
   }
 
   mutating func setFieldData(type: HotlineTransactionFieldType, val: Data) {
-    self.fields.append(HotlineTransactionField(type: type, dataSize: UInt16(val.count), data: [UInt8](val)))
+    // Cut short, rather than crash, past what a field holds.
+    let bytes = [UInt8](val.prefix(HotlineTransactionField.maximumDataSize))
+    self.fields.append(HotlineTransactionField(type: type, dataSize: UInt16(bytes.count), data: bytes))
   }
   
   // MARK: - Subscript support for typed field access
@@ -1004,9 +1058,11 @@ struct HotlineTransaction {
     data.append(self.errorCode, endian: .big)
 
     if self.fields.count > 0 {
+      // No more fields than the count can say.
+      let fields = self.fields.prefix(Int(UInt16.max))
       var fieldData: [UInt8] = []
-      fieldData.append(UInt16(self.fields.count), endian: .big)
-      for f in self.fields {
+      fieldData.append(UInt16(fields.count), endian: .big)
+      for f in fields {
         fieldData.append(f.type.rawValue, endian: .big)
         fieldData.append(f.dataSize, endian: .big)
         fieldData.append(contentsOf: f.data)
@@ -1061,25 +1117,7 @@ extension HotlineTransaction: NetSocketDecodable {
     guard dataSize > 0 else { return }
 
     let bodyData = try await socket.read(Int(dataSize))
-    var fieldBytes = [UInt8](bodyData)
-
-    // Decode fields
-    guard let fieldCount = fieldBytes.consume(UInt16.self), fieldCount > 0 else { return }
-
-    for _ in 0..<fieldCount {
-      guard
-        let fieldID = fieldBytes.consume(UInt16.self),
-        let fieldSize = fieldBytes.consume(UInt16.self)
-      else { break }
-
-      guard let fieldData: [UInt8] = fieldBytes.consumeBytes(Int(fieldSize)) else {
-        break
-      }
-
-      if let fieldType = HotlineTransactionFieldType(rawValue: fieldID) {
-        self.fields.append(HotlineTransactionField(type: fieldType, dataSize: fieldSize, data: fieldData))
-      }
-    }
+    self.fields = Self.fields(in: [UInt8](bodyData))
   }
 }
 

@@ -1,0 +1,1117 @@
+#if os(macOS)
+import Foundation
+import Network
+import NetSocket
+import os
+import Security
+
+/// A Hotline server: it listens, lets people log in, and passes chat and messages between them.
+///
+/// The server keeps everything about the people connected to it, so there's one place that's
+/// always right. Each connection only reads what its client sends, which the server handles one
+/// transaction at a time for that client, and writes what the server queues for it.
+public actor HotlineServer {
+  /// Its own queue, which everything the server does runs on, apart from the app's threads.
+  nonisolated let queue = DispatchSerialQueue(label: "Hotline Server", qos: .utility)
+  public nonisolated var unownedExecutor: UnownedSerialExecutor {
+    self.queue.asUnownedSerialExecutor()
+  }
+
+  /// The version it says it is: 1.9, which tells clients it has agreements and keep-alives.
+  public static let version: UInt16 = 190
+
+  /// Why it couldn't start.
+  public enum StartFailure: Error, Equatable {
+    /// Another app's listening on the port.
+    case portInUse(UInt16)
+    case cannotListen(UInt16, String)
+  }
+
+  /// What's happening, for whatever shows it. The newest 1,000 events wait if nothing's reading.
+  public nonisolated let events: AsyncStream<HotlineServerEvent>
+  nonisolated let eventSink: AsyncStream<HotlineServerEvent>.Continuation
+  let logger = Logger(subsystem: "Hotline", category: "Server")
+
+  public private(set) var configuration: HotlineServerConfiguration
+  public let database: HotlineServerDatabase
+  var identity: HotlineServerTLSIdentity?
+  public private(set) var status = HotlineServerStatus()
+
+  private var listeners: [NetSocket.Listener] = []
+  private var listenerTasks: [Task<Void, Never>] = []
+
+  /// What a port is for.
+  private enum Role: Sendable {
+    case people(HotlineServerConnection.Door)
+    case transfers
+  }
+
+  /// Downloads offered, by reference number, until they're taken or they run out.
+  var pendingTransfers: [UInt32: PendingTransfer] = [:]
+  var banners: [HotlineServerBannerImage] = []
+  var bannerIndex = 0
+  var bannerRotation: Task<Void, Never>?
+  var bannerInterval: Duration?
+  private var housekeeping: Task<Void, Never>?
+  private var activityPrunedAt: ContinuousClock.Instant?
+  private var relistenedAt: ContinuousClock.Instant?
+  let registrar: HotlineTrackerRegistrar
+  private var isListedOnTrackers = false
+  /// The ports people on the internet reach it on, when its router opened others than the ones
+  /// it listens on, which trackers list it with.
+  private var publicPorts = PublicPorts()
+  /// Banned addresses, which are turned away when they log in.
+  let banList = HotlineServerBanList()
+  /// Which new connections are taken at all.
+  let gate: HotlineServerGate
+  /// What's happened, waiting to be written to the database.
+  nonisolated var activity: HotlineServerActivityLog {
+    self.database.activity
+  }
+  /// How busy it's been, counted and waiting to be written to the database.
+  nonisolated var statistics: HotlineServerCounter {
+    self.database.statistics
+  }
+  /// The address a connection's from, as it's known by for bans and limits.
+  nonisolated let addressing: @Sendable (NWEndpoint) -> String
+
+  /// Everyone connected, logged in or not, by connection.
+  var sessions: [Int: Session] = [:]
+  /// Who's logged in, by user ID.
+  var userConnections: [UInt16: Int] = [:]
+  var chats: [UInt32: PrivateChat] = [:]
+  /// Failed logins by address group, and by IPv6 /48, for slowing down guessing.
+  var failedLogins: [String: [ContinuousClock.Instant]] = [:]
+  /// Transfer connections being served, to end when the server stops.
+  var transferSockets: [Int: NetSocket] = [:]
+  var nextTransferID = 1
+  /// Starting, stopping and taking new settings, one at a time.
+  private let lifecycle = HotlineServerTurns()
+  /// Changes to accounts, one at a time.
+  let accountChanges = HotlineServerTurns()
+  /// One-time admin logins handed to this Mac's own Hotline, by password, with when they expire.
+  var oneTimeLogins: [String: ContinuousClock.Instant] = [:]
+  private var nextConnectionID = 1
+  private var nextUserID: UInt16 = 1
+  private var nextTransactionID: UInt32 = 1
+
+  public init(configuration: HotlineServerConfiguration, database: HotlineServerDatabase, identity: HotlineServerTLSIdentity? = nil) {
+    self.init(configuration: configuration, database: database, identity: identity, trackerTiming: (.seconds(300), .seconds(10)))
+  }
+
+  /// - Parameters:
+  ///   - trackerTiming: How often trackers hear from it, and how long a change to its listing
+  ///     settles before they're told, which tests shorten.
+  ///   - addressing: The address a connection's from, which tests, all on this Mac, have be
+  ///     others, to see what happens to people elsewhere.
+  init(
+    configuration: HotlineServerConfiguration,
+    database: HotlineServerDatabase,
+    identity: HotlineServerTLSIdentity?,
+    trackerTiming: (interval: Duration, settle: Duration),
+    addressing: @escaping @Sendable (NWEndpoint) -> String = { HotlineServerConnection.address(of: $0) }
+  ) {
+    self.configuration = configuration
+    self.database = database
+    self.identity = identity
+    self.addressing = addressing
+    self.gate = HotlineServerGate(limits: Self.gateLimits(configuration.limits))
+    let (events, eventSink) = AsyncStream.makeStream(of: HotlineServerEvent.self, bufferingPolicy: .bufferingNewest(1_000))
+    (self.events, self.eventSink) = (events, eventSink)
+    self.registrar = HotlineTrackerRegistrar(interval: trackerTiming.interval, settleTime: trackerTiming.settle) { id, result in
+      eventSink.yield(.trackerUpdated(id: id, result: result))
+    }
+  }
+
+  // MARK: - Starting and Stopping
+
+  /// Starts listening, and returns once it is. Throws if a port can't be listened on, as when
+  /// another app has it, and then nothing's left listening.
+  public func start() async throws {
+    try await self.lifecycle.take(isolation: self) {
+      try await self.startNow()
+    }
+  }
+
+  private func startNow() async throws {
+    guard !self.status.isRunning else {
+      return
+    }
+    try await self.prepareAccounts()
+    try await self.loadBans()
+    // Visits a run before never ended, as when Hotline quit without stopping it.
+    try await self.database.endUnfinishedVisits()
+    // Whatever a run before left counted, nothing's open yet.
+    self.gate.reset()
+    try await self.listen()
+    self.housekeeping = HotlineServerWork.task { [weak self] in
+      var seconds = 0
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled else {
+          return
+        }
+        await self?.writeActivity()
+        seconds += 1
+        if seconds % 5 == 0 {
+          await self?.keepHouse()
+        }
+      }
+    }
+    self.activity.note(HotlineServerActivity(kind: .started))
+    self.log("Started on port \(self.status.port.map(String.init) ?? "?")" + (self.status.encryptedPort.map { ", encrypted on \($0)" } ?? ""))
+    self.restartBannerRotation()
+    await self.updateTrackers()
+  }
+
+  /// Stops everything at once: everyone connected is told why and disconnected, and nothing more
+  /// is taken until it starts again.
+  public func stop(message: String = "The server is shutting down.") async {
+    await self.lifecycle.take(isolation: self) {
+      await self.stopNow(message: message)
+    }
+  }
+
+  private func stopNow(message: String) async {
+    guard self.status.isRunning else {
+      return
+    }
+    await self.stopListening()
+    for socket in self.transferSockets.values {
+      await socket.forceClose()
+    }
+    self.transferSockets.removeAll()
+    // Waited for, so what it's writing is written before what's left is.
+    let housekeeping = self.housekeeping
+    self.housekeeping = nil
+    housekeeping?.cancel()
+    await housekeeping?.value
+    await self.registrar.stop()
+    self.isListedOnTrackers = false
+    self.bannerRotation?.cancel()
+    self.bannerRotation = nil
+    self.pendingTransfers.removeAll()
+    self.status = HotlineServerStatus()
+
+    let leaving = Array(self.sessions.keys)
+    for id in leaving {
+      if let session = self.sessions[id] {
+        var notice = self.newTransaction(.disconnectMessage)
+        notice.setFieldText(type: .data, val: message, encoding: session.textEncoding)
+        session.connection.send(notice)
+      }
+      await self.end(id, notify: false, closeAtOnce: false)
+    }
+    self.chats.removeAll()
+    self.activity.note(HotlineServerActivity(kind: .stopped))
+    await self.writeActivity()
+    self.eventSink.yield(.stopped)
+    self.log("Stopped")
+  }
+
+  /// Takes a new configuration. Most of it applies at once; a change of ports, encryption or
+  /// where connections come from starts the listeners over, which doesn't disconnect anyone.
+  public func update(_ configuration: HotlineServerConfiguration) async throws {
+    try await self.lifecycle.take(isolation: self) {
+      try await self.updateNow(configuration)
+    }
+  }
+
+  private func updateNow(_ configuration: HotlineServerConfiguration) async throws {
+    let old = self.configuration
+    let banner = self.currentBanner
+    self.configuration = configuration
+    self.gate.update(Self.gateLimits(configuration.limits))
+    guard self.status.isRunning else {
+      return
+    }
+    if old.recordsChat != configuration.recordsChat {
+      // Everyone on is told, as they'd be told coming in.
+      self.tellEveryone(configuration.recordsChat ? HotlineServerText.chatIsNowRecorded : HotlineServerText.chatIsNoLongerRecorded)
+    }
+    if old.showsBanner != configuration.showsBanner {
+      self.bannerTurned(on: configuration.showsBanner, was: banner)
+    }
+    if old.port != configuration.port || old.encryption != configuration.encryption || old.reach != configuration.reach {
+      try await self.listenAgain()
+    } else if old.name != configuration.name || old.advertisesOnNetwork != configuration.advertisesOnNetwork {
+      self.listeners.first?.advertise(self.bonjourService(encryptedPort: self.status.encryptedPort))
+    }
+    await self.updateTrackers()
+  }
+
+  /// Takes a new identity for encrypted connections, as after a rename, and listens with it.
+  public func update(identity: HotlineServerTLSIdentity?) async throws {
+    try await self.lifecycle.take(isolation: self) {
+      self.identity = identity
+      if self.status.isRunning {
+        try await self.listenAgain()
+        await self.updateTrackers()
+      }
+    }
+  }
+
+  /// Lists it on its trackers, or stops, as its configuration says, with what's current.
+  func updateTrackers() async {
+    let trackers = self.configuration.trackers
+    guard self.status.isRunning, self.configuration.listsOnTrackers, !trackers.isEmpty else {
+      if self.isListedOnTrackers {
+        await self.registrar.stop()
+        self.isListedOnTrackers = false
+      }
+      return
+    }
+    let listing = HotlineTrackerRegistrar.Listing(
+      port: self.publicPorts.plain ?? self.status.port ?? self.configuration.port,
+      users: UInt16(clamping: self.activeSessions().count),
+      encryptedPort: self.publicPorts.secure ?? self.status.encryptedPort ?? 0,
+      name: self.configuration.name,
+      description: self.configuration.description
+    )
+    if self.isListedOnTrackers {
+      await self.registrar.update(trackers: trackers)
+      await self.registrar.update(listing: listing)
+    } else {
+      await self.registrar.start(trackers: trackers, listing: listing)
+      self.isListedOnTrackers = true
+    }
+  }
+
+  /// The ports people on the internet reach it on, where they're not the ones it listens on.
+  public struct PublicPorts: Sendable, Equatable {
+    public var plain: UInt16?
+    public var secure: UInt16?
+
+    public init(plain: UInt16? = nil, secure: UInt16? = nil) {
+      self.plain = plain
+      self.secure = secure
+    }
+  }
+
+  /// Says which ports people on the internet reach it on, as its router opened them, for
+  /// trackers to list it with, or that they're the ones it listens on, with none.
+  public func advertise(publicPorts: PublicPorts) async {
+    guard publicPorts != self.publicPorts else {
+      return
+    }
+    self.publicPorts = publicPorts
+    await self.updateTrackers()
+  }
+
+  private func listenAgain() async throws {
+    await self.stopListening()
+    try await self.listen()
+  }
+
+  /// Stops every listener, letting go of them first, so their ending isn't taken for a failure.
+  private func stopListening() async {
+    let listeners = self.listeners
+    self.listeners = []
+    self.listenerTasks.forEach { $0.cancel() }
+    self.listenerTasks = []
+    for listener in listeners {
+      await listener.stop()
+    }
+  }
+
+  /// A listener that ended by itself, while the server's running, as when the network went away
+  /// under it, or the Mac couldn't open another connection. The server listens again, once in a
+  /// while, and stops, saying why, if it can't.
+  private func listenerEnded(_ listener: NetSocket.Listener) async {
+    await self.lifecycle.take(isolation: self) {
+      await self.recover(from: listener)
+    }
+  }
+
+  private func recover(from listener: NetSocket.Listener) async {
+    guard self.status.isRunning, self.listeners.contains(where: { $0 === listener }) else {
+      return
+    }
+    let now = ContinuousClock.now
+    let retried = self.relistenedAt.map { now - $0 < .seconds(30) } ?? false
+    self.relistenedAt = now
+    do {
+      guard !retried else {
+        throw StartFailure.cannotListen(listener.port, "it stopped taking connections")
+      }
+      self.log("Port \(listener.port) stopped taking connections, so it's listening again")
+      try await self.listenAgain()
+    } catch {
+      let reason = "Your server stopped, as it couldn't go on listening on port \(listener.port)."
+      self.log(reason)
+      self.eventSink.yield(.failed(reason))
+      await self.stopNow(message: "The server stopped.")
+    }
+  }
+
+  private func listen() async throws {
+    // Never two sets at once.
+    if !self.listeners.isEmpty {
+      await self.stopListening()
+    }
+    // Each port's transfers are on the one after, so neither can be the last there is.
+    let ports = [self.configuration.port, self.configuration.encryption.port]
+    if let port = ports.first(where: { $0 == 0 || $0 == .max }) {
+      throw StartFailure.cannotListen(port, "it can't be \(port)")
+    }
+    let interface: NWInterface.InterfaceType? = self.configuration.reach == .thisMac ? .loopback : nil
+    var socketConfig = NetSocket.Config()
+    socketConfig.enableKeepAlive = true
+    socketConfig.keepAliveIdleTime = 60
+    socketConfig.receiveHighWaterMark = min(max(64 * 1024, self.configuration.limits.maxTransactionSize), 16 * 1024 * 1024)
+    socketConfig.maxBufferBytes = 2 * socketConfig.receiveHighWaterMark + 64 * 1024
+    // Its connections' work, TLS and all, gives way to the app's own.
+    socketConfig.priority = .utility
+
+    // Banned people aren't turned away here, before they've said anything, but when they log in,
+    // so their Hotline can tell them why.
+    let encrypted = self.configuration.encryption.isEnabled ? self.identity : nil
+    let refusesPlain = encrypted != nil && self.configuration.encryption.isRequired
+    let tls: TLSPolicy?
+    do {
+      tls = try encrypted.map { encrypted in
+        try .server(identity: encrypted.identity) { options in
+          sec_protocol_options_set_min_tls_protocol_version(options.securityProtocolOptions, .TLSv12)
+        }
+      }
+    } catch {
+      // A keychain identity always has both, so this shouldn't happen. If it does, saying so beats
+      // running without the encryption that was asked for.
+      throw StartFailure.cannotListen(self.configuration.encryption.port, "your server's certificate or key couldn't be used")
+    }
+    let timeout = self.configuration.limits.handshakeTimeout
+
+    /// Listens on one port, saying which when it can't.
+    func open(_ port: UInt16, tls: TLSPolicy? = nil, service: NWListener.Service? = nil) async throws -> NetSocket.Listener {
+      do {
+        return try await NetSocket.listen(port: port, tls: tls ?? .disabled, config: socketConfig, interface: interface, service: service, readyTimeout: timeout) { [gate, addressing, activity] endpoint in
+          let address = addressing(endpoint)
+          guard let refusal = gate.refusal(for: address) else {
+            return true
+          }
+          activity.turnedAway(address, because: refusal)
+          return false
+        }
+      } catch NetSocketError.failed(let underlying as NWError) where underlying == .posix(.EADDRINUSE) {
+        throw StartFailure.portInUse(port)
+      } catch {
+        throw StartFailure.cannotListen(port, error.localizedDescription)
+      }
+    }
+
+    // Each port with what comes in on it: people, then file transfers on the port after, which an
+    // encrypted-only server only takes encrypted.
+    var listening: [(NetSocket.Listener, Role)] = []
+    do {
+      let plain = try await open(self.configuration.port, service: self.bonjourService(encryptedPort: encrypted == nil ? nil : self.configuration.encryption.port))
+      listening.append((plain, .people(refusesPlain ? .refusing : .plain)))
+      if !refusesPlain {
+        listening.append((try await open(self.configuration.port + 1), .transfers))
+      }
+      if let tls {
+        listening.append((try await open(self.configuration.encryption.port, tls: tls), .people(.encrypted)))
+        listening.append((try await open(self.configuration.encryption.port + 1, tls: tls), .transfers))
+      }
+    } catch {
+      for (listener, _) in listening {
+        await listener.stop()
+      }
+      self.log("Couldn't listen: \(error.localizedDescription)")
+      throw error
+    }
+
+    self.listeners = listening.map(\.0)
+    self.listenerTasks = listening.map { listener, role in
+      HotlineServerWork.task { [weak self] in
+        for await socket in listener {
+          switch role {
+          case .people(let door):
+            await self?.accept(socket, door: door)
+          case .transfers:
+            await self?.acceptTransfer(socket)
+          }
+        }
+        if !Task.isCancelled {
+          await self?.listenerEnded(listener)
+        }
+      }
+    }
+
+    var status = HotlineServerStatus()
+    status.isRunning = true
+    status.port = listening.first?.0.port
+    status.encryptedPort = listening.first { if case .people(.encrypted) = $0.1 { true } else { false } }?.0.port
+    status.refusesUnencrypted = refusesPlain
+    self.status = status
+    self.eventSink.yield(.started(status))
+  }
+
+  /// The Bonjour advertisement, if it's wanted, saying the encrypted port when there is one. A
+  /// server only for this Mac is only advertised to this Mac.
+  private func bonjourService(encryptedPort: UInt16?) -> NWListener.Service? {
+    guard self.configuration.advertisesOnNetwork else {
+      return nil
+    }
+    let record = encryptedPort.map { NWTXTRecord(["tlsport": String($0)]) } ?? NWTXTRecord()
+    return NWListener.Service(name: HotlineServerText.serviceName(self.configuration.name), type: "_hotline._tcp", domain: nil, txtRecord: record)
+  }
+
+  // MARK: - Connections
+
+  /// Takes a connection that's just arrived, and serves it until it ends.
+  private func accept(_ socket: NetSocket, door: HotlineServerConnection.Door) {
+    let id = self.nextConnectionID
+    self.nextConnectionID += 1
+    let connection = HotlineServerConnection(id: id, socket: socket, address: self.addressing(socket.remoteEndpoint), door: door, maxQueuedBytes: self.configuration.limits.maxQueuedBytes, counter: self.statistics)
+    self.gate.opened(connection.address)
+    var session = Session(connection: connection)
+    session.requestAllowance = HotlineServerAllowance(burst: self.configuration.limits.requestBurst)
+    self.sessions[id] = session
+    HotlineServerWork.task {
+      await self.serve(connection)
+    }
+  }
+
+  private func serve(_ connection: HotlineServerConnection) async {
+    do {
+      try await Self.within(self.configuration.limits.handshakeTimeout) {
+        try await connection.readHandshake()
+      }
+    } catch {
+      // What sends something else, or nothing at all, isn't a Hotline app, as when the port's
+      // scanned for what's on it. One that only connects and closes isn't counted.
+      if !(error is NetSocketError) {
+        self.activity.turnedAway(connection.address, because: .notHotline)
+      }
+      await self.end(connection.id)
+      return
+    }
+    do {
+      if let refusal = await self.refusal(for: connection) {
+        connection.answerHandshake(accepted: false)
+        self.activity.turnedAway(connection.address, because: refusal)
+        await self.end(connection.id, notify: false, closeAtOnce: false)
+        return
+      }
+      connection.answerHandshake(accepted: true)
+      self.sessions[connection.id]?.stage = .loggingIn
+      self.expire(connection.id, ifStillAt: .loggingIn, after: self.configuration.limits.loginTimeout)
+
+      while let stage = self.sessions[connection.id]?.stage {
+        // Until they've come in, all anyone sends is a login, or that they agree, which are small.
+        let limit = stage == .active ? self.configuration.limits.maxTransactionSize : Self.maxTransactionBeforeJoining
+        let transaction = try await connection.readTransaction(limit: limit)
+        // Nothing more is read from them until this one's handled, so waiting here, when they've
+        // sent more than they can, slows them down, and only them.
+        guard let wait = self.waitForRequest(from: connection.id) else {
+          break
+        }
+        if wait > .zero {
+          try await Task.sleep(for: wait)
+        }
+        await self.handle(transaction, from: connection.id)
+      }
+    } catch {
+      if self.sessions[connection.id]?.stage != .active, !(error is NetSocketError) {
+        self.log("Dropped \(connection.address): \(error)")
+      }
+    }
+    await self.end(connection.id)
+  }
+
+  /// How long to wait before handling someone's next request, for them to keep to `requestBurst`
+  /// and `requestsPerSecond`, or nil if they never could.
+  private func waitForRequest(from id: Int) -> Duration? {
+    let limits = self.configuration.limits
+    guard let wait = self.sessions[id]?.requestAllowance.reserve(burst: limits.requestBurst, perSecond: limits.requestsPerSecond) else {
+      return nil
+    }
+    if wait > .zero, let session = self.sessions[id] {
+      self.noteSlowedDown(session)
+    }
+    return wait
+  }
+
+  /// Counts something someone sent that was held back, or refused, as they sent more than the
+  /// server takes.
+  func noteSlowedDown(_ session: Session) {
+    self.activity.count(.slowedDown, visitor: session.visitor, lull: HotlineServerActivityLog.lull) { entry in
+      entry.name = session.name.isEmpty ? nil : session.name
+      entry.address = session.connection.address
+    }
+  }
+
+  /// The most someone can send in one transaction before they've come in.
+  static let maxTransactionBeforeJoining = 8 * 1024
+
+  /// Why a connection that just said hello can't come in, or nil if it can. When too many are
+  /// still on their way in, whoever's been at it longest makes way.
+  private func refusal(for connection: HotlineServerConnection) async -> HotlineServerActivity.Reason? {
+    if connection.door == .refusing {
+      return .insecure
+    }
+    let limits = self.configuration.limits
+    let headroom = connection.isLoopback ? HotlineServerGate.headroomForThisMac : 0
+    if self.sessions.count > limits.maxConnections.addingSaturated(headroom) {
+      return .full
+    }
+    let waiting = self.sessions.values.filter { $0.stage != .active && $0.connection.id != connection.id }
+    // Those still on their way in, by every group they count in: their address, or IPv6 /64,
+    // and their IPv6 /48, which gets several times as many.
+    var waitingIn: [String: [Session]] = [:]
+    for session in waiting where !session.connection.isLoopback {
+      for (key, _) in HotlineServerGate.counted(session.connection.address) {
+        waitingIn[key, default: []].append(session)
+      }
+    }
+    if !connection.isLoopback, HotlineServerGate.counted(connection.address).contains(where: { key, share in
+      waitingIn[key, default: []].count >= limits.maxWaitingPerAddress.multipliedSaturated(by: share)
+    }) {
+      return .tooMany
+    }
+    if waiting.count >= limits.maxWaiting {
+      // The one that's waited longest of those in the group with the most waiting, someone
+      // elsewhere before anyone on this Mac, which is the host.
+      func crowd(_ session: Session) -> Int {
+        HotlineServerGate.counted(session.connection.address).map { waitingIn[$0.key, default: []].count }.max() ?? 0
+      }
+      let elsewhere = waiting.filter { !$0.connection.isLoopback }
+      let oldest = elsewhere.max { a, b in
+        crowd(a) != crowd(b) ? crowd(a) < crowd(b) : a.connection.id > b.connection.id
+      } ?? waiting.min { $0.connection.id < $1.connection.id }
+      if let oldest {
+        self.activity.turnedAway(oldest.connection.address, because: .tooSlow)
+        await self.end(oldest.connection.id)
+      }
+    }
+    return nil
+  }
+
+  /// Closes a connection if it's still at `stage` after `duration`.
+  func expire(_ id: Int, ifStillAt stage: Session.Stage, after duration: Duration) {
+    HotlineServerWork.task { [weak self] in
+      try? await Task.sleep(for: duration)
+      await self?.endIfStill(id, at: stage)
+    }
+  }
+
+  private func endIfStill(_ id: Int, at stage: Session.Stage) async {
+    guard self.sessions[id]?.stage == stage else {
+      return
+    }
+    await self.end(id)
+  }
+
+  /// Forgets a connection and closes it, telling everyone else they've left if they'd logged in.
+  func end(_ id: Int, notify: Bool = true, closeAtOnce: Bool = true) async {
+    guard let session = self.sessions.removeValue(forKey: id) else {
+      return
+    }
+    self.gate.closed(session.connection.address)
+    if closeAtOnce {
+      await session.connection.close()
+    } else {
+      session.connection.finish()
+    }
+    guard session.stage == .active else {
+      return
+    }
+
+    self.userConnections[session.userID] = nil
+    if notify {
+      for other in self.activeSessions() {
+        var left = self.newTransaction(.notifyOfUserDelete)
+        left.setFieldUInt16(type: .userID, val: session.userID)
+        self.send(left, to: other)
+      }
+    }
+    self.leaveChats(session.userID, notify: notify)
+    self.eventSink.yield(.personLeft(id: session.userID))
+    if let visit = session.visitID {
+      self.activity.endVisit(visit)
+    }
+    await self.updateTrackers()
+  }
+
+  // MARK: - Sending
+
+  /// A new transaction from the server, not a reply.
+  func newTransaction(_ type: HotlineTransactionType) -> HotlineTransaction {
+    defer { self.nextTransactionID &+= 1 }
+    return HotlineTransaction(id: self.nextTransactionID, type: type)
+  }
+
+  /// Queues a transaction for someone, disconnecting them if they've stopped reading.
+  func send(_ transaction: HotlineTransaction, to session: Session) {
+    guard !session.connection.send(transaction) else {
+      return
+    }
+    let id = session.connection.id
+    HotlineServerWork.task {
+      await self.dropStalled(id)
+    }
+  }
+
+  private func dropStalled(_ id: Int) async {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    self.activity.note(self.entry(.disconnected, about: session, detail: HotlineServerActivity.Reason.notReading.rawValue))
+    await self.end(id)
+  }
+
+  func reply(to request: HotlineTransaction, in id: Int, _ build: (inout HotlineTransaction, HotlineTextEncoding) -> Void = { _, _ in }) {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    var reply = HotlineTransaction(id: request.id, type: .reply)
+    reply.isReply = 1
+    build(&reply, session.textEncoding)
+    self.send(reply, to: session)
+  }
+
+  func replyError(to request: HotlineTransaction, in id: Int, _ message: String) {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    var reply = HotlineTransaction(id: request.id, type: .reply)
+    reply.isReply = 1
+    reply.errorCode = 1
+    reply.setFieldText(type: .errorText, val: message, encoding: session.textEncoding)
+    self.send(reply, to: session)
+  }
+
+  /// Sends someone a message from the server, as classic servers do for something they
+  /// couldn't do that they don't reply to.
+  func tell(_ id: Int, _ message: String) {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    var notice = self.newTransaction(.serverMessage)
+    notice.setFieldText(type: .data, val: HotlineServerText.lineBreaks(message, for: session.textEncoding), encoding: session.textEncoding)
+    self.send(notice, to: session)
+  }
+
+  /// Whether someone can say something to others now that costs `bytes`, as `textBurst` and
+  /// `textPerSecond` allow, taking it if so. Anything counts as at least 128 bytes, and nothing as
+  /// more than a whole burst, so whatever fits in a message can be sent.
+  func takeText(_ bytes: Int = 0, from id: Int) -> Bool {
+    let limits = self.configuration.limits
+    let cost = Double(min(max(bytes, 128), max(limits.textBurst, 1)))
+    return self.sessions[id]?.textAllowance.take(cost, burst: limits.textBurst, perSecond: Double(limits.textPerSecond)) ?? false
+  }
+
+  /// Tells everyone on something from the server, in the chat.
+  func tellEveryone(_ notice: String) {
+    for session in self.activeSessions() {
+      self.tellInChat(session, notice)
+    }
+  }
+
+  /// Tells someone something from the server, in the chat, where they'll see it among what's
+  /// said, rather than in a message they'd have to close.
+  func tellInChat(_ session: Session, _ notice: String) {
+    var line = self.newTransaction(.chatMessage)
+    line.setFieldText(type: .data, val: HotlineServerText.lineBreaks(HotlineServerText.notice(notice), for: session.textEncoding), encoding: session.textEncoding)
+    self.send(line, to: session)
+  }
+
+  /// Tells someone something, as to slow down, but no more than every ten seconds, so the telling
+  /// isn't a flood too.
+  func tellSparingly(_ id: Int, _ message: String) {
+    let now = ContinuousClock.now
+    if let told = self.sessions[id]?.toldSparinglyAt, now - told < .seconds(10) {
+      return
+    }
+    self.sessions[id]?.toldSparinglyAt = now
+    self.tell(id, message)
+  }
+
+  /// Tells everyone someone changed what they show, once what they can say allows it, which is at
+  /// once unless they've been changing it over and over. Changes made while they wait go out
+  /// together.
+  func announceChangeSoon(of id: Int) {
+    guard let session = self.sessions[id], session.stage == .active, !session.announcementPending else {
+      return
+    }
+    if self.takeText(from: id) {
+      self.announceChange(of: id)
+      return
+    }
+    let perSecond = Double(self.configuration.limits.textPerSecond)
+    guard let wait = self.sessions[id]?.textAllowance.wait(for: 128, perSecond: perSecond) else {
+      // It never fills again, so it waits for nothing.
+      self.announceChange(of: id)
+      return
+    }
+    self.sessions[id]?.announcementPending = true
+    HotlineServerWork.task { [weak self] in
+      try? await Task.sleep(for: wait)
+      await self?.announcePending(id)
+    }
+  }
+
+  private func announcePending(_ id: Int) {
+    guard self.sessions[id]?.announcementPending == true else {
+      return
+    }
+    self.sessions[id]?.announcementPending = false
+    self.announceChangeSoon(of: id)
+  }
+
+  func activeSessions() -> [Session] {
+    self.sessions.values.filter { $0.stage == .active }.sorted { $0.userID < $1.userID }
+  }
+
+  func session(forUser userID: UInt16) -> Session? {
+    self.userConnections[userID].flatMap { self.sessions[$0] }
+  }
+
+  // MARK: - Housekeeping
+
+  /// The most activity kept, however long it's kept for: lines of chat, and everything else, so
+  /// however much is said, nothing else is pushed out.
+  public static let activityKept: (chat: Int, other: Int) = (100_000, 100_000)
+
+  /// Writes what's happened, and how busy it's been, to the database, and says so, when anything
+  /// has happened.
+  func writeActivity() async {
+    do {
+      if try await self.database.writeActivity() {
+        self.eventSink.yield(.activityRecorded)
+      }
+      try await self.database.writeStatistics()
+    } catch {
+      self.log("Couldn't write activity: \(error)")
+    }
+    let lost = self.activity.takeLost()
+    if lost > 0 {
+      self.log("Let go of \(lost) entries of activity, as too many were waiting to be written")
+    }
+  }
+
+  /// Every few seconds: who's gone idle, and which failed logins and one-time logins have expired.
+  /// Every few minutes, activity that's too old, or more than's kept, is forgotten.
+  func keepHouse() async {
+    let now = ContinuousClock.now
+    let idleAfter = self.configuration.limits.idleAfter
+    for session in self.activeSessions() where !session.isIdle && now - session.lastActivity >= idleAfter {
+      self.sessions[session.connection.id]?.isIdle = true
+      self.announceChange(of: session.connection.id)
+    }
+    self.failedLogins = self.failedLogins.compactMapValues { times in
+      let recent = times.filter { now - $0 < .seconds(60) }
+      return recent.isEmpty ? nil : recent
+    }
+    self.oneTimeLogins = self.oneTimeLogins.filter { $0.value > now }
+    self.pendingTransfers = self.pendingTransfers.filter { $0.value.expires > now }
+    self.gate.prune()
+    if self.activityPrunedAt.map({ now - $0 >= .seconds(300) }) ?? true {
+      self.activityPrunedAt = now
+      await self.pruneActivity()
+    }
+  }
+
+  /// Forgets activity older than it's kept for, and more than's kept, and statistics older than
+  /// they're kept for.
+  public func pruneActivity() async {
+    let kept = Self.activityKept
+    let days = Double(self.configuration.activityDays)
+    do {
+      try await self.database.pruneActivity(before: .now.addingTimeInterval(-days * 86_400), keepingChat: kept.chat, keepingOther: kept.other)
+      try await self.database.pruneStatistics(before: .now.addingTimeInterval(-HotlineServerDatabase.statisticsKept))
+    } catch {
+      self.log("Couldn't forget old activity: \(error)")
+    }
+  }
+
+  /// What's going on now: who's on, what's being transferred, and how fast it's sending and
+  /// taking in.
+  public func liveStatistics() -> HotlineServerLiveStatistics {
+    let rates = self.statistics.rates()
+    return HotlineServerLiveStatistics(people: self.activeSessions().count, transfers: self.transferSockets.count, sending: rates.sending, receiving: rates.receiving)
+  }
+
+  static func gateLimits(_ limits: HotlineServerLimits) -> HotlineServerGate.Limits {
+    HotlineServerGate.Limits(
+      newPerMinutePerAddress: limits.newConnectionsPerMinutePerAddress,
+      newPerSecond: limits.newConnectionsPerSecond,
+      openPerAddress: limits.maxConnectionsPerAddress,
+      openInAll: limits.maxConnections
+    )
+  }
+
+  /// Tells everyone, them included, that someone's name, icon or status changed.
+  func announceChange(of id: Int) {
+    guard let session = self.sessions[id], session.stage == .active else {
+      return
+    }
+    for other in self.activeSessions() {
+      self.send(self.userChange(session, for: other), to: other)
+    }
+    self.eventSink.yield(.personChanged(self.person(session)))
+  }
+
+  /// A 301 saying who someone is now, as `recipient` reads text.
+  func userChange(_ session: Session, for recipient: Session) -> HotlineTransaction {
+    var change = self.newTransaction(.notifyOfUserChange)
+    change.setFieldUInt16(type: .userID, val: session.userID)
+    change.setFieldUInt16(type: .userIconID, val: session.iconID)
+    change.setFieldUInt16(type: .userFlags, val: session.flags)
+    change.setFieldText(type: .userName, val: session.name, encoding: recipient.textEncoding)
+    return change
+  }
+
+  func person(_ session: Session) -> HotlineServerPerson {
+    HotlineServerPerson(
+      id: session.userID,
+      visitor: session.visitor,
+      name: session.name,
+      iconID: session.iconID,
+      login: session.login,
+      address: session.connection.address,
+      isEncrypted: session.connection.isEncrypted,
+      clientVersion: session.clientVersion,
+      connectedAt: session.connectedAt,
+      isIdle: session.isIdle,
+      isAdmin: session.access.contains(.canDisconnectUsers)
+    )
+  }
+
+  func allocateUserID() -> UInt16 {
+    repeat {
+      self.nextUserID = self.nextUserID == UInt16.max ? 1 : self.nextUserID + 1
+    } while self.userConnections[self.nextUserID] != nil
+    return self.nextUserID
+  }
+
+  // MARK: - For the App
+
+  /// Everyone logged in, in the order they joined.
+  public func people() -> [HotlineServerPerson] {
+    self.activeSessions().map(self.person)
+  }
+
+  /// Disconnects someone, telling them why.
+  public func disconnect(personID: UInt16, message: String = "You were disconnected.") async {
+    guard let session = self.session(forUser: personID) else {
+      return
+    }
+    var notice = self.newTransaction(.disconnectMessage)
+    notice.setFieldText(type: .data, val: message, encoding: session.textEncoding)
+    session.connection.send(notice)
+    var entry = self.entry(.disconnected, about: session)
+    entry.actor = HotlineServerVisitor.host
+    self.activity.note(entry)
+    await self.end(session.connection.id, closeAtOnce: false)
+    await self.writeActivity()
+  }
+
+  /// Sends someone a message from the server.
+  public func message(personID: UInt16, _ text: String) {
+    guard let session = self.session(forUser: personID) else {
+      return
+    }
+    self.tell(session.connection.id, text)
+  }
+
+  /// Sends everyone a message from the server, from its host.
+  public func broadcast(_ text: String) async {
+    for session in self.activeSessions() {
+      self.tell(session.connection.id, text)
+    }
+    self.activity.note(HotlineServerActivity(kind: .broadcast, visitor: HotlineServerVisitor.host, detail: HotlineServerText.kept(text), actor: HotlineServerVisitor.host))
+    await self.writeActivity()
+  }
+
+  /// A login for this Mac's own Hotline to connect as an admin with, without anyone having to know
+  /// a password. It works once, only from this Mac, within a minute.
+  public func issueLocalAdminLogin() -> (login: String, password: String) {
+    var random = SystemRandomNumberGenerator()
+    let password = Data((0..<18).map { _ in UInt8.random(in: .min ... .max, using: &random) }).base64EncodedString()
+    self.oneTimeLogins[password] = .now + .seconds(60)
+    return (Self.adminLogin, password)
+  }
+
+  /// The account made for whoever runs the server.
+  public static let adminLogin = "admin"
+  /// The account guests get, whose access can be changed like any other's.
+  public static let guestLogin = "guest"
+
+  // MARK: - Logging
+
+  /// Notes something in the system's log, for working out what went wrong. What people typed,
+  /// and their addresses, are kept private there.
+  func log(_ message: String) {
+    self.logger.info("\(message, privacy: .private)")
+  }
+
+  /// An entry of activity about someone, as they are now.
+  func entry(_ kind: HotlineServerActivity.Kind, about session: Session, detail: String? = nil) -> HotlineServerActivity {
+    HotlineServerActivity(
+      kind: kind, visitor: session.visitor, name: session.name.isEmpty ? nil : session.name,
+      login: session.login, address: session.connection.address, detail: detail
+    )
+  }
+
+  /// Writes `data` to `socket`, closing it if that takes longer than `duration`, as a client that
+  /// stops reading would otherwise hold the write, and the socket, for good. A write can't be
+  /// stopped any other way.
+  static func write(_ data: Data, to socket: NetSocket, within duration: Duration) async throws {
+    let deadline = HotlineServerWork.task {
+      try? await Task.sleep(for: duration)
+      if !Task.isCancelled {
+        await socket.forceClose()
+      }
+    }
+    defer { deadline.cancel() }
+    try await socket.write(data)
+  }
+
+  /// Runs `operation`, giving up after `duration`. The operation has to stop when it's cancelled,
+  /// as reads do and writes don't, for which there's `write(_:to:within:)`.
+  static func within<T: Sendable>(_ duration: Duration, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+    try await withThrowingTaskGroup(of: T.self) { group in
+      group.addTask {
+        try await operation()
+      }
+      group.addTask {
+        try await Task.sleep(for: duration)
+        throw CancellationError()
+      }
+      defer { group.cancelAll() }
+      return try await group.next()!
+    }
+  }
+}
+
+// MARK: - Sessions
+
+extension HotlineServer {
+  /// Everything about one connection: who it is once logged in, and how far along it is.
+  struct Session: Sendable {
+    enum Stage: Sendable, Equatable {
+      /// Waiting for the client to say hello.
+      case greeting
+      /// Waiting for it to log in.
+      case loggingIn
+      /// Logged in; a classic client reading the agreement before it's let in.
+      case agreeing
+      /// In, and shown to everyone.
+      case active
+    }
+
+    let connection: HotlineServerConnection
+    var stage: Stage = .greeting
+    var userID: UInt16 = 0
+    var name: String = ""
+    var iconID: UInt16 = 0
+    var options: HotlineUserOptions = []
+    var automaticResponse: String?
+    /// The account they logged in with, or nil for a guest without one.
+    var login: String?
+    /// Whether they're this Mac's own Hotline, in with a login the server handed it, who can do
+    /// everything whatever happens to the accounts.
+    var isHost = false
+    var access: HotlineUserAccessOptions = []
+    var clientVersion: Int = 0
+    var textEncoding: HotlineTextEncoding = .utf8
+    /// Whether what they've sent has shown how they write, which then doesn't change.
+    var encodingIsKnown = false
+    var connectedAt = Date.now
+    var lastActivity = ContinuousClock.now
+    var isIdle = false
+    /// Their visit, in the server's activity, once they're in.
+    var visitID: Int64?
+    /// What they can still say to others, in bytes, for keeping chat and messages to a sensible
+    /// pace, and to how often everyone's told they've changed.
+    var textAllowance = HotlineServerAllowance(burst: 0)
+    var toldSparinglyAt: ContinuousClock.Instant?
+    /// A change to how they show, waiting for them to be able to say it.
+    var announcementPending = false
+    /// The same for requests of every kind, which a flood runs out of.
+    var requestAllowance = HotlineServerAllowance(burst: 0)
+
+    init(connection: HotlineServerConnection) {
+      self.connection = connection
+    }
+
+    /// The status bits clients show: idle, admin, refuses messages, refuses chats.
+    var flags: UInt16 {
+      var flags: UInt16 = 0
+      if self.isIdle { flags |= 0x0001 }
+      if self.access.contains(.canDisconnectUsers) { flags |= 0x0002 }
+      if self.options.contains(.refusePrivateMessages) { flags |= 0x0004 }
+      if self.options.contains(.refusePrivateChat) { flags |= 0x0008 }
+      return flags
+    }
+
+    var user: HotlineUser {
+      HotlineUser(id: self.userID, iconID: self.iconID, status: self.flags, name: self.name)
+    }
+
+    /// How they're named in the log.
+    var displayName: String {
+      self.name.isEmpty ? self.connection.address : self.name
+    }
+
+    /// Who they are in the server's activity: the host, their account, or, for a guest, or anyone
+    /// who hasn't logged in, where they're from.
+    var visitor: HotlineServerVisitor.ID {
+      if self.isHost {
+        return HotlineServerVisitor.host
+      }
+      if let login = self.login, HotlineServerAccount.key(for: login) != Self.guestKey {
+        return HotlineServerVisitor.account(login)
+      }
+      return HotlineServerVisitor.address(self.connection.address)
+    }
+
+    private static let guestKey = HotlineServerAccount.key(for: HotlineServer.guestLogin)
+  }
+
+  /// A private chat: who's in it, who's been asked, and what it's about.
+  struct PrivateChat: Sendable {
+    var members: [UInt16] = []
+    var invited: Set<UInt16> = []
+    var subject: String = ""
+  }
+}
+
+/// The key and certificate a server answers encrypted connections with, and the certificate on
+/// its own, to show.
+public struct HotlineServerTLSIdentity: @unchecked Sendable {
+  public let identity: SecIdentity
+  public let certificate: Data
+
+  public init(identity: SecIdentity, certificate: Data) {
+    self.identity = identity
+    self.certificate = certificate
+  }
+}
+
+/// Banned addresses: those saved, and those banned until the server stops. An IPv6 address is
+/// banned by its /64 network, as `HotlineServerGate.group(of:)` has it, which one machine usually
+/// has the whole of.
+final class HotlineServerBanList: Sendable {
+  private let addresses = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+  /// Whether `address` is banned, itself or by its network.
+  func contains(_ address: String) -> Bool {
+    let group = HotlineServerGate.group(of: address)
+    return self.addresses.withLock { $0.contains(address) || $0.contains(group) }
+  }
+
+  func replace(with addresses: Set<String>) {
+    self.addresses.withLock { $0 = addresses }
+  }
+
+  func insert(_ address: String) {
+    self.addresses.withLock { _ = $0.insert(address) }
+  }
+
+  func remove(_ address: String) {
+    self.addresses.withLock { _ = $0.remove(address) }
+  }
+}
+#endif

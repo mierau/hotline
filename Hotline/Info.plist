@@ -41,6 +41,12 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_hotline._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Hotline finds servers on your network, and lets people on it find yours.</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUEnableInstallerLauncherService</key>

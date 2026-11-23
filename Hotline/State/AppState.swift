@@ -155,6 +155,10 @@ final class AppState {
       let server = window.hotline.serverTitle.isBlank ? "a server" : window.hotline.serverTitle
       return (posts, server)
     }
+    if let hosting = ServerHost.shared.quitLoss {
+      sentences.append(hosting)
+    }
+
     if writing.count == 1, let only = writing.first {
       sentences.append("The \(only.posts) you're writing on \(only.server) will be lost.")
     }

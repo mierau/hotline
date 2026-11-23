@@ -1,0 +1,440 @@
+#if os(macOS)
+import Foundation
+
+extension HotlineServer {
+  // MARK: - Transactions
+
+  /// Handles one transaction from a connection, as far along as it is.
+  func handle(_ transaction: HotlineTransaction, from id: Int) async {
+    guard let session = self.sessions[id], transaction.isReply == 0 else {
+      return
+    }
+    self.noteHowTheyWrite(transaction, from: id)
+
+    switch session.stage {
+    case .greeting:
+      return
+    case .loggingIn:
+      // Hotline clients log in first, so anything else is someone who isn't one.
+      guard transaction.type == .login else {
+        self.replyError(to: transaction, in: id, "Log in first.")
+        await self.end(id, closeAtOnce: false)
+        return
+      }
+      await self.logIn(transaction, from: id)
+    case .agreeing:
+      switch transaction.type {
+      case .agreed:
+        await self.agree(transaction, from: id)
+      case .connectionKeepAlive, .getUserNameList, .getFileNameList, .getNewsCategoryNameList, .getMessageBoard:
+        await self.handleActive(transaction, from: id)
+      default:
+        self.replyError(to: transaction, in: id, "Agree to the agreement first.")
+      }
+    case .active:
+      if transaction.type != .connectionKeepAlive {
+        self.noteActivity(id)
+      }
+      await self.handleActive(transaction, from: id)
+    }
+  }
+
+  private func handleActive(_ transaction: HotlineTransaction, from id: Int) async {
+    switch transaction.type {
+    case .agreed:
+      await self.agree(transaction, from: id)
+    case .connectionKeepAlive:
+      self.reply(to: transaction, in: id)
+    case .sendChat:
+      self.chat(transaction, from: id)
+    case .sendInstantMessage:
+      self.privateMessage(transaction, from: id)
+    case .getUserNameList:
+      self.listUsers(transaction, from: id)
+    case .getClientInfoText:
+      self.userInfo(transaction, from: id)
+    case .setClientUserInfo:
+      self.changeUserInfo(transaction, from: id)
+    case .userBroadcast:
+      self.broadcast(transaction, from: id)
+    case .disconnectUser:
+      await self.disconnectUser(transaction, from: id)
+    case .inviteToNewChat:
+      self.inviteToNewChat(transaction, from: id)
+    case .inviteToChat:
+      self.inviteToChat(transaction, from: id)
+    case .rejectChatInvite:
+      self.rejectChatInvite(transaction, from: id)
+    case .joinChat:
+      self.joinChat(transaction, from: id)
+    case .leaveChat:
+      self.leaveChat(transaction, from: id)
+    case .setChatSubject:
+      self.setChatSubject(transaction, from: id)
+    case .getAccounts:
+      await self.listAccounts(transaction, from: id)
+    case .getUser:
+      await self.openAccount(transaction, from: id)
+    case .newUser:
+      await self.createAccount(transaction, from: id)
+    case .setUser:
+      await self.changeAccount(transaction, from: id)
+    case .deleteUser:
+      await self.deleteAccount(transaction, from: id)
+    case .getFileNameList, .getNewsCategoryNameList:
+      // Files and news come later. An empty list now keeps clients from waiting for one.
+      self.reply(to: transaction, in: id)
+    case .getMessageBoard:
+      self.reply(to: transaction, in: id) { reply, encoding in
+        reply.setFieldText(type: .data, val: "", encoding: encoding)
+      }
+    case .downloadBanner:
+      self.offerBanner(transaction, from: id)
+    default:
+      self.replyError(to: transaction, in: id, "This server can't do that yet.")
+    }
+  }
+
+  /// Learns from the text someone sends whether they write UTF-8 or Mac OS Roman, once it shows.
+  private func noteHowTheyWrite(_ transaction: HotlineTransaction, from id: Int) {
+    guard self.sessions[id]?.encodingIsKnown == false else {
+      return
+    }
+    let textFields: [HotlineTransactionFieldType] = [.data, .userName, .chatSubject, .quotingMessage, .automaticResponse]
+    for field in transaction.fields where textFields.contains(field.type) {
+      if let encoding = HotlineTextEncoding.evidence(in: field.data) {
+        self.sessions[id]?.textEncoding = encoding
+        self.sessions[id]?.encodingIsKnown = true
+        return
+      }
+    }
+  }
+
+  /// Notes someone did something, so they're no longer idle if they were.
+  private func noteActivity(_ id: Int) {
+    self.sessions[id]?.lastActivity = .now
+    if self.sessions[id]?.isIdle == true {
+      self.sessions[id]?.isIdle = false
+      self.announceChange(of: id)
+    }
+  }
+
+  // MARK: - Logging In
+
+  private func logIn(_ request: HotlineTransaction, from id: Int) async {
+    guard let connection = self.sessions[id]?.connection else {
+      return
+    }
+    let address = connection.address
+    let login = HotlineServerText.deobfuscated(request.getField(type: .userLogin))?.trimmingCharacters(in: .whitespaces) ?? ""
+    let password = HotlineServerText.deobfuscated(request.getField(type: .userPassword)) ?? ""
+    let version = request.getField(type: .versionNumber)?.getInteger() ?? 0
+    // This Mac's own Hotline, with the login the server handed it, is never turned away, however
+    // anyone else coming from this Mac has done.
+    let isHostLogin = connection.isLoopback && login == Self.adminLogin && self.oneTimeLogins[password].map { $0 > .now } == true
+
+    if !isHostLogin, self.banList.contains(address) {
+      self.replyError(to: request, in: id, "You're banned from this server.")
+      self.activity.turnedAway(address, because: .banned)
+      await self.end(id, closeAtOnce: false)
+      return
+    }
+    if !isHostLogin, self.isLockedOut(address) {
+      self.replyError(to: request, in: id, "Too many failed logins. Try again in a minute.")
+      self.activity.turnedAway(address, because: .lockedOut)
+      await self.end(id, closeAtOnce: false)
+      return
+    }
+
+    // Who they are, if they can come in. Every login that names an account takes as long to
+    // check, whether there's an account by that name or not, so how long it takes says nothing.
+    let isGuest = login.isEmpty || login.caseInsensitiveCompare(Self.guestLogin) == .orderedSame
+    var account: HotlineServerAccount?
+    var verdict = Verdict.incorrect
+    var isHost = false
+    if isGuest {
+      if self.configuration.allowsGuests {
+        account = try? await self.database.account(login: Self.guestLogin)
+        // Guests come in whatever password their client sends, unless the guest account has one.
+        if let stored = account?.password {
+          verdict = await Self.verify(password, stored)
+        } else {
+          verdict = .correct
+        }
+      }
+    } else if isHostLogin, let expires = self.oneTimeLogins.removeValue(forKey: password), expires > .now {
+      let saved = try? await self.database.account(login: Self.adminLogin)
+      account = HotlineServerAccount(login: Self.adminLogin, name: saved?.name ?? "Administrator", access: .admin)
+      verdict = .correct
+      isHost = true
+    } else if let found = try? await self.database.account(login: login) {
+      account = found
+      verdict = await Self.verify(password, found.password)
+    } else {
+      verdict = await Self.verifyNoAccount(password)
+    }
+
+    guard self.sessions[id]?.stage == .loggingIn else {
+      return
+    }
+    switch verdict {
+    case .correct:
+      break
+    case .busy:
+      self.replyError(to: request, in: id, "The server is busy. Try again in a moment.")
+      self.activity.turnedAway(address, because: .busy)
+      await self.end(id, closeAtOnce: false)
+      return
+    case .incorrect:
+      for (key, _) in HotlineServerGate.counted(address) {
+        self.failedLogins[key, default: []].append(.now)
+      }
+      if isGuest, !self.configuration.allowsGuests {
+        self.activity.turnedAway(address, because: .noGuests)
+      } else {
+        // Counted by what they tried, so a run of guesses at one account shows as one.
+        let tried = HotlineServerText.name(isGuest ? Self.guestLogin : login)
+        self.activity.count(.failedLogin, visitor: HotlineServerVisitor.address(address), key: tried, lull: HotlineServerActivityLog.lull) { entry in
+          entry.address = address
+        }
+      }
+      self.replyError(to: request, in: id, isGuest && !self.configuration.allowsGuests ? "This server doesn't take guests." : "Incorrect login.")
+      await self.end(id, closeAtOnce: false)
+      return
+    }
+
+    // The account as it is now, as it could have changed, or gone, while the password was being
+    // checked.
+    if !isHost, let checked = account {
+      account = try? await self.database.account(login: checked.login)
+      guard self.sessions[id]?.stage == .loggingIn else {
+        return
+      }
+      // Gone, or its password changed since it was checked.
+      if account == nil && !isGuest || account.map({ $0.password != checked.password }) == true {
+        self.replyError(to: request, in: id, "Incorrect login.")
+        await self.end(id, closeAtOnce: false)
+        return
+      }
+    }
+
+    let access = account?.access ?? (isGuest ? .guest : [])
+    let given = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
+    let fallback = HotlineServerText.name(account?.name ?? "").isEmpty ? "Guest" : HotlineServerText.name(account?.name ?? "")
+    let name = access.contains(.canUseAnyName) && !given.isEmpty ? given : fallback
+
+    guard var session = self.sessions[id] else {
+      return
+    }
+    session.userID = self.allocateUserID()
+    session.name = name
+    session.iconID = request.getField(type: .userIconID)?.getUInt16() ?? session.iconID
+    session.login = account?.login ?? Self.guestLogin
+    session.access = access
+    session.isHost = isHost
+    session.clientVersion = version
+    if !session.encodingIsKnown {
+      // Classic clients from 1.5 on write Mac OS Roman. This one, which says it's 1.2.3, and
+      // most others since write UTF-8.
+      session.textEncoding = version >= 150 ? .macOSRoman : .utf8
+    }
+    session.stage = version >= 150 ? .agreeing : .loggingIn
+    self.sessions[id] = session
+
+    self.reply(to: request, in: id) { reply, encoding in
+      reply.setFieldUInt16(type: .versionNumber, val: Self.version)
+      reply.setFieldText(type: .serverName, val: self.configuration.name, encoding: encoding)
+    }
+    self.sendAgreement(to: id)
+
+    if version >= 150 {
+      // A classic client reads the agreement first, and says when it's agreed.
+      self.expire(id, ifStillAt: .agreeing, after: self.configuration.limits.agreementTimeout)
+    } else {
+      await self.activate(id)
+    }
+  }
+
+  /// The agreement, or that there isn't one, which clients from 1.5 on wait for after logging in.
+  private func sendAgreement(to id: Int) {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    var agreement = self.newTransaction(.showAgreement)
+    let text = self.configuration.agreement.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty || !self.configuration.showsAgreement || session.access.contains(.canSkipAgreement) {
+      agreement.setFieldUInt16(type: .noServerAgreement, val: 1)
+    } else {
+      agreement.setFieldText(type: .data, val: HotlineServerText.lineBreaks(self.configuration.agreement, for: session.textEncoding), encoding: session.textEncoding)
+    }
+    self.send(agreement, to: session)
+  }
+
+  /// Someone agreed to the agreement, saying who they are as they do: a classic client is let in
+  /// now, and anyone else's name, icon and options are brought up to date.
+  private func agree(_ request: HotlineTransaction, from id: Int) async {
+    guard var session = self.sessions[id] else {
+      return
+    }
+    let before = (session.name, session.iconID, session.flags)
+    if session.access.contains(.canUseAnyName),
+       let name = HotlineServerText.read(request.getField(type: .userName), limit: 1_024).map({ HotlineServerText.name($0) }), !name.isEmpty {
+      session.name = name
+    }
+    if let icon = request.getField(type: .userIconID)?.getUInt16() {
+      session.iconID = icon
+    }
+    if let options = request.getField(type: .options)?.getInteger() {
+      session.options = HotlineUserOptions(rawValue: UInt16(truncatingIfNeeded: options))
+    }
+    session.automaticResponse = HotlineServerText.read(request.getField(type: .automaticResponse), limit: HotlineServerText.responseLimit.bytes * 2).map(Self.automaticResponse)
+    self.sessions[id] = session
+    self.reply(to: request, in: id)
+
+    if session.stage == .agreeing {
+      await self.activate(id)
+    } else {
+      if before.0 != session.name {
+        self.noteRename(of: session, from: before.0)
+      }
+      if before != (session.name, session.iconID, session.flags) {
+        self.announceChangeSoon(of: id)
+      }
+    }
+  }
+
+  /// Lets someone in: they're told what they can do, and everyone else that they've arrived.
+  func activate(_ id: Int) async {
+    guard var session = self.sessions[id] else {
+      return
+    }
+    session.stage = .active
+    session.lastActivity = .now
+    session.textAllowance = HotlineServerAllowance(burst: self.configuration.limits.textBurst)
+    self.sessions[id] = session
+    self.userConnections[session.userID] = id
+
+    var access = self.newTransaction(.userAccess)
+    access.setFieldUInt64(type: .userAccess, val: session.access.rawValue)
+    self.send(access, to: session)
+
+    for other in self.activeSessions() where other.connection.id != id {
+      self.send(self.userChange(session, for: other), to: other)
+    }
+    // Classic clients from 1.5.1 on learn there's a banner this way. Hotline's own asks for it.
+    if session.clientVersion >= 151 {
+      self.announceBanner(to: [session])
+    }
+    if self.configuration.recordsChat {
+      self.tellInChat(session, HotlineServerText.chatIsRecorded)
+    }
+    self.eventSink.yield(.personJoined(self.person(session)))
+
+    var visit = self.entry(.visit, about: session)
+    visit.iconID = session.iconID
+    visit.clientVersion = session.clientVersion
+    visit.isSecure = session.connection.isEncrypted
+    visit.started = session.connectedAt
+    visit.ended = nil
+    self.sessions[id]?.visitID = self.activity.beginVisit(visit)
+    self.statistics.count(\.visits)
+    await self.updateTrackers()
+  }
+
+  /// Notes someone changed their name, counting changes made one soon after another together.
+  func noteRename(of session: Session, from old: String) {
+    self.activity.count(.renamed, visitor: session.visitor, lull: .seconds(60)) { entry in
+      if entry.count == 1 {
+        entry.detail = old
+      }
+      entry.name = session.name
+      entry.address = session.connection.address
+      entry.login = session.login
+      entry.iconID = session.iconID
+    }
+  }
+
+  // MARK: - Guessing
+
+  /// Whether an address, or its IPv6 /64, has failed to log in too often lately, or its /48,
+  /// which gets several times as many.
+  private func isLockedOut(_ address: String) -> Bool {
+    let now = ContinuousClock.now
+    let limit = self.configuration.limits.maxFailedLogins
+    return HotlineServerGate.counted(address).contains { key, share in
+      self.failedLogins[key, default: []].count { now - $0 < .seconds(60) } >= limit.multipliedSaturated(by: share)
+    }
+  }
+
+  enum Verdict: Equatable {
+    case correct
+    case incorrect
+    /// Too many are being checked already, as in a flood of logins.
+    case busy
+  }
+
+  /// Whether `password` is the account's, worked out on the server's threads for hashing, which
+  /// only take a couple at once. An account without a password takes an empty one, and no one's
+  /// password is longer than a password can be.
+  static func verify(_ password: String, _ stored: HotlineServerPassword?) async -> Verdict {
+    guard let stored else {
+      return password.isEmpty ? .correct : .incorrect
+    }
+    guard password.utf8.count <= HotlineServerPassword.maximumLength else {
+      return .incorrect
+    }
+    guard let matches = await HotlineServerWork.hash({ stored.matches(password) }) else {
+      return .busy
+    }
+    return matches ? .correct : .incorrect
+  }
+
+  /// Takes as long as checking a password would, for a login with no account, which is incorrect
+  /// whatever it is.
+  static func verifyNoAccount(_ password: String) async -> Verdict {
+    guard password.utf8.count <= HotlineServerPassword.maximumLength else {
+      return .incorrect
+    }
+    let checked: Void? = await HotlineServerWork.hash { _ = HotlineServerPassword(password) }
+    return checked == nil ? .busy : .incorrect
+  }
+
+  // MARK: - Starting Out
+
+  /// Gets it ready to be looked after, whether or not it's started: the accounts every server
+  /// starts with, the first time, and the bans it's kept.
+  public func prepare() async throws {
+    try await self.prepareAccounts()
+    try await self.loadBans()
+  }
+
+  /// Makes the accounts every server starts with, the first time: `admin`, whose password no one
+  /// knows until it's set, and `guest`, with what guests can do.
+  public func prepareAccounts() async throws {
+    guard try await self.database.countAccounts() == 0 else {
+      return
+    }
+    var random = SystemRandomNumberGenerator()
+    let unknown = Data((0..<24).map { _ in UInt8.random(in: .min ... .max, using: &random) }).base64EncodedString()
+    try await self.database.insert(HotlineServerAccount(
+      login: Self.adminLogin, name: "Administrator", access: .admin,
+      password: HotlineServerPassword(unknown)
+    ))
+    try await self.database.insert(HotlineServerAccount(login: Self.guestLogin, name: "Guest", access: .guest))
+  }
+
+  /// Takes up the bans saved, dropping any that have run out.
+  func loadBans() async throws {
+    let now = Date.now
+    var addresses = Set<String>()
+    for ban in try await self.database.bans() {
+      if let expires = ban.expires, expires <= now {
+        try await self.database.removeBan(id: ban.id)
+      } else {
+        addresses.insert(ban.address)
+      }
+    }
+    self.banList.replace(with: addresses)
+  }
+}
+#endif

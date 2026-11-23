@@ -277,6 +277,7 @@ struct ServerView: View {
           .sheet(isPresented: self.$state.accountsShown) {
             AccountManagerView()
               .environment(self.model)
+              .environment(\.accountManager, self.model)
               .frame(width: 400, height: 450)
               .presentationSizing(.fitted)
           }

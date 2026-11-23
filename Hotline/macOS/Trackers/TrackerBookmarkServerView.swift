@@ -102,7 +102,7 @@ struct TrackerBookmarkServerView: View {
 ///
 /// The animation is interpolated by the render server, so it costs the app no
 /// per-frame main thread work and stops drawing whenever the window is off screen.
-private struct PulsingDot: NSViewRepresentable {
+struct PulsingDot: NSViewRepresentable {
   let color: NSColor
 
   func makeNSView(context: Context) -> PulsingDotView {
@@ -114,7 +114,7 @@ private struct PulsingDot: NSViewRepresentable {
   }
 }
 
-private final class PulsingDotView: NSView {
+final class PulsingDotView: NSView {
   private static let pulseKey = "pulse"
   private static let pulseDuration: CFTimeInterval = 3.0
 

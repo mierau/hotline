@@ -1,0 +1,449 @@
+import Foundation
+import Network
+import NetSocket
+import SQLite3
+import Testing
+@testable import Hotline
+
+/// What a server keeps of what happens on it, for its host to look back on: who came and went,
+/// who was turned away, what admins did, and only while it's recorded, the chat.
+@Suite(.serialized, .timeLimit(.minutes(1)))
+struct ServerActivityTests {
+  @Test func visitsAreKeptWithWhoTheyWereAndHowLong() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada", icon: 191)
+    let guest = HotlineServerVisitor.address("127.0.0.1")
+
+    let visit = try #require(await written(local, of: guest) { $0.kind == .visit })
+    #expect(visit.name == "Ada")
+    #expect(visit.iconID == 191)
+    #expect(visit.address == "127.0.0.1")
+    #expect(visit.ended == nil)
+    #expect((visit.clientVersion ?? 0) > 0)
+    #expect(visit.isSecure == false)
+
+    await ada.disconnect()
+    #expect(await written(local, of: guest) { $0.kind == .visit && $0.ended != nil } != nil)
+    // Who they are now, as the people on show it, is who their activity's by.
+    #expect(await local.server.people().isEmpty)
+  }
+
+  @Test func connectionsTurnedAwayAreCountedTogether() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) { $0.limits.newConnectionsPerMinutePerAddress = 2 }
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.7"
+    var sockets: [RawClient] = []
+    for _ in 0..<6 {
+      if let client = try? await RawClient.connect(to: local.port) {
+        sockets.append(client)
+      }
+    }
+    defer { Task { for socket in sockets { await socket.close() } } }
+
+    let flood = HotlineServerVisitor.address("203.0.113.7")
+    let turnedAway = try #require(await written(local, of: flood) { $0.kind == .turnedAway && $0.count == 4 })
+    #expect(turnedAway.reason == .tooOften)
+    #expect(turnedAway.address == "203.0.113.7")
+    #expect(try await local.database.activity(of: flood).count { $0.kind == .turnedAway } == 1)
+  }
+
+  @Test func failedLoginsAreCountedByWhatWasTried() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "198.51.100.4"
+    for _ in 0..<3 {
+      _ = try? await local.connect(name: "Guesser", login: "admin", password: "guess")
+    }
+    let guesser = HotlineServerVisitor.address("198.51.100.4")
+    let failed = try #require(await written(local, of: guesser) { $0.kind == .failedLogin && $0.count == 3 })
+    #expect(failed.detail == "admin")
+  }
+
+  @Test func privateMessagesAreCountedButNeverKept() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "192.0.2.1"
+    let ada = try await local.connect(name: "Ada")
+    addresses.current = "192.0.2.2"
+    let bea = try await local.connect(name: "Bea")
+    defer { Task { await ada.disconnect(); await bea.disconnect() } }
+    let beaID = try await local.userID(of: "Bea")
+
+    for index in 1...3 {
+      try await ada.client.sendInstantMessage("secret \(index)", to: beaID)
+    }
+    let ada192 = HotlineServerVisitor.address("192.0.2.1")
+    let messages = try #require(await written(local, of: ada192) { $0.kind == .privateMessages && $0.count == 3 })
+    #expect(messages.name == "Ada")
+    // Neither what was said, nor to whom.
+    let everything = try await local.database.activity(of: nil, limit: 1_000)
+    #expect(!everything.contains { ($0.detail ?? "").contains("secret") })
+    #expect(!everything.contains { $0.kind == .privateMessages && $0.detail != nil })
+  }
+
+  @Test func chatIsKeptOnlyWhileItsRecordedAndEveryoneIsTold() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    let guest = HotlineServerVisitor.address("127.0.0.1")
+
+    try await ada.client.sendChat("before")
+    _ = await ada.events.first { if case .chatMessage(let text) = $0, text.contains("before") { text } else { nil } }
+
+    var configuration = local.configuration
+    configuration.recordsChat = true
+    try await local.server.update(configuration)
+    #expect(await ada.events.first { if case .chatMessage(let text) = $0, text == "\r *** Chat on this server is now recorded." { text } else { nil } } != nil)
+
+    try await ada.client.sendChat("after")
+    let line = try #require(await written(local, of: guest) { $0.kind == .chat })
+    #expect(line.detail == "after")
+    #expect(line.name == "Ada")
+    #expect(try await local.database.activity(of: nil, limit: 1_000).contains { $0.detail == "before" } == false)
+
+    // Whoever comes in now is told as they do.
+    let bea = try await local.connect(name: "Bea")
+    defer { Task { await bea.disconnect() } }
+    #expect(await bea.events.first { if case .chatMessage(let text) = $0, text == "\r *** Chat on this server is recorded." { text } else { nil } } != nil)
+
+    configuration.recordsChat = false
+    try await local.server.update(configuration)
+    #expect(await bea.events.first { if case .chatMessage(let text) = $0, text == "\r *** Chat on this server is no longer recorded." { text } else { nil } } != nil)
+  }
+
+  @Test func renamesOneAfterAnotherAreCountedTogether() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    try await ada.client.setClientUserInfo(username: "Bee", iconID: 128, options: [], autoresponse: nil)
+    _ = await eventually { await local.server.people().first { $0.name == "Bee" } }
+    try await ada.client.setClientUserInfo(username: "B", iconID: 128, options: [], autoresponse: nil)
+
+    let guest = HotlineServerVisitor.address("127.0.0.1")
+    let renamed = try #require(await written(local, of: guest) { $0.kind == .renamed && $0.count == 2 })
+    #expect(renamed.name == "B")
+    #expect(renamed.detail == "Ada")
+  }
+
+  @Test func whatAdminsDoIsKeptWithWhoDidIt() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    let host = try await local.connectAsAdmin(name: "Dustin")
+    defer { Task { await host.disconnect() } }
+    addresses.current = "203.0.113.20"
+    _ = try await local.connect(name: "Ada")
+    let adaID = try await local.userID(of: "Ada")
+
+    try await host.client.disconnectUser(userID: adaID, options: .temporarilyBan, name: "Ada")
+    let ada = HotlineServerVisitor.address("203.0.113.20")
+    let banned = try #require(await written(local, of: ada) { $0.kind == .bannedForNow })
+    #expect(banned.actor == HotlineServerVisitor.host)
+    #expect(banned.actorName == "Dustin")
+    #expect(banned.name == "Ada")
+    // Among what the admin did too.
+    #expect(try await local.database.activity(of: HotlineServerVisitor.host).contains { $0.id == banned.id })
+
+    try await host.client.createUser(name: "Bea", login: "bea", password: "hunter2", access: HotlineUserAccessOptions.guest.rawValue)
+    let made = try #require(await written(local, of: HotlineServerVisitor.account("bea")) { $0.kind == .accountCreated })
+    #expect(made.detail == "bea")
+    #expect(made.actor == HotlineServerVisitor.host)
+    // An account no one's come in with yet isn't among who's been seen.
+    let seen = try await local.database.visitors(since: .distantPast)
+    #expect(!seen.contains { $0.id == HotlineServerVisitor.account("bea") })
+  }
+
+  @Test func theHostCanBanSomeoneWhosLeftAndLetThemBackIn() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.9"
+    let ada = try await local.connect(name: "Ada")
+    await ada.disconnect()
+    let visitor = HotlineServerVisitor.address("203.0.113.9")
+    _ = await written(local, of: visitor) { $0.kind == .visit && $0.ended != nil }
+
+    await local.server.ban(visitor: visitor, address: "203.0.113.9", name: "Ada", permanently: true)
+    #expect(local.server.isBanned("203.0.113.9"))
+    #expect(try await local.database.bans().map(\.address) == ["203.0.113.9"])
+    let banned = try #require(await written(local, of: visitor) { $0.kind == .bannedForGood })
+    #expect(banned.actor == HotlineServerVisitor.host)
+    #expect(banned.actorName == nil)
+    await #expect(throws: (any Error).self) {
+      _ = try await local.connect(name: "Ada again")
+    }
+
+    await local.server.liftBan(address: "203.0.113.9", visitor: visitor, name: "Ada")
+    #expect(!local.server.isBanned("203.0.113.9"))
+    #expect(await written(local, of: visitor) { $0.kind == .unbanned } != nil)
+    let back = try await local.connect(name: "Ada")
+    await back.disconnect()
+  }
+
+  @Test func everyoneSeenIsSummedUp() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) { $0.limits.newConnectionsPerMinutePerAddress = 1 }
+    defer { Task { await local.stop() } }
+    addresses.current = "192.0.2.10"
+    let first = try await local.connect(name: "Ada")
+    await first.disconnect()
+    try await Task.sleep(for: .milliseconds(100))
+    // The same place again soon after, under another name, is turned away, as it's once a minute.
+    _ = try? await local.connect(name: "Ace")
+    let place = HotlineServerVisitor.address("192.0.2.10")
+    _ = await written(local, of: place) { $0.kind == .turnedAway }
+
+    let seen = try #require(try await local.database.visitors(since: .distantPast).first { $0.id == place })
+    #expect(seen.visits == 1)
+    #expect(seen.turnedAway == 1)
+    #expect(seen.name == "Ada")
+    #expect(seen.address == "192.0.2.10")
+    #expect(seen.kind == .address)
+  }
+
+  @Test func activityOlderThanItsKeptForGoes() async throws {
+    let local = try await LocalServer.start { $0.activityDays = 1 }
+    defer { Task { await local.stop() } }
+    let long = Date.now.addingTimeInterval(-2 * 86_400)
+    local.database.activity.note(HotlineServerActivity(kind: .started, started: long, ended: long))
+    local.database.activity.note(HotlineServerActivity(kind: .stopped))
+    await local.server.writeActivity()
+    await local.server.pruneActivity()
+    let kept = try await local.database.activity(of: nil, limit: 100)
+    #expect(!kept.contains { $0.started < .now.addingTimeInterval(-86_400) })
+    #expect(kept.contains { $0.kind == .stopped })
+  }
+
+  @Test func howBusyItsBeenIsCountedByTheHour() async throws {
+    let database = try HotlineServerDatabase(url: nil)
+    let counter = database.statistics
+    let now = Date.now
+    let earlier = now.addingTimeInterval(-3 * 3_600)
+    let longAgo = now.addingTimeInterval(-30 * 3_600)
+    counter.count(\.visits, at: longAgo)
+    counter.count(\.visits, at: earlier)
+    counter.count(\.chatMessages, by: 3, at: earlier)
+    counter.count(\.visits, at: now)
+    counter.sent(1_000, at: now)
+    counter.received(200, at: now)
+
+    // Counted, and not yet written, it's counted all the same.
+    let pastDay = now.addingTimeInterval(-86_400)
+    #expect(try await database.statistics(since: pastDay) == HotlineServerStatistics(visits: 2, chatMessages: 3, bytesSent: 1_000, bytesReceived: 200))
+    try await database.writeStatistics()
+    #expect(try await database.statistics(since: pastDay) == HotlineServerStatistics(visits: 2, chatMessages: 3, bytesSent: 1_000, bytesReceived: 200))
+    // Written again, an hour adds up.
+    counter.count(\.chatMessages, at: earlier)
+    try await database.writeStatistics()
+    #expect(try await database.statistics(since: pastDay).chatMessages == 4)
+    #expect(try await database.statistics(since: .distantPast).visits == 3)
+
+    try await database.pruneStatistics(before: pastDay)
+    #expect(try await database.statistics(since: .distantPast).visits == 2)
+  }
+
+  @Test func howFastItsSendingIsWorkedOutOverTheLastFewSeconds() {
+    let counter = HotlineServerCounter()
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    for second in 0..<5 {
+      counter.sent(10_000, at: start.addingTimeInterval(Double(second)))
+    }
+    counter.received(5_000, at: start.addingTimeInterval(4))
+    // The second going on isn't whole yet, so it isn't counted.
+    let rates = counter.rates(at: start.addingTimeInterval(5))
+    #expect(rates.sending == 10_000)
+    #expect(rates.receiving == 1_000)
+    #expect(counter.rates(at: start.addingTimeInterval(60)) == (0, 0))
+  }
+
+  @Test func aRealServerCountsWhatHappens() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "192.0.2.1"
+    let ada = try await local.connect(name: "Ada")
+    addresses.current = "192.0.2.2"
+    let bea = try await local.connect(name: "Bea")
+    defer { Task { await ada.disconnect(); await bea.disconnect() } }
+    let beaID = try await local.userID(of: "Bea")
+    try await ada.client.sendChat("hello")
+    try await ada.client.sendChat("anyone?")
+    try await ada.client.sendInstantMessage("hi", to: beaID)
+    _ = await bea.events.first { if case .chatMessage(let text) = $0, text.contains("anyone?") { text } else { nil } }
+
+    let live = await local.server.liveStatistics()
+    #expect(live.people == 2)
+    await local.server.writeActivity()
+    let stats = try await local.database.statistics(since: .now.addingTimeInterval(-3_600))
+    #expect(stats.visits == 2)
+    #expect(stats.chatMessages == 2)
+    #expect(stats.privateMessages == 1)
+    #expect(stats.bytesSent > 0)
+    #expect(stats.bytesReceived > 0)
+  }
+
+  @Test func statisticsFromElsewhereAreKeptToWhatCanBeCounted() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Statistics-\(UUID())")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      database.statistics.count(\.visits, by: 5)
+      try await database.writeStatistics()
+      await database.close()
+    }
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
+    sqlite3_exec(db, "INSERT INTO statistics (hour, visits, bytes_sent) VALUES (1, -7, -9); INSERT INTO statistics (hour, visits) VALUES (99999999999, 1)", nil, nil, nil)
+    sqlite3_close(db)
+
+    let contents = try HotlineServerDatabase.readUntrusted(url)
+    #expect(contents.statistics.count == 2)
+    #expect(contents.statistics[1] == HotlineServerStatistics())
+    let fresh = try HotlineServerDatabase(url: nil)
+    try await fresh.insert(contents)
+    #expect(try await fresh.statistics(since: .distantPast).visits == 5)
+  }
+
+  @Test func theMenuBarShowsNumbersShort() {
+    #expect(HostMenuBarPanel.count(950) == "950")
+    #expect(HostMenuBarPanel.count(1_200) == "1.2K")
+    #expect(HostMenuBarPanel.speed(0) == "0 KB/s")
+    #expect(HostMenuBarPanel.speed(512) == "0.5 KB/s")
+    #expect(HostMenuBarPanel.speed(12_345) == "12 KB/s")
+    #expect(HostMenuBarPanel.speed(1_500_000) == "1.5 MB/s")
+    let stats = HostMenuBarPanel.pastDay(HotlineServerStatistics(visits: 1, chatMessages: 340, downloads: 8, uploads: 2))
+    #expect(stats.map(\.label) == ["Visit", "Chat", "Downloads", "Uploads"])
+    #expect(stats.map(\.value) == ["1", "340", "8", "2"])
+  }
+
+  @Test func whatTheHostSendsEveryoneIsKept() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    await local.server.broadcast("Back in five")
+    #expect(await ada.events.first { if case .serverMessage(let text) = $0, text == "Back in five" { text } else { nil } } != nil)
+    let sent = try #require(await written(local, of: HotlineServerVisitor.host) { $0.kind == .broadcast })
+    #expect(sent.detail == "Back in five")
+    #expect(HostActivityText.line(for: sent, shownFor: nil).subtitle == "Sent to everyone by you")
+  }
+
+  // MARK: - The Log
+
+  @Test func runsAreCountedUntilTheyStopForAWhile() throws {
+    let log = HotlineServerActivityLog(after: 0)
+    let start = Date.now
+    let visitor = HotlineServerVisitor.address("203.0.113.1")
+    for second in 0..<3 {
+      log.count(.turnedAway, visitor: visitor, key: "tooOften", lull: .seconds(60), at: start.addingTimeInterval(Double(second)))
+    }
+    // Another reason is another run.
+    log.count(.turnedAway, visitor: visitor, key: "banned", lull: .seconds(60), at: start)
+    var written = log.take(now: start.addingTimeInterval(3))
+    #expect(written.map(\.count) == [3, 1])
+    #expect(written.first?.ended == start.addingTimeInterval(2))
+
+    // After a lull, a new one.
+    log.count(.turnedAway, visitor: visitor, key: "tooOften", lull: .seconds(60), at: start.addingTimeInterval(120))
+    written = log.take(now: start.addingTimeInterval(120))
+    #expect(written.map(\.count) == [1])
+    #expect(written.first?.id == 3)
+  }
+
+  @Test func aFloodFromEverywhereIsCountedAsFromManyPlaces() throws {
+    let log = HotlineServerActivityLog(after: 0)
+    for index in 0..<(HotlineServerActivityLog.maxRuns + 10) {
+      log.turnedAway("10.\(index / 65_536 % 256).\(index / 256 % 256).\(index % 256)", because: .tooOften)
+    }
+    // Other kinds still have their own room.
+    log.count(.privateMessages, visitor: HotlineServerVisitor.address("192.0.2.1"), lull: .seconds(60))
+    let written = log.take()
+    #expect(written.count == HotlineServerActivityLog.maxRuns + 2)
+    let many = try #require(written.first { $0.detail == HotlineServerActivityLog.manyPlaces })
+    #expect(many.count == 10)
+    #expect(many.visitor == nil)
+    #expect(written.contains { $0.kind == .privateMessages })
+  }
+
+  @Test func activityFromElsewhereIsTidied() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Activity-\(UUID())")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      database.activity.note(HotlineServerActivity(kind: .visit, visitor: HotlineServerVisitor.account("ada"), name: "Ada"))
+      try await database.writeActivity()
+      await database.close()
+    }
+    // Changed by hand: a visitor no server makes, a count out of range, and a kind there isn't.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
+    sqlite3_exec(db, """
+      INSERT INTO activity (id, kind, visitor, started, count, actor) VALUES (2, 'visit', 'evil:x', 1700000000, -5, 'host');
+      INSERT INTO activity (id, kind, visitor, started, count) VALUES (3, 'somethingNew', 'host', 1700000000, 1);
+      INSERT INTO activity (id, kind, visitor, started, count) VALUES (4, 'chat', 'host', 1e300, 1);
+      """, nil, nil, nil)
+    sqlite3_close(db)
+
+    let contents = try HotlineServerDatabase.readUntrusted(url)
+    #expect(contents.activity.map(\.id) == [1, 2])
+    let odd = try #require(contents.activity.last)
+    #expect(odd.visitor == nil)
+    #expect(odd.count == 1)
+    #expect(odd.actor == HotlineServerVisitor.host)
+
+    // Put in a new database, what's noted next comes after it.
+    let fresh = try HotlineServerDatabase(url: nil)
+    try await fresh.insert(contents)
+    #expect(try #require(fresh.activity.note(HotlineServerActivity(kind: .started))) == 3)
+  }
+
+  // MARK: - How It Reads
+
+  @Test func activityReadsForWhoItsShownFor() {
+    let ada = HotlineServerVisitor.address("203.0.113.20")
+    let ban = HotlineServerActivity(id: 1, kind: .bannedForGood, visitor: ada, name: "Ada", address: "203.0.113.20", actor: HotlineServerVisitor.host, actorName: "Dustin")
+    #expect(HostActivityText.line(for: ban, shownFor: nil).title == "Dustin banned Ada for good")
+    #expect(HostActivityText.line(for: ban, shownFor: ada).title == "Banned for good, by Dustin")
+    #expect(HostActivityText.line(for: ban, shownFor: HotlineServerVisitor.host).title == "Banned Ada for good")
+    var byYou = ban
+    byYou.actorName = nil
+    #expect(HostActivityText.line(for: byYou, shownFor: nil).title == "You banned Ada for good")
+
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    let visit = HotlineServerActivity(id: 2, kind: .visit, visitor: ada, started: start, ended: start.addingTimeInterval(7_300), name: "B", clientVersion: 190, isSecure: true)
+    let line = HostActivityText.line(for: visit, shownFor: ada)
+    #expect(line.title == "Connected for 2 hours")
+    #expect(line.subtitle == "As “B”, Hotline 1.9, secure")
+
+    let flood = HotlineServerActivity(id: 3, kind: .turnedAway, visitor: ada, started: start, ended: start.addingTimeInterval(120), address: "203.0.113.20", detail: "tooOften", count: 120)
+    #expect(HostActivityText.line(for: flood, shownFor: nil).title == "203.0.113.20 was turned away 120 times")
+    #expect(HostActivityText.line(for: flood, shownFor: ada).subtitle == "Connecting too often · In 2 minutes")
+
+    let messages = HotlineServerActivity(id: 4, kind: .privateMessages, visitor: ada, started: start, ended: start.addingTimeInterval(30), name: "Ada", count: 40)
+    #expect(HostActivityText.line(for: messages, shownFor: ada).title == "Sent 40 private messages")
+    #expect(HostActivityText.line(for: messages, shownFor: ada).subtitle == "In under a minute")
+
+    let seen = HotlineServerVisitor(id: ada, name: "Bea", otherNames: ["Bee", "B"], address: "192.168.1.31", lastSeen: .now, visits: 3)
+    #expect(HostActivityText.summary(of: seen) == "Guest · also “Bee” and “B”")
+    #expect(HostActivityText.details(of: seen, isOn: true) == "Guest · 192.168.1.31 · 3 visits · on now")
+  }
+}
+
+/// The first entry `match` picks out of what `local`'s server has written of `visitor`'s activity,
+/// or everyone's, having it write what's waiting first, waiting up to five seconds for one.
+private func written(_ local: LocalServer, of visitor: HotlineServerVisitor.ID?, _ match: @escaping @Sendable (HotlineServerActivity) -> Bool) async -> HotlineServerActivity? {
+  await eventually {
+    await local.server.writeActivity()
+    return try? await local.database.activity(of: visitor, limit: 1_000).first(where: match)
+  }
+}
