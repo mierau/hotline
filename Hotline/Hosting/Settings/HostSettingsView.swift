@@ -2,11 +2,12 @@
 import SwiftUI
 
 /// Settings ▸ Server: the server this Mac hosts. At the top is the server itself, as people see it,
-/// with one big button to turn it on or off, and while it's on, who's here and the link to bring
-/// more. The first time, before it's ever been on, that's a welcome instead. Under it are the parts
-/// of setting it up, a row each, saying how they're set, which open as pages of their own, as
-/// System Settings' do. They're there whether it's on or off, so anything can be set up first. Last
-/// are this Mac's own switches for it: opening at login, staying awake, and the menu bar.
+/// with one big button to turn it on or off, and while it's on, how many are here and the link to
+/// bring more. Who they are is in the Activity window. The first time, before it's ever been on,
+/// that's a welcome instead. Under it are the parts of setting it up, a row each, saying how
+/// they're set, which open as pages of their own, as System Settings' do. They're there whether
+/// it's on or off, so anything can be set up first. Last are this Mac's own switches for it:
+/// opening at login, staying awake, and the menu bar.
 struct HostSettingsView: View {
   /// Your server, or another, as a test has it.
   let host: ServerHost
@@ -154,7 +155,7 @@ private struct HostSettingsHome: View {
 // MARK: - Your Server
 
 /// The server itself, at the top: as people see it, with the button to turn it on or off, and while
-/// it's on, who's here, and the link to bring more. A welcome, before it's ever been on.
+/// it's on, how many are here, and the link to bring more. A welcome, before it's ever been on.
 private struct HostHeroSection: View {
   let host: ServerHost
 
@@ -182,16 +183,20 @@ private struct HostWelcome: View {
 
   var body: some View {
     VStack(spacing: 14) {
-      HostHeroPicture(host: self.host, isOn: true)
-        .padding(.top, 8)
+      HostHeroBanner(host: self.host, isOn: true)
       VStack(spacing: 4) {
-        Text("Hotline Server")
-          .font(.title2.weight(.semibold))
+        HostServerTitle(host: self.host, title: "Hotline Server", isOn: true)
+        // Smaller than the title, as System Settings has a pane's few words about itself, and
+        // narrower than the card, so it isn't up against its edges.
         Text("Create your own free, independent community on your network at home or work, or on the internet.")
+          .font(.subheadline)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)
           .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: 280)
       }
+      // A little more room between what it is and what you do than between what you do.
+      .padding(.bottom, 4)
       TextField("Name", text: self.$name, prompt: Text("Name your server"))
         .labelsHidden()
         .textFieldStyle(.roundedBorder)
@@ -221,7 +226,7 @@ private struct HostWelcome: View {
       }
     }
     .frame(maxWidth: .infinity)
-    .padding(.bottom, 8)
+    .padding(.vertical, 8)
   }
 
   /// Sets the name as it's typed, unless it's been emptied.
@@ -233,22 +238,32 @@ private struct HostWelcome: View {
   }
 }
 
-/// Your server, as people see it, on or off, with the button to turn it on or off, how it's doing,
-/// and while it's on, who's here.
+/// Your server, as people see it, on or off, with the button to turn it on or off, and how it's
+/// doing: how many are here, with who they are in the Activity window.
 private struct HostServerCard: View {
   let host: ServerHost
 
   var body: some View {
+    let isOn = self.host.state != .stopped
     VStack(spacing: 14) {
-      HostHeroPicture(host: self.host, isOn: self.host.state != .stopped)
-      // Its name alone, as its description is in the Appearance row below.
-      Text(self.host.configuration.name)
-        .font(.title2.weight(.semibold))
-        .multilineTextAlignment(.center)
-      HostPowerButton(host: self.host)
-      HostStatusLine(host: self.host)
-      if self.host.isRunning, !self.host.people.isEmpty {
-        HostPeopleStrip(host: self.host)
+      HostHeroBanner(host: self.host, isOn: isOn)
+      // Its name alone, as its description is on the Appearance page, and how it's doing under
+      // it, as the welcome has what it's for, before the button that changes it.
+      VStack(spacing: 4) {
+        HostServerTitle(host: self.host, title: self.host.configuration.name, isOn: isOn)
+        HostStatusLine(host: self.host)
+      }
+      .padding(.bottom, 4)
+      // Turning it on, big and alone, as the welcome has it. While it's on, turning it off, with
+      // who's come beside it, as big. Looking back while it's off is on the Advanced page, and in
+      // the menu bar.
+      if self.host.state == .running || self.host.state == .stopping {
+        HStack(spacing: 12) {
+          HostPowerButton(host: self.host, labelWidth: 110)
+          HostActivityButton(host: self.host, size: .extraLarge, labelWidth: 110)
+        }
+      } else {
+        HostPowerButton(host: self.host)
       }
     }
     .frame(maxWidth: .infinity)
@@ -256,9 +271,8 @@ private struct HostServerCard: View {
   }
 }
 
-/// The server's banner, in color while it's on and gray while it's off, or its icon when it has
-/// none.
-private struct HostHeroPicture: View {
+/// The server's banner, when it shows one, in color while it's on and gray while it's off.
+private struct HostHeroBanner: View {
   let host: ServerHost
   let isOn: Bool
 
@@ -271,8 +285,26 @@ private struct HostHeroPicture: View {
         .saturation(self.isOn ? 1 : 0.1)
         .opacity(self.isOn ? 1 : 0.8)
         .accessibilityLabel("Banner")
-    } else {
-      HostIcon(size: 64, isOn: self.isOn)
+    }
+  }
+}
+
+/// The server's name after Hotline's globe, as the server's window shows it to people who connect,
+/// with the lock while it takes secure connections: in color while it's on, and gray while it's
+/// off, as its banner is.
+private struct HostServerTitle: View {
+  let host: ServerHost
+  let title: String
+  let isOn: Bool
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ServerIcon(name: "Server Large", isSecure: self.host.takesSecureConnections)
+        .frame(width: 28, height: 28)
+        .saturation(self.isOn ? 1 : 0.1)
+        .opacity(self.isOn ? 1 : 0.8)
+      Text(self.title)
+        .font(.title2.weight(.semibold))
     }
   }
 }
@@ -283,6 +315,8 @@ private struct HostPowerButton: View {
   let host: ServerHost
   /// What to do first, before it's turned on, like setting a name that's still being typed.
   var willStart: (() -> Void)?
+  /// How wide its title's room is at least: wide alone, and narrower beside another button.
+  var labelWidth: CGFloat = 160
 
   @Environment(\.hostDrawsGlass) private var drawsGlass
   @State private var confirmingStop = false
@@ -298,9 +332,11 @@ private struct HostPowerButton: View {
       }
     } label: {
       Text(self.title)
-        .frame(minWidth: 160)
+        .frame(minWidth: self.labelWidth)
     }
-    .modifier(HostGlassButtonStyle(prominent: !isOn, glass: self.drawsGlass))
+    // Blue to turn it on, and red to turn it off, as that ends everyone's visit.
+    .modifier(HostGlassButtonStyle(prominent: true, glass: self.drawsGlass))
+    .tint(isOn ? Color.red : nil)
     .controlSize(.extraLarge)
     .disabled(self.host.state == .starting || self.host.state == .stopping)
     .confirmationDialog("Turn off your server?", isPresented: self.$confirmingStop) {
@@ -354,60 +390,59 @@ private struct HostGlassButtonStyle: ViewModifier {
   }
 }
 
-/// The way to the Activity window, showing everyone: a small glass capsule.
+/// The way to the Activity window, showing everyone: a glass capsule, small beside other things,
+/// or as big as the button it's beside.
 struct HostActivityButton: View {
   let host: ServerHost
   var title: LocalizedStringKey = "Activity"
+  var size: ControlSize = .small
+  /// How wide its title's room is at least, to match the button beside it.
+  var labelWidth: CGFloat? = nil
 
   @Environment(\.openWindow) private var openWindow
   @Environment(\.hostDrawsGlass) private var drawsGlass
 
   var body: some View {
-    Button(self.title) {
+    Button {
       self.host.requestActivity(of: nil)
       self.openWindow(id: HostActivityWindow.id)
+    } label: {
+      Text(self.title)
+        .frame(minWidth: self.labelWidth)
     }
     .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
-    .controlSize(.small)
+    .controlSize(self.size)
   }
 }
 
-/// How it's doing, under its button, in a line with the way to Activity beside it: on, and for how
-/// long until people come, then how many have, or off. Anything wrong is under it.
+/// How it's doing, under its name: on, and for how long until people come, then how many have, or
+/// off. Anything wrong is under it. While it's turning on or off, as its button says, it's as it
+/// was until it's done, so the buttons under it don't move as one's clicked.
 private struct HostStatusLine: View {
   let host: ServerHost
 
   var body: some View {
-    VStack(spacing: 6) {
+    VStack(spacing: 4) {
       switch self.host.state {
-      case .running:
-        HStack(spacing: 8) {
-          HStack(spacing: 6) {
-            Circle()
-              .fill(.green)
-              .frame(width: 7, height: 7)
-            if let connected = self.connected {
-              Text(connected)
-            } else if let started = self.host.startedAt {
-              // Each minute counted from when it started, so a minute on is said as soon as it's
-              // been one.
-              TimelineView(.periodic(from: started, by: 60)) { context in
-                Text(HostActivityText.uptime(since: started, at: context.date).map { "Server online for \($0)" } ?? "Server is online")
-              }
-            } else {
-              Text("Server is online")
+      case .running, .stopping:
+        HStack(spacing: 6) {
+          Circle()
+            .fill(.green)
+            .frame(width: 7, height: 7)
+          if let connected = self.connected {
+            Text(connected)
+          } else if let started = self.host.startedAt {
+            // Each minute counted from when it started, so a minute on is said as soon as it's
+            // been one.
+            TimelineView(.periodic(from: started, by: 60)) { context in
+              Text(HostActivityText.uptime(since: started, at: context.date).map { "Server online for \($0)" } ?? "Server is online")
             }
+          } else {
+            Text("Server is online")
           }
-          HostActivityButton(host: self.host)
         }
-      case .stopped:
-        // Who came while it was on can still be looked back on.
-        HStack(spacing: 8) {
-          Text("Server is offline")
-          HostActivityButton(host: self.host)
-        }
-      case .starting, .stopping:
-        EmptyView()
+      case .stopped, .starting:
+        Text("Server is offline")
       }
       if let problem = self.host.problem {
         HostProblemText(problem)
@@ -451,93 +486,6 @@ private struct HostProblemText: View {
     }
     .font(.callout)
     .foregroundStyle(.primary)
-  }
-}
-
-/// Who's here, by their icons, doubled as pixels double, each with what can be done about them.
-/// How many, and the way to everyone in the Activity window, are on the status line above it.
-private struct HostPeopleStrip: View {
-  let host: ServerHost
-
-  @Environment(\.openWindow) private var openWindow
-  @State private var messaging: HotlineServerPerson?
-  @State private var banning: HotlineServerPerson?
-
-  /// How many fit across, before the rest are left to the Activity window.
-  private static let shown = 5
-
-  var body: some View {
-    HStack(alignment: .top, spacing: 12) {
-      ForEach(self.host.people.prefix(Self.shown)) { person in
-        HostPersonIcon(person: person)
-          .onTapGesture(count: 2) {
-            self.showActivity(of: person.visitor)
-          }
-          .contextMenu {
-            Button("Show Activity") {
-              self.showActivity(of: person.visitor)
-            }
-            Button("Send Message…") {
-              self.messaging = person
-            }
-            Divider()
-            Button("Disconnect") {
-              Task { await self.host.disconnect(person) }
-            }
-            if person.canBeBanned {
-              Button("Ban…") {
-                self.banning = person
-              }
-            }
-          }
-      }
-    }
-    .sheet(item: self.$messaging) { person in
-      HostMessageSheet(name: person.name) { text in
-        Task { await self.host.message(person, text) }
-      }
-    }
-    .hostBanConfirmation(name: self.banning?.name, isPresented: Binding {
-      self.banning != nil
-    } set: { shown in
-      if !shown {
-        self.banning = nil
-      }
-    }) { permanently in
-      if let person = self.banning {
-        Task { await self.host.ban(person, permanently: permanently) }
-      }
-    }
-  }
-
-  private func showActivity(of visitor: HotlineServerVisitor.ID?) {
-    self.host.requestActivity(of: visitor)
-    self.openWindow(id: HostActivityWindow.id)
-  }
-}
-
-/// Someone here, by their icon, twice its size, and their name, with who they are and where
-/// they're from as its tooltip.
-private struct HostPersonIcon: View {
-  let person: HotlineServerPerson
-
-  var body: some View {
-    VStack(spacing: 4) {
-      Image("Classic/\(self.person.iconID)")
-        .resizable()
-        .interpolation(.none)
-        .frame(width: 32, height: 32)
-      Text(self.person.name)
-        .font(.caption)
-        .foregroundStyle(self.person.isAdmin ? Color.hotlineRed : Color.primary)
-        .lineLimit(1)
-        .truncationMode(.tail)
-    }
-    .frame(width: 56)
-    .opacity(self.person.isIdle ? 0.5 : 1)
-    .contentShape(.rect)
-    .help("\(self.person.name) · \(self.person.login ?? "guest") · \(self.person.address)")
-    .accessibilityElement(children: .combine)
   }
 }
 
@@ -905,7 +853,13 @@ struct HostSettingsLabel: View {
         .accessibilityLabel(self.host.isRunning ? "Online" : "Offline")
       }
     } icon: {
-      HostIcon()
+      // Hotline's globe, as your server shows in people's Servers lists, where the panes above have
+      // squares, as Identity has the icon people see you with.
+      Image("Server Large")
+        .resizable()
+        .scaledToFit()
+        .frame(width: 22, height: 22)
+        .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
     }
   }
 }
