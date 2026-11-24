@@ -326,13 +326,28 @@ private struct HostGlassButtonStyle: ViewModifier {
   }
 }
 
+/// The way to the Activity window, showing everyone: a small glass capsule.
+struct HostActivityButton: View {
+  let host: ServerHost
+  var title: LocalizedStringKey = "Activity"
+
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.hostDrawsGlass) private var drawsGlass
+
+  var body: some View {
+    Button(self.title) {
+      self.host.requestActivity(of: nil)
+      self.openWindow(id: HostActivityWindow.id)
+    }
+    .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
+    .controlSize(.small)
+  }
+}
+
 /// How it's doing, under its button: on, for how long, and who's connected, with the way to
 /// Activity, or off, and anything wrong.
 private struct HostStatusLine: View {
   let host: ServerHost
-
-  @Environment(\.openWindow) private var openWindow
-  @Environment(\.hostDrawsGlass) private var drawsGlass
 
   var body: some View {
     VStack(spacing: 6) {
@@ -352,12 +367,7 @@ private struct HostStatusLine: View {
         }
         HStack(spacing: 8) {
           Text(self.connected)
-          Button("Activity") {
-            self.host.requestActivity(of: nil)
-            self.openWindow(id: HostActivityWindow.id)
-          }
-          .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
-          .controlSize(.small)
+          HostActivityButton(host: self.host)
         }
       case .stopped:
         Text("Server is offline")

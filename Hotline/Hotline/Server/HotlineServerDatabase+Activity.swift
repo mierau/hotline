@@ -10,11 +10,13 @@ extension HotlineServerDatabase {
   // MARK: - Writing
 
   /// Writes what's waiting in the activity log, all at once, and says whether there was any.
-  /// What can't be written goes back to wait for the next time.
+  /// What can't be written goes back to wait for the next time. Unless `keeping`, as while
+  /// activity's kept for no time at all, it's let go of instead.
   @discardableResult
-  public func writeActivity() throws -> Bool {
+  public func writeActivity(keeping: Bool = true) throws -> Bool {
     let entries = self.activity.take()
-    guard !entries.isEmpty else {
+    // Not kept at all, it's let go of, as soon as it's noted.
+    guard !entries.isEmpty, keeping else {
       return false
     }
     do {

@@ -376,18 +376,29 @@ struct HostAdvancedPage: View {
       .disabled(!self.host.canChangeListening)
 
       Section {
-        Toggle(isOn: self.host.binding(\.recordsChat)) {
-          Text("Record public chat")
-          Text("Public chat is recorded in Activity. Private chats and messages are not recorded.")
-        }
-        Picker("Keep activity for", selection: self.host.binding(\.activityDays)) {
+        Picker("Keep activity", selection: self.host.binding(\.activityDays)) {
           ForEach(self.keptForChoices, id: \.days) { choice in
             Text(choice.name)
               .tag(choice.days)
           }
         }
+        // Off, and can't be turned on, while no activity's kept at all, as it's kept there.
+        let keepsActivity = self.host.configuration.activityDays > 0
+        Toggle(isOn: Binding {
+          keepsActivity && self.host.configuration.recordsChat
+        } set: { records in
+          self.host.update { $0.recordsChat = records }
+        }) {
+          Text("Record public chat")
+          Text("Public chat is recorded in Activity. Private chats and messages are not recorded.")
+        }
+        .disabled(!keepsActivity)
       } header: {
-        Text("Activity")
+        HStack {
+          Text("Activity")
+          Spacer()
+          HostActivityButton(host: self.host, title: "Show Activity")
+        }
       }
 
       Section {
@@ -453,12 +464,13 @@ struct HostAdvancedPage: View {
     }
   }
 
-  /// How long activity can be kept, with what it's kept for now, if that's none of them.
+  /// How long activity can be kept, not at all included, with what it's kept for now, if that's
+  /// none of them.
   private var keptForChoices: [(days: Int, name: String)] {
-    var choices = [(7, "1 Week"), (30, "30 Days"), (90, "90 Days"), (365, "1 Year")]
+    var choices = [(0, "Never"), (7, "For 1 Week"), (30, "For 30 Days"), (90, "For 90 Days"), (365, "For 1 Year")]
     let days = self.host.configuration.activityDays
     if !choices.contains(where: { $0.0 == days }) {
-      choices.append((days, days == 1 ? "1 Day" : "\(days) Days"))
+      choices.append((days, days == 1 ? "For 1 Day" : "For \(days) Days"))
       choices.sort { $0.0 < $1.0 }
     }
     return choices.map { (days: $0.0, name: $0.1) }

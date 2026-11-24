@@ -128,6 +128,21 @@ struct ServerActivityTests {
     #expect(ada.events.count { if case .chatMessage(let text) = $0 { text.contains("recorded") } else { false } } == 0)
   }
 
+  @Test func nothingIsKeptWhileActivityIsKeptForNoTime() async throws {
+    let local = try await LocalServer.start {
+      $0.activityDays = 0
+      $0.recordsChat = true
+    }
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    try await ada.client.sendChat("not kept")
+    _ = await ada.events.first { if case .chatMessage(let text) = $0, text.contains("not kept") { text } else { nil } }
+
+    await local.server.writeActivity()
+    #expect(try await local.database.activity(of: nil, limit: 1_000).isEmpty)
+  }
+
   @Test func renamesOneAfterAnotherAreCountedTogether() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }

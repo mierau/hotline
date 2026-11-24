@@ -99,6 +99,8 @@ struct HostActivityView: View {
   /// What everyone else is listed under: the days activity's kept for.
   private var keptFor: String {
     switch self.host.configuration.activityDays {
+    case 0:
+      "Not Kept"
     case 1:
       "Last Day"
     case 7:

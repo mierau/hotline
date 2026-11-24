@@ -788,7 +788,7 @@ public actor HotlineServer {
   /// has happened.
   func writeActivity() async {
     do {
-      if try await self.database.writeActivity() {
+      if try await self.database.writeActivity(keeping: self.configuration.activityDays > 0) {
         self.eventSink.yield(.activityRecorded)
       }
       try await self.database.writeStatistics()

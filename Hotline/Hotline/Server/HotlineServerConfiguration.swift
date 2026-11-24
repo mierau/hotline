@@ -52,7 +52,7 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   /// Whether what's said in the chat is kept in the server's activity. What's said in private
   /// chats and messages never is.
   public var recordsChat: Bool = false
-  /// How many days of activity are kept.
+  /// How many days of activity are kept, or none, for none to be kept at all.
   public var activityDays: Int = 30
   /// Whether people on the internet can connect, and the name they find it by.
   public var internet = Internet()
@@ -60,8 +60,8 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
 
   public init() {}
 
-  /// How long activity can be kept: a day to a year.
-  public static let activityDaysAllowed: ClosedRange<Int> = 1...366
+  /// How long activity can be kept: not at all, or a day to a year.
+  public static let activityDaysAllowed: ClosedRange<Int> = 0...366
 
   /// A banner, ready to send, with the name of the picture it was made from.
   public struct Banner: Codable, Sendable, Equatable, Identifiable {
