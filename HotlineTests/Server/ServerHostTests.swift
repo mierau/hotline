@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Network
 import NetSocket
 import Testing
@@ -126,6 +127,29 @@ struct ServerHostTests {
       #expect(host.configuration.banners.isEmpty)
       #expect(!host.configuration.showsBanner)
       #expect(!FileManager.default.fileExists(atPath: host.bannerURL(banner).path(percentEncoded: false)))
+
+      // Something that isn't a picture is said to be, by name, for whoever chose it to be told
+      // at once, and leaves nothing behind.
+      let notes = FileManager.default.temporaryDirectory.appending(component: "Notes-\(UUID()).txt")
+      try Data("Not a picture".utf8).write(to: notes)
+      defer { try? FileManager.default.removeItem(at: notes) }
+      #expect(await host.addBanners(from: [notes]) == [notes.lastPathComponent])
+      #expect(host.problem == nil)
+      #expect(host.configuration.banners.isEmpty)
+
+      // An SVG, which ImageIO can't read, is drawn as a picture first, and kept as it was.
+      let svg = FileManager.default.temporaryDirectory.appending(component: "Banner-\(UUID()).svg")
+      try Data(##"<svg xmlns="http://www.w3.org/2000/svg" width="234" height="30"><rect width="234" height="30" fill="#3478f6"/></svg>"##.utf8).write(to: svg)
+      defer { try? FileManager.default.removeItem(at: svg) }
+      #expect(await host.addBanners(from: [svg]).isEmpty)
+      let drawn = try #require(host.configuration.banners.first)
+      #expect(drawn.kind == .jpeg)
+      let made = try #require(CGImageSourceCreateWithURL(host.bannerURL(drawn) as CFURL, nil))
+      let properties = try #require(CGImageSourceCopyPropertiesAtIndex(made, 0, nil) as? [CFString: Any])
+      #expect(properties[kCGImagePropertyPixelWidth] as? Int == Int(HotlineServerBanners.size.width))
+      #expect(properties[kCGImagePropertyPixelHeight] as? Int == Int(HotlineServerBanners.size.height))
+      let originals = try FileManager.default.contentsOfDirectory(atPath: host.folder.bannersURL.path(percentEncoded: false))
+      #expect(originals.contains("\(drawn.id.uuidString) Original.svg"))
     }
   }
 

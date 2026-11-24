@@ -298,6 +298,8 @@ struct HostAppearancePage: View {
 
   @State private var editingAgreement = false
   @State private var choosingBanners = false
+  /// Pictures just chosen that couldn't be made banners of, to say so at once.
+  @State private var unusable: [String] = []
 
   var body: some View {
     let configuration = self.host.configuration
@@ -391,10 +393,37 @@ struct HostAppearancePage: View {
     .fileImporter(isPresented: self.$choosingBanners, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
       if case .success(let urls) = result {
         Task {
-          await self.host.addBanners(from: urls)
+          self.unusable = await self.host.addBanners(from: urls)
         }
       }
     }
+    // Said as they're chosen, and gone once read.
+    .alert(self.unusableTitle, isPresented: Binding {
+      !self.unusable.isEmpty
+    } set: { shown in
+      if !shown {
+        self.unusable = []
+      }
+    }) {
+      Button("OK") {}
+    } message: {
+      Text(self.unusableMessage)
+    }
+  }
+
+  private var unusableTitle: String {
+    if self.unusable.count == 1, let name = self.unusable.first {
+      return "Hotline couldn't use “\(name)” as a banner."
+    }
+    return "Hotline couldn't use \(self.unusable.count) of those pictures as banners."
+  }
+
+  private var unusableMessage: String {
+    if self.unusable.count == 1 {
+      return "It may be damaged, or a kind of picture Hotline doesn't support."
+    }
+    let names = self.unusable.map { "“\($0)”" }.formatted(.list(type: .and))
+    return "\(names) may be damaged, or kinds of pictures Hotline doesn't support."
   }
 
   /// Showing the agreement, which has it written first when there isn't one: saving the first
