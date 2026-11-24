@@ -4,8 +4,8 @@ import SwiftUI
 /// The parts of setting up your server that open as pages from their rows in Settings ▸ Server.
 /// Accounts opens as a sheet instead, the same one as for any server you administer.
 enum HostSettingsPage: Hashable {
-  case whoCanJoin
-  case whatPeopleSee
+  case audience
+  case appearance
   case onThisMac
   case advanced
 }
@@ -47,11 +47,11 @@ extension HotlineServerConfiguration {
   }
 }
 
-// MARK: - Who Can Join
+// MARK: - Audience
 
 /// Who can join: the choice, what goes with it, the internet, a domain name and trackers, and
 /// whether guests can.
-struct HostWhoCanJoinPage: View {
+struct HostAudiencePage: View {
   let host: ServerHost
 
   @State private var showingInternet = false
@@ -122,7 +122,7 @@ struct HostWhoCanJoinPage: View {
       }
     }
     .formStyle(.grouped)
-    .navigationTitle("Who Can Join")
+    .navigationTitle("Audience")
     .sheet(isPresented: self.$showingInternet) {
       HostInternetSheet(host: self.host)
     }
@@ -220,11 +220,11 @@ private struct HostReachChoice: View {
   }
 }
 
-// MARK: - What People See
+// MARK: - Appearance
 
 /// What people see of your server: its name and description, in lists of servers, then its banner
 /// and agreement, as they come in.
-struct HostWhatPeopleSeePage: View {
+struct HostAppearancePage: View {
   let host: ServerHost
 
   @State private var editingAgreement = false
@@ -252,7 +252,7 @@ struct HostWhatPeopleSeePage: View {
       }
     }
     .formStyle(.grouped)
-    .navigationTitle("What People See")
+    .navigationTitle("Appearance")
     .sheet(isPresented: self.$editingAgreement) {
       HostAgreementSheet(agreement: self.host.configuration.agreement) { agreement in
         self.host.update { $0.agreement = agreement }

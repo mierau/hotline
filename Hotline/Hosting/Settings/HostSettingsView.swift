@@ -23,10 +23,10 @@ struct HostSettingsView: View {
       HostSettingsHome(host: self.host)
         .navigationDestination(for: HostSettingsPage.self) { page in
           switch page {
-          case .whoCanJoin:
-            HostWhoCanJoinPage(host: self.host)
-          case .whatPeopleSee:
-            HostWhatPeopleSeePage(host: self.host)
+          case .audience:
+            HostAudiencePage(host: self.host)
+          case .appearance:
+            HostAppearancePage(host: self.host)
           case .onThisMac:
             HostOnThisMacPage(host: self.host)
           case .advanced:
@@ -48,11 +48,11 @@ private struct HostSettingsHome: View {
       HostHeroSection(host: self.host)
 
       Section {
-        NavigationLink(value: HostSettingsPage.whoCanJoin) {
-          HostSetupRow(symbol: "person.2.fill", color: .blue, title: "Who Can Join", summary: self.whoCanJoinSummary, warns: self.internetProblem != nil)
+        NavigationLink(value: HostSettingsPage.audience) {
+          HostSetupRow(symbol: "person.2.fill", color: .blue, title: "Audience", summary: self.audienceSummary, warns: self.internetProblem != nil)
         }
-        NavigationLink(value: HostSettingsPage.whatPeopleSee) {
-          HostSetupRow(symbol: "photo.fill", color: .orange, title: "What People See", summary: self.whatPeopleSeeSummary)
+        NavigationLink(value: HostSettingsPage.appearance) {
+          HostSetupRow(symbol: "photo.fill", color: .orange, title: "Appearance", summary: self.appearanceSummary)
         }
         // The same accounts window as for other servers, so a sheet, not a page.
         Button {
@@ -90,14 +90,14 @@ private struct HostSettingsHome: View {
     return HostInternetText.summary(of: failure)
   }
 
-  private var whoCanJoinSummary: String {
+  private var audienceSummary: String {
     if let problem = self.internetProblem {
       return problem
     }
     return self.host.configuration.hostReach.name
   }
 
-  private var whatPeopleSeeSummary: String {
+  private var appearanceSummary: String {
     let description = self.host.configuration.description.trimmingCharacters(in: .whitespacesAndNewlines)
     return description.isEmpty ? "Add a description, banner and agreement" : description
   }
@@ -718,7 +718,7 @@ struct HostInfoButton: View {
 /// The server's icon, in the style of Settings' others: green while it's on.
 struct HostIcon: View {
   /// What's on it, and what the menu bar shows: broadcasting, until the server has an icon of its
-  /// own. Not Wi-Fi, which the menu bar has already, and Who Can Join has for your network.
+  /// own. Not Wi-Fi, which the menu bar has already, and Audience has for your network.
   static let symbol = "dot.radiowaves.left.and.right"
 
   var size: CGFloat = 22
