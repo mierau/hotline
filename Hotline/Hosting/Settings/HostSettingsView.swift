@@ -47,17 +47,21 @@ private struct HostSettingsHome: View {
       HostHeroSection(host: self.host)
 
       Section {
+        // With the icon of who's chosen, as Audience shows it.
+        let reach = self.host.configuration.hostReach
         NavigationLink(value: HostSettingsPage.audience) {
-          HostSetupRow(symbol: "person.2.fill", color: .blue, title: "Audience", summary: self.audienceSummary, warns: self.internetProblem != nil)
+          HostSetupRow(symbol: reach.symbol, symbolScale: reach.symbolScale, color: reach.color, title: "Audience", summary: self.audienceSummary, warns: self.internetProblem != nil)
         }
+        // In every color, as it's how your server looks, so it never matches the row above it.
         NavigationLink(value: HostSettingsPage.appearance) {
-          HostSetupRow(symbol: "photo.fill", color: .orange, title: "Appearance", summary: "Change the look of your server")
+          HostSetupRow(symbol: "photo.fill", fill: self.colorful, title: "Appearance", summary: self.appearanceSummary)
         }
-        // The same accounts window as for other servers, so a sheet, not a page.
+        // The same accounts window as for other servers, so a sheet, not a page. In Hotline's red,
+        // as admins' names are.
         Button {
           self.managingAccounts = true
         } label: {
-          HostSetupRow(symbol: "person.crop.circle.fill", color: .purple, title: "Accounts", summary: self.accountsSummary, showsChevron: true)
+          HostSetupRow(symbol: "person.crop.circle.fill", color: .hotlineRed, title: "Accounts", summary: self.accountsSummary, showsChevron: true)
         }
         .buttonStyle(.plain)
         NavigationLink(value: HostSettingsPage.advanced) {
@@ -106,7 +110,27 @@ private struct HostSettingsHome: View {
     if let problem = self.internetProblem {
       return problem
     }
-    return self.host.configuration.hostReach.name
+    return self.host.configuration.hostReach.summary
+  }
+
+  /// What people see of it beyond its name: how many banners, and whether there's an agreement, as
+  /// Accounts says how many accounts there are, and whether guests can come in.
+  private var appearanceSummary: String {
+    let configuration = self.host.configuration
+    // A banner's only shown while there's one to show.
+    let banners = if !configuration.showsBanner || configuration.banners.isEmpty {
+      "No banner"
+    } else if configuration.banners.count == 1 {
+      "1 banner"
+    } else {
+      "\(configuration.banners.count) banners"
+    }
+    return banners + ", " + (configuration.showsAgreement ? "agreement enabled" : "agreement disabled")
+  }
+
+  /// Appearance's icon, from sunshine to sky.
+  private var colorful: AnyShapeStyle {
+    AnyShapeStyle(LinearGradient(colors: [.yellow, .orange, .pink, .purple, .blue], startPoint: .topLeading, endPoint: .bottomTrailing))
   }
 
   /// How many accounts there are, once they've been counted, and whether guests can come in.
@@ -627,7 +651,10 @@ private struct HostLinkButton: View {
 /// A part of setting it up, as System Settings lists them: its icon, how it's set, and the way in.
 private struct HostSetupRow: View {
   let symbol: String
-  let color: Color
+  /// How big its symbol's drawn, for one that's wider or rounder than most.
+  var symbolScale: CGFloat = 1
+  /// What its icon's square is filled with: a color, as most are, or more than one.
+  let fill: AnyShapeStyle
   let title: String
   let summary: String
   /// Whether how it's set is a problem, to put right.
@@ -638,19 +665,27 @@ private struct HostSetupRow: View {
   var body: some View {
     HStack(spacing: 10) {
       Image(systemName: self.symbol)
-        .font(.system(size: 13, weight: .semibold))
+        .font(.system(size: 13 * self.symbolScale, weight: .semibold))
         .foregroundStyle(.white)
         .frame(width: 26, height: 26)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(self.color.gradient))
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(self.fill))
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 1) {
         Text(self.title)
         Text(self.summary)
           .font(.callout)
           .foregroundStyle(self.warns ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-          .lineLimit(1)
+          // A problem's said in full, over two lines if it needs them.
+          .lineLimit(self.warns ? 2 : 1)
+          .fixedSize(horizontal: false, vertical: self.warns)
       }
       Spacer(minLength: 0)
+      // Beside the way in, as System Settings marks something to put right.
+      if self.warns {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .foregroundStyle(.orange)
+          .accessibilityLabel("Warning")
+      }
       if self.showsChevron {
         Image(systemName: "chevron.right")
           .font(.system(size: 12, weight: .semibold))
@@ -660,6 +695,13 @@ private struct HostSetupRow: View {
     }
     .padding(.vertical, 2)
     .contentShape(.rect)
+  }
+}
+
+extension HostSetupRow {
+  /// One whose icon's in a color, shaded as System Settings' are.
+  init(symbol: String, symbolScale: CGFloat = 1, color: Color, title: String, summary: String, warns: Bool = false, showsChevron: Bool = false) {
+    self.init(symbol: symbol, symbolScale: symbolScale, fill: AnyShapeStyle(color.gradient), title: title, summary: summary, warns: warns, showsChevron: showsChevron)
   }
 }
 

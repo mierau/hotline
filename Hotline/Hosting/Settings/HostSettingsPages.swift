@@ -16,6 +16,7 @@ enum HostReach: Hashable, CaseIterable {
   case community
   case everyone
 
+  /// Its name, as Audience's choices have it, as AirDrop's do.
   var name: String {
     switch self {
     case .network:
@@ -24,6 +25,55 @@ enum HostReach: Hashable, CaseIterable {
       "Just Your Community"
     case .everyone:
       "Everyone"
+    }
+  }
+
+  /// As the main page's Audience row says it, in sentence case, as rows' summaries are.
+  var summary: String {
+    switch self {
+    case .network:
+      "Just your network"
+    case .community:
+      "Just your community"
+    case .everyone:
+      "Everyone"
+    }
+  }
+
+  /// Its icon, in Audience, and on the main page's Audience row, which shows what's chosen.
+  var symbol: String {
+    switch self {
+    case .network:
+      "house.fill"
+    case .community:
+      "person.3.fill"
+    case .everyone:
+      "globe.americas.fill"
+    }
+  }
+
+  /// How big its symbol's drawn, against the house: smaller for the three people, as they're wide,
+  /// and bigger for the globe, as a round symbol looks smaller than a square one as wide, so each
+  /// looks as big as the others in the same shape.
+  var symbolScale: CGFloat {
+    switch self {
+    case .network:
+      1
+    case .community:
+      0.8
+    case .everyone:
+      1.2
+    }
+  }
+
+  var color: Color {
+    switch self {
+    case .network:
+      .orange
+    case .community:
+      .blue
+    case .everyone:
+      .green
     }
   }
 }
@@ -75,17 +125,17 @@ struct HostAudiencePage: View {
     let reach = self.host.configuration.hostReach
     Form {
       Section("Who can reach your server") {
-        HostReachChoice(symbol: "house.fill", color: .orange, reach: .network, caption: "Only people on your local network can connect. Great for home or office servers.", isChosen: reach == .network) {
+        HostReachChoice(reach: .network, caption: "Only people on your local network can connect. Great for home or office servers.", isChosen: reach == .network) {
           self.choose(.network)
         }
         // Unlisted isn't private: anyone with the address can come in, unless guests can't.
         let community = self.host.configuration.allowsGuests
           ? "Anyone with your server's address can join. Great for friends and communities."
           : "Only people with an account can join. Great for private communities."
-        HostReachChoice(symbol: "person.3.fill", symbolSize: 12, color: .blue, reach: .community, caption: community, isChosen: reach == .community) {
+        HostReachChoice(reach: .community, caption: community, isChosen: reach == .community) {
           self.choose(.community)
         }
-        HostReachChoice(symbol: "globe.americas.fill", symbolSize: 18, color: .green, reach: .everyone, caption: "Listed on Hotline trackers for anyone to find. Great for public communities.", isChosen: reach == .everyone) {
+        HostReachChoice(reach: .everyone, caption: "Listed on Hotline trackers for anyone to find. Great for public communities.", isChosen: reach == .everyone) {
           self.choose(.everyone)
         }
       }
@@ -235,11 +285,6 @@ private struct HostServerGlobe: View {
 /// One choice of who can join, with its icon, what it means, and a check in the icon's color while
 /// it's chosen.
 private struct HostReachChoice: View {
-  let symbol: String
-  /// How big its symbol's drawn: smaller for a wide one, and bigger for a round one, which looks
-  /// smaller than a square one as wide, so each looks as big in its circle as the others.
-  var symbolSize: CGFloat = 15
-  let color: Color
   let reach: HostReach
   let caption: String
   let isChosen: Bool
@@ -248,11 +293,11 @@ private struct HostReachChoice: View {
   var body: some View {
     Button(action: self.choose) {
       HStack(spacing: 12) {
-        Image(systemName: self.symbol)
-          .font(.system(size: self.symbolSize, weight: .semibold))
+        Image(systemName: self.reach.symbol)
+          .font(.system(size: 15 * self.reach.symbolScale, weight: .semibold))
           .foregroundStyle(.white)
           .frame(width: 32, height: 32)
-          .background(Circle().fill(self.color.gradient))
+          .background(Circle().fill(self.reach.color.gradient))
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 1) {
           Text(self.reach.name)
@@ -264,7 +309,7 @@ private struct HostReachChoice: View {
         Image(systemName: self.isChosen ? "checkmark.circle.fill" : "circle")
           .font(.title3)
           // In the color of its icon, which ties the check to the choice it's for.
-          .foregroundStyle(self.isChosen ? AnyShapeStyle(self.color.gradient) : AnyShapeStyle(.tertiary))
+          .foregroundStyle(self.isChosen ? AnyShapeStyle(self.reach.color.gradient) : AnyShapeStyle(.tertiary))
           .accessibilityHidden(true)
       }
       .padding(.vertical, 3)
