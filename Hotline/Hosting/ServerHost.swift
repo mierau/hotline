@@ -91,6 +91,10 @@ final class ServerHost {
     self.showsMenuBarItem = affectsThisMac && defaults.bool(forKey: Self.menuBarKey)
     self.keepsMacAwake = affectsThisMac && defaults.bool(forKey: Self.awakeKey)
     self.hasStarted = affectsThisMac && defaults.bool(forKey: Self.startedKey)
+    // The internet side takes the settings now, so a domain in use is where people connect from
+    // the start, as Domain name says, rather than once the server's first on. Nothing's asked of
+    // the router or the internet while it's off.
+    self.updateInternet()
   }
 
   /// A new server's name, after whoever uses this Mac, as "Dustin's Server", to change before it's

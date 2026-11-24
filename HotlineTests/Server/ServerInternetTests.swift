@@ -367,6 +367,27 @@ struct ServerInternetTests {
     #expect(!host.configuration.internet.hasDomain)
   }
 
+  /// A domain in use when Hotline last quit is where people connect as soon as it opens, before
+  /// the server's on, as Domain name says it's used.
+  @MainActor
+  @Test func aDomainInUseIsShownAsHotlineOpens() throws {
+    let cases: [(HotlineServerConfiguration.Internet, String)] = [
+      (.init(isOn: true, name: HotlineServerConfiguration.Name("rustymodem"), usesName: true), "rustymodem.duckdns.org"),
+      (.init(isOn: true, ownDomain: HotlineServerConfiguration.Domain("hotline.example.com"), usesName: true), "hotline.example.com"),
+    ]
+    for (internet, address) in cases {
+      let folder = HotlineServerFolder(url: FileManager.default.temporaryDirectory.appending(component: "Hotline Server Domains \(UUID())"))
+      defer { try? FileManager.default.removeItem(at: folder.url) }
+      var configuration = HotlineServerConfiguration()
+      configuration.internet = internet
+      try folder.save(configuration)
+
+      let host = ServerHost(folder: folder, keychainLabel: "Hotline Server Domains \(UUID())", affectsThisMac: false)
+      #expect(host.configuration.internet.usesName)
+      #expect(host.internetAddress == address)
+    }
+  }
+
   @MainActor
   @Test func portsForwardedByHandAreOpenAtTheAddressFound() async throws {
     let folder = FileManager.default.temporaryDirectory.appending(component: "Hotline Server By Hand \(UUID())")
