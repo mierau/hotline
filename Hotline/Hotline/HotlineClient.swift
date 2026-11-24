@@ -1951,20 +1951,7 @@ public actor HotlineClient {
 
     // How much of each fork there already is, which the server starts after.
     if dataOffset > 0 {
-      transaction.setFieldData(type: .fileResumeData, val: Data(endian: .big) {
-        "RFLT".fourCharCode()
-        UInt16(1)
-        [UInt8](repeating: 0, count: 34)
-        UInt16(2)
-        "DATA".fourCharCode()
-        UInt32(clamping: dataOffset)
-        UInt32.zero
-        UInt32.zero
-        "MACR".fourCharCode()
-        UInt32.zero
-        UInt32.zero
-        UInt32.zero
-      })
+      transaction.setFieldData(type: .fileResumeData, val: HotlineFileResumeData(dataOffset: UInt32(clamping: dataOffset)).data())
     }
 
     let reply = try await self.sendTransaction(transaction)
@@ -2014,11 +2001,55 @@ public actor HotlineClient {
   /// - Parameters:
   ///   - name: File name to upload
   ///   - path: Directory path where the file should be uploaded
-  /// - Returns: Reference number for the upload transfer
-  public func uploadFile(name: String, path: [String]) async throws -> UInt32? {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .uploadFile)
+  ///   - size: How big it is as it's sent, which servers check they have room for
+  ///   - resuming: Whether to pick up the part of it the server has, from an upload of it that
+  ///     didn't finish
+  /// - Returns: Reference number for the upload transfer, and how much of the file the server has
+  ///   already, when it's picking one up
+  public func uploadFile(name: String, path: [String], size: UInt32, resuming: Bool = false) async throws -> (referenceNumber: UInt32, resume: HotlineFileResumeData?)? {
+    let transaction = try Self.uploadFileRequest(id: self.generateTransactionID(), name: name, path: path, size: size, resuming: resuming)
+
+    let reply = try await self.sendTransaction(transaction)
+
+    guard
+      let transferReferenceField = reply.getField(type: .referenceNumber),
+      let referenceNumber = transferReferenceField.getUInt32()
+    else {
+      return nil
+    }
+
+    // A server with none of it to pick up from takes all of it, as Mobius does.
+    let resume = resuming ? reply.getField(type: .fileResumeData).flatMap { HotlineFileResumeData(from: $0.data) } : nil
+    return (referenceNumber, resume)
+  }
+
+  /// What asks to upload a file, as the 1.9 client asks: its name and folder, and how big it is, or,
+  /// picking up one that didn't finish, transfer option 1 instead.
+  static func uploadFileRequest(id: UInt32, name: String, path: [String], size: UInt32, resuming: Bool) throws -> HotlineTransaction {
+    var transaction = HotlineTransaction(id: id, type: .uploadFile)
     transaction.setFieldString(type: .fileName, val: name)
     try transaction.setFieldPath(type: .filePath, val: path)
+    if resuming {
+      transaction.setFieldUInt32(type: .fileTransferOptions, val: 1)
+    } else {
+      transaction.setFieldUInt32(type: .transferSize, val: size)
+    }
+    return transaction
+  }
+
+  /// Request to upload a folder
+  ///
+  /// - Parameters:
+  ///   - name: Folder name to upload
+  ///   - path: Directory path where the folder should be uploaded
+  ///   - resuming: Whether it's going into a folder of the same name the server has, as from an
+  ///     upload of it that didn't finish. Classic servers turn the upload away otherwise, and with
+  ///     it, skip what they have, and pick up any file they have part of.
+  /// - Returns: Reference number for the upload transfer
+  public func uploadFolder(name: String, path: [String], fileCount: UInt32, totalSize: UInt32, resuming: Bool = false) async throws -> UInt32? {
+    print("HotlineClient: uploadFolder request - name='\(name)', path=\(path), fileCount=\(fileCount), totalSize=\(totalSize)")
+
+    let transaction = try Self.uploadFolderRequest(id: self.generateTransactionID(), name: name, path: path, fileCount: fileCount, totalSize: totalSize, resuming: resuming)
 
     let reply = try await self.sendTransaction(transaction)
 
@@ -2031,31 +2062,35 @@ public actor HotlineClient {
 
     return referenceNumber
   }
-  
-  /// Request to upload a folder
-  ///
-  /// - Parameters:
-  ///   - name: Folder name to upload
-  ///   - path: Directory path where the folder should be uploaded
-  /// - Returns: Reference number for the upload transfer
-  public func uploadFolder(name: String, path: [String], fileCount: UInt32, totalSize: UInt32) async throws -> UInt32? {
-    print("HotlineClient: uploadFolder request - name='\(name)', path=\(path), fileCount=\(fileCount), totalSize=\(totalSize)")
 
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .uploadFolder)
+  /// What asks to upload a folder: its name and where it goes, how big it is all told and how many
+  /// items it has, and transfer option 1 when it's going into one the server has.
+  static func uploadFolderRequest(id: UInt32, name: String, path: [String], fileCount: UInt32, totalSize: UInt32, resuming: Bool) throws -> HotlineTransaction {
+    var transaction = HotlineTransaction(id: id, type: .uploadFolder)
     transaction.setFieldString(type: .fileName, val: name)
     try transaction.setFieldPath(type: .filePath, val: path)
     transaction.setFieldUInt32(type: .transferSize, val: totalSize)
     transaction.setFieldUInt16(type: .folderItemCount, val: UInt16(truncatingIfNeeded: fileCount))
-
-    let reply = try await self.sendTransaction(transaction)
-
-    guard
-      let transferReferenceField = reply.getField(type: .referenceNumber),
-      let referenceNumber = transferReferenceField.getUInt32()
-    else {
-      return nil
+    if resuming {
+      transaction.setFieldUInt32(type: .fileTransferOptions, val: 1)
     }
+    return transaction
+  }
 
-    return referenceNumber
+  /// Tells the server a download that's waiting in its line isn't wanted any more, so it can let
+  /// the next one go. Servers older than 1.8.2 don't know it, and Mobius doesn't answer it, so
+  /// nothing waits for an answer.
+  public func killDownload(reference: UInt32) async {
+    guard self.serverVersion >= 182 else {
+      return
+    }
+    try? await self.send(Self.killDownloadRequest(id: self.generateTransactionID(), reference: reference))
+  }
+
+  /// What says a download isn't wanted: its reference number
+  static func killDownloadRequest(id: UInt32, reference: UInt32) -> HotlineTransaction {
+    var transaction = HotlineTransaction(id: id, type: .killDownload)
+    transaction.setFieldUInt32(type: .referenceNumber, val: reference)
+    return transaction
   }
 }

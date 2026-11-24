@@ -19,7 +19,10 @@ public class HotlineFileUploadClient: @MainActor HotlineTransferClient {
 
   private let config: Configuration
 
+  /// What's sent, from where the server has it up to, when it's picking it up
+  private let file: HotlineFlattenedFile
   private var transferSize: Int
+  /// All of it, what the server has included, which counts as sent
   private let transferTotal: Int
   private var transferProgress: Progress
 
@@ -34,14 +37,10 @@ public class HotlineFileUploadClient: @MainActor HotlineTransferClient {
     port: Int,
     tls: TLSPolicy = .disabled,
     reference: UInt32,
+    resume: HotlineFileResumeData? = nil,
     configuration: Configuration = .init()
   ) {
-    // Validate file and get total size
-    guard let payloadSize = FileManager.default.getFlattenedFileSize(fileURL) else {
-      return nil
-    }
-
-    guard FileManager.default.fileExists(atPath: fileURL.path(percentEncoded: false)) else {
+    guard let file = try? HotlineFlattenedFile(file: fileURL, resumingFrom: resume) else {
       return nil
     }
 
@@ -52,8 +51,9 @@ public class HotlineFileUploadClient: @MainActor HotlineTransferClient {
     self.fileURL = fileURL
     self.config = configuration
 
-    self.transferTotal = Int(payloadSize)
-    self.transferSize = 0
+    self.file = file
+    self.transferTotal = file.wholeSize
+    self.transferSize = file.alreadySent
     self.transferProgress = Progress(totalUnitCount: Int64(self.transferTotal))
   }
 
@@ -150,25 +150,6 @@ public class HotlineFileUploadClient: @MainActor HotlineTransferClient {
       throw CancellationError()
     }
 
-    // Get file metadata
-    guard let infoFork = HotlineFileInfoFork(file: self.fileURL) else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-
-    guard let header = HotlineFileHeader(file: self.fileURL) else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-
-    guard let forkSizes = try? FileManager.default.getFileForkSizes(self.fileURL) else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-
-    guard let infoForkData = infoFork.data() else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-    let dataForkSize = forkSizes.dataForkSize
-    let resourceForkSize = forkSizes.resourceForkSize
-    
     // Configure progress for Finder if enabled
     self.transferProgress.fileURL = self.fileURL.resolvingSymlinksInPath()
     self.transferProgress.fileOperationKind = .uploading
@@ -177,78 +158,27 @@ public class HotlineFileUploadClient: @MainActor HotlineTransferClient {
     // Connected
     progressHandler?(.connected)
 
-    // Send magic header
+    // Send magic header, with how much is sent
     try await socket.write(Data(endian: .big) {
       "HTXF".fourCharCode()
       self.referenceNumber
-      UInt32(self.transferTotal)
+      UInt32(self.file.size)
       UInt32.zero
     })
 
-    var totalBytesSent = 0
-
-    // MARK: - Info Fork
-    // Send file header
-    let headerData = header.data()
-    try await socket.write(headerData)
-    totalBytesSent += headerData.count
-
-    // Send info fork header
-    let infoForkHeader = HotlineFileForkHeader(type: HotlineFileForkType.info.rawValue, dataSize: UInt32(infoForkData.count))
-    try await socket.write(infoForkHeader.data())
-    totalBytesSent += HotlineFileForkHeader.DataSize
-
-    // Send info fork
-    try await socket.write(infoForkData)
-    totalBytesSent += infoForkData.count
-
-    self.updateProgress(sent: totalBytesSent)
-    progressHandler?(.transfer(name: filename, size: self.transferSize, total: self.transferTotal, progress: self.transferProgress.fractionCompleted, speed: nil, estimate: nil))
-
-    // MARK: - Data Fork
-    // Send data fork (if present)
-    if dataForkSize > 0 {
-      // Data fork header
-      let dataForkHeader = HotlineFileForkHeader(type: HotlineFileForkType.data.rawValue, dataSize: dataForkSize)
-      try await socket.write(dataForkHeader.data())
-      totalBytesSent += HotlineFileForkHeader.DataSize
-
-      // Stream data fork from disk
-      let fileHandle = try FileHandle(forReadingFrom: self.fileURL)
-      defer { try? fileHandle.close() }
-
-      let updates = await socket.writeFile(from: fileHandle, length: Int(dataForkSize))
-      for try await p in updates {
-        let bytesSentNow = totalBytesSent + p.sent
-        self.updateProgress(sent: bytesSentNow, speed: p.bytesPerSecond, estimate: p.estimatedTimeRemaining)
-        progressHandler?(.transfer(name: filename, size: bytesSentNow, total: self.transferTotal, progress: self.transferProgress.fractionCompleted, speed: p.bytesPerSecond, estimate: p.estimatedTimeRemaining))
+    // What the server has already counts as sent.
+    let alreadySent = self.file.alreadySent
+    self.updateProgress(sent: alreadySent)
+    try await self.file.send(over: socket) { sent, speed in
+      let sentNow = alreadySent + sent
+      let remaining = self.transferTotal - sentNow
+      let estimate: TimeInterval? = if let speed, speed > 0, remaining > 0 {
+        TimeInterval(remaining) / speed
+      } else {
+        nil
       }
-
-      totalBytesSent += Int(dataForkSize)
-    }
-
-    // MARK: - Resource Fork
-    // Send resource fork (if present)
-    if resourceForkSize > 0 {
-      let resourceURL = self.fileURL.urlForResourceFork()
-
-      // Resource fork header
-      let resourceForkHeader = HotlineFileForkHeader(type: HotlineFileForkType.resource.rawValue, dataSize: resourceForkSize)
-      try await socket.write(resourceForkHeader.data())
-      totalBytesSent += HotlineFileForkHeader.DataSize
-
-      // Stream resource fork from disk
-      let resourceHandle = try FileHandle(forReadingFrom: resourceURL)
-      defer { try? resourceHandle.close() }
-
-      let updates = await socket.writeFile(from: resourceHandle, length: Int(resourceForkSize))
-      for try await p in updates {
-        let bytesSentNow = totalBytesSent + p.sent
-        self.updateProgress(sent: bytesSentNow, speed: p.bytesPerSecond, estimate: p.estimatedTimeRemaining)
-        progressHandler?(.transfer(name: filename, size: bytesSentNow, total: self.transferTotal, progress: self.transferProgress.fractionCompleted, speed: p.bytesPerSecond, estimate: p.estimatedTimeRemaining))
-      }
-
-      totalBytesSent += Int(resourceForkSize)
+      self.updateProgress(sent: sentNow)
+      progressHandler?(.transfer(name: filename, size: sentNow, total: self.transferTotal, progress: self.transferProgress.fractionCompleted, speed: speed, estimate: estimate))
     }
 
     // All of it's been sent, but the server may still be getting it, and writing it, and listing it

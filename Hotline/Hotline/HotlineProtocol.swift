@@ -1223,6 +1223,7 @@ enum HotlineTransactionType: UInt16 {
   case downloadInfo = 211 // Server
   case downloadBanner = 212
   case uploadFolder = 213
+  case killDownload = 214
   case getNewsFile = 294
   case postNews = 295
   case receiveNewsFile = 296 // Server

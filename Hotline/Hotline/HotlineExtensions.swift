@@ -365,26 +365,44 @@ extension FileManager {
     return (hfsCreator: creator, hfsType: type)
   }
   
+  /// The comment Get Info shows for the file, where the Finder keeps it, or "" when it has none
   func getFinderComment(_ fileURL: URL) throws -> String {
-    let filePath = fileURL.path(percentEncoded: false)
-    let fileAttributes: [FileAttributeKey: Any] = try self.attributesOfItem(atPath: filePath)
-    
-    if let extendedAttributesData = fileAttributes[FileAttributeKey(rawValue: "NSFileExtendedAttributes")],
-       let extendedAttributes = extendedAttributesData as? [FileAttributeKey: Any] {
-      print(extendedAttributes)
-      
-      if let commentPlistDataAttribute = extendedAttributes[FileAttributeKey(rawValue: "com.apple.metadata:kMDItemFinderComment")],
-         let commentPlistData = commentPlistDataAttribute as? Data {
-        if let plist = try? PropertyListSerialization.propertyList(from: commentPlistData, options: [], format: nil),
-           let plistString = plist as? String {
-          return plistString
-        }
+    let name = "com.apple.metadata:kMDItemFinderComment"
+    let plist: Data? = fileURL.withUnsafeFileSystemRepresentation { path in
+      guard let path else {
+        return nil
+      }
+      let size = getxattr(path, name, nil, 0, 0, 0)
+      guard size > 0 else {
+        return nil
+      }
+      var data = Data(count: size)
+      let read = data.withUnsafeMutableBytes { bytes in
+        getxattr(path, name, bytes.baseAddress, size, 0, 0)
+      }
+      // Not one that changed in between
+      return read == size ? data : nil
+    }
+    guard let plist, let comment = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? String else {
+      return ""
+    }
+    return comment
+  }
+
+  /// Gives the file the comment Get Info shows, and Spotlight finds it by, where the Finder keeps
+  /// it, in the same place `getFinderComment(_:)` reads it from.
+  func setFinderComment(_ comment: String, on fileURL: URL) throws {
+    let plist = try PropertyListSerialization.data(fromPropertyList: comment, format: .binary, options: 0)
+    let result = plist.withUnsafeBytes { bytes in
+      fileURL.withUnsafeFileSystemRepresentation { path in
+        setxattr(path, "com.apple.metadata:kMDItemFinderComment", bytes.baseAddress, bytes.count, 0, XATTR_NOFOLLOW)
       }
     }
-    
-    return ""
+    guard result == 0 else {
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
   }
-  
+
   func getCreatedAndModifiedDates(_ fileURL: URL) -> (createdDate: Date, modifiedDate: Date) {
     let filePath = fileURL.path(percentEncoded: false)
     
@@ -437,38 +455,26 @@ extension FileManager {
     return data
   }
   
+  /// How big the file's data and resource forks are. A file without a resource fork has nothing at
+  /// its resource fork's path, and so a resource fork of 0 bytes.
+  ///
+  /// - Throws: `HotlineTransferClientError.tooLarge` when a fork is bigger than transfers can say,
+  ///   in four bytes, or why the file couldn't be read.
   func getFileForkSizes(_ fileURL: URL) throws -> (dataForkSize: UInt32, resourceForkSize: UInt32) {
-    let filePath = fileURL.path(percentEncoded: false)
-    guard self.fileExists(atPath: filePath) else {
-      throw CocoaError(.fileNoSuchFile)
-    }
-    
-    // Get data fork size.
-    var dataForkSize: UInt32 = 0
-    let dataFileAttributes: [FileAttributeKey: Any]? = try? self.attributesOfItem(atPath: fileURL.path(percentEncoded: false))
-    if let dataNSSizeAttribute: NSNumber = dataFileAttributes?[FileAttributeKey.size] as? NSNumber {
-      dataForkSize = UInt32(dataNSSizeAttribute.int64Value)
-    }
-    else {
+    let attributes = try self.attributesOfItem(atPath: fileURL.path(percentEncoded: false))
+    guard let dataSize = (attributes[.size] as? NSNumber)?.uint64Value else {
       throw CocoaError(.fileReadCorruptFile)
     }
-    
-    // Get resource fork size.
-    var resourceForkSize: UInt32 = 0
-    let resourceFileURL: URL = fileURL.urlForResourceFork()
-    let resourceFilePath: String = fileURL.path(percentEncoded: false)
-    if self.fileExists(atPath: resourceFilePath) {
-      let resourceFileAttributes: [FileAttributeKey: Any]? = try? self.attributesOfItem(atPath: resourceFileURL.path(percentEncoded: false))
-      if let resourceNSSizeAttribute: NSNumber = resourceFileAttributes?[FileAttributeKey.size] as? NSNumber {
-        resourceForkSize = UInt32(resourceNSSizeAttribute.int64Value)
-      }
+    let resourceAttributes = try? self.attributesOfItem(atPath: fileURL.urlForResourceFork().path(percentEncoded: false))
+    let resourceSize = (resourceAttributes?[.size] as? NSNumber)?.uint64Value ?? 0
+    guard let dataForkSize = UInt32(exactly: dataSize), let resourceForkSize = UInt32(exactly: resourceSize) else {
+      throw HotlineTransferClientError.tooLarge
     }
-    
     return (dataForkSize: dataForkSize, resourceForkSize: resourceForkSize)
   }
   
-  /// Makes a new file for a download, with the type and creator codes and dates from its info fork,
-  /// at `url`, or at the first free name like it. See `createNewFile(at:attributes:)`.
+  /// Makes a new file for a download, with the type and creator codes, dates and Finder comment from
+  /// its info fork, at `url`, or at the first free name like it. See `createNewFile(at:attributes:)`.
   ///
   /// - Returns: Where it was made, and a handle open for writing it.
   func createHotlineFile(at url: URL, infoFork: HotlineFileInfoFork) throws -> (url: URL, handle: FileHandle) {
@@ -483,7 +489,12 @@ extension FileManager {
     attributes[.creationDate] = infoFork.createdDate as NSDate
     attributes[.modificationDate] = infoFork.modifiedDate as NSDate
 
-    return try self.createNewFile(at: url, attributes: attributes)
+    let created = try self.createNewFile(at: url, attributes: attributes)
+    if let comment = infoFork.comment, !comment.isEmpty {
+      // Not worth failing the download over.
+      try? self.setFinderComment(comment, on: created.url)
+    }
+    return created
   }
 
   /// Makes a new, empty file at `url`, or, when something's there already, at the first free name
@@ -554,76 +565,23 @@ extension FileManager {
     return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
   }
 
+  /// How big the file is as an upload sends it, headers and every fork included, or nil when it
+  /// can't be read, or is too big to send. See `HotlineFlattenedFile`.
   func getFlattenedFileSize(_ fileURL: URL) -> UInt64? {
     var fileIsDirectory: ObjCBool = false
-    let filePath: String = fileURL.path(percentEncoded: false)
-    
     guard fileURL.isFileURL,
-          self.fileExists(atPath: filePath, isDirectory: &fileIsDirectory),
-          fileIsDirectory.boolValue == false else {
+          self.fileExists(atPath: fileURL.path(percentEncoded: false), isDirectory: &fileIsDirectory),
+          !fileIsDirectory.boolValue,
+          let file = try? HotlineFlattenedFile(file: fileURL)
+    else {
       return nil
     }
-    
-    // The information fork as it's sent: with its name, and its comment, and the comment's length,
-    // which servers that read exactly as much as they're told need counted too.
-    guard let infoFork = HotlineFileInfoFork(file: fileURL)?.data() else {
-      return nil
-    }
-    
-    var totalSize: UInt64 = 0
-    
-    // Add flat file header size.
-    totalSize += UInt64(HotlineFileHeader.DataSize)
-    
-    // Add information fork header size.
-    totalSize += UInt64(HotlineFileForkHeader.DataSize)
-    
-    // Add information fork size.
-    totalSize += UInt64(infoFork.count)
-    
-    // Add file fork sizes.
-    if let forkSizes = try? self.getFileForkSizes(fileURL) {
-      // Add data fork size.
-      totalSize += UInt64(HotlineFileForkHeader.DataSize)
-      totalSize += UInt64(forkSizes.dataForkSize)
-      
-      // Add resource fork size.
-      if forkSizes.resourceForkSize > 0 {
-        totalSize += UInt64(HotlineFileForkHeader.DataSize)
-        totalSize += UInt64(forkSizes.resourceForkSize)
-      }
-    }
-    
-    
-    // Add data fork size.
-//    var dataSize: UInt64 = 0
-//    let dataFileAttributes: [FileAttributeKey: Any]? = try? self.attributesOfItem(atPath: fileURL.path(percentEncoded: false))
-//    if let dataSizeAttribute: UInt64 = dataFileAttributes?[FileAttributeKey.size] as? UInt64 {
-//      dataSize = UInt64(dataSizeAttribute)
-//    }
-//    
-//    totalSize += dataSize
-//    
-//    // Add resource fork size.
-//    var resourceForkSize: UInt64 = 0
-//    let resourceFileURL: URL = fileURL.appendingPathComponent("..namedfork/rsrc")
-//    let resourceFilePath: String = fileURL.path(percentEncoded: false)
-//    if self.fileExists(atPath: resourceFilePath) {
-//      let resourceFileAttributes: [FileAttributeKey: Any]? = try? self.attributesOfItem(atPath: resourceFileURL.path(percentEncoded: false))
-//      if let resourceSizeAttribute: UInt64 = resourceFileAttributes?[FileAttributeKey.size] as? UInt64 {
-//        resourceForkSize = UInt64(resourceSizeAttribute)
-//        print("FOUND RESOURCE FORK: \(resourceForkSize)")
-//      }
-//    }
-//
-//    totalSize += resourceForkSize
-
-    return totalSize
+    return UInt64(file.wholeSize)
   }
 
   /// Get the total size of all files in a folder (recursively)
   /// Returns the sum of flattened file sizes for all files in the folder, and the total count of all items (files + folders)
-  func getFolderSize(_ folderURL: URL) -> (size: UInt64, count: UInt32)? {
+  func getFolderSize(_ folderURL: URL) -> (size: UInt64, count: UInt32, tooLarge: URL?)? {
     var isDirectory: ObjCBool = false
     let folderPath = folderURL.path(percentEncoded: false)
 
@@ -635,6 +593,8 @@ extension FileManager {
 
     var totalSize: UInt64 = 0
     var itemCount: UInt32 = 0
+    // The first file too big for an upload to send, which it would leave out
+    var tooLarge: URL?
 
     guard let enumerator = self.enumerator(at: folderURL, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey], options: [.skipsHiddenFiles]) else {
       return nil
@@ -653,13 +613,22 @@ extension FileManager {
       if isDirectory {
         itemCount += 1
       }
-      else if isRegularFile, let fileSize = self.getFlattenedFileSize(fileURL) {
-        itemCount += 1
-        totalSize += fileSize
+      else if isRegularFile {
+        do {
+          let file = try HotlineFlattenedFile(file: fileURL)
+          itemCount += 1
+          totalSize += UInt64(file.wholeSize)
+        }
+        catch HotlineTransferClientError.tooLarge {
+          tooLarge = tooLarge ?? fileURL
+        }
+        catch {
+          // Left out, as a file that can't be read is from the upload.
+        }
       }
     }
 
-    return (size: totalSize, count: itemCount)
+    return (size: totalSize, count: itemCount, tooLarge: tooLarge)
   }
 }
 

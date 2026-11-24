@@ -337,6 +337,10 @@ extension HotlineState {
         } catch is CancellationError {
           // Download was cancelled, from the transfers list, or the Finder, and comes off the list,
           // as the list's own button takes it off.
+          if transfer.queuePosition != nil {
+            // Out of the server's line too, for the next one there.
+            Task { await client.killDownload(reference: referenceNumber) }
+          }
           transfer.cancelled = true
           AppState.shared.cancelTransfer(id: transfer.id)
           failureCallback?(CancellationError())
@@ -517,6 +521,10 @@ extension HotlineState {
         } catch is CancellationError {
           // Download was cancelled, from the transfers list, or the Finder, and comes off the list,
           // as the list's own button takes it off.
+          if transfer.queuePosition != nil {
+            // Out of the server's line too, for the next one there.
+            Task { await client.killDownload(reference: referenceNumber) }
+          }
           transfer.cancelled = true
           AppState.shared.cancelTransfer(id: transfer.id)
           failureCallback?(CancellationError())
@@ -589,9 +597,15 @@ extension HotlineState {
     }
 
     // Get the total size of the folder (all files)
-    guard let (folderSize, fileCount) = FileManager.default.getFolderSize(folderURL) else {
+    guard let (folderSize, fileCount, tooLarge) = FileManager.default.getFolderSize(folderURL) else {
       print("HotlineState: Could not determine folder size")
       fail(CocoaError(.fileReadUnknown))
+      return
+    }
+    // All of it or none of it, rather than a folder that's missing a file on the server.
+    if let tooLarge {
+      self.displayError(HotlineTransferClientError.tooLarge, message: String(localized: "“\(tooLarge.lastPathComponent)” in “\(folderName)” is too large to upload. Hotline can send files up to 4 GB."))
+      fail(HotlineTransferClientError.tooLarge)
       return
     }
 
@@ -610,7 +624,12 @@ extension HotlineState {
       // Saying why the server won't take it, as for a file.
       let reference: UInt32?
       do {
-        reference = try await client.uploadFolder(name: folderName, path: path, fileCount: reportedItemCount, totalSize: UInt32(folderSize))
+        // Into a folder of the same name that's there, as from an upload of it that didn't finish:
+        // classic servers take one only when told so, and then skip what they have, and pick up
+        // what they have part of, as Mobius does anyway.
+        let listed = try? await self.getFileList(path: path, suppressErrors: true, preferCache: true)
+        let resuming = listed.map { Self.hasFolder(named: folderName, in: $0) } ?? false
+        reference = try await client.uploadFolder(name: folderName, path: path, fileCount: reportedItemCount, totalSize: UInt32(clamping: folderSize), resuming: resuming)
       }
       catch {
         self.displayError(error, message: (error as? HotlineClientError)?.userMessage)
@@ -775,12 +794,23 @@ extension HotlineState {
       return
     }
 
-    // Get the flattened file size (includes all forks and headers)
-    guard let payloadSize = FileManager.default.getFlattenedFileSize(fileURL) else {
-      print("HotlineState: Could not determine file size")
-      fail(CocoaError(.fileReadUnknown))
+    // The file as it's sent, headers and all its forks, which an upload can say the size of up to
+    // 4 GB.
+    let file: HotlineFlattenedFile
+    do {
+      file = try HotlineFlattenedFile(file: fileURL)
+    }
+    catch HotlineTransferClientError.tooLarge {
+      self.displayError(HotlineTransferClientError.tooLarge, message: String(localized: "“\(fileName)” is too large to upload. Hotline can send files up to 4 GB."))
+      fail(HotlineTransferClientError.tooLarge)
       return
     }
+    catch {
+      print("HotlineState: Could not determine file size")
+      fail(error)
+      return
+    }
+    let payloadSize = file.wholeSize
 
     Task { @MainActor [weak self] in
       guard let self else {
@@ -788,10 +818,28 @@ extension HotlineState {
         return
       }
 
-      let referenceNumber: UInt32?
+      // Picking up an upload of it that didn't finish, when the server has one, as classic servers
+      // turn away all of it sent again, and Mobius adds it to what's there.
+      let listed = try? await self.getFileList(path: path, suppressErrors: true, preferCache: true)
+      let unfinished = listed.flatMap { Self.unfinishedUpload(named: fileName, in: $0) }
+      if let unfinished, unfinished.fileSize > UInt(file.dataForkSize) + UInt(file.resourceForkSize) {
+        // More than there is of this file, so not an upload of it.
+        let error = HotlineTransferClientError.failedToTransfer
+        self.displayError(error, message: String(localized: "An unfinished upload named “\(fileName)” is in this folder already. Rename your file to upload it."))
+        fail(error)
+        return
+      }
 
+      let upload: (referenceNumber: UInt32, resume: HotlineFileResumeData?)?
       do {
-        referenceNumber = try await client.uploadFile(name: fileName, path: path)
+        do {
+          upload = try await client.uploadFile(name: fileName, path: path, size: UInt32(payloadSize), resuming: unfinished != nil)
+        }
+        catch HotlineClientError.serverError where unfinished != nil {
+          // Not one to pick up after all, as when it's been finished or taken away since it was
+          // listed, so all of it, as usual.
+          upload = try await client.uploadFile(name: fileName, path: path, size: UInt32(payloadSize))
+        }
       }
       catch {
         self.displayError(error, message: (error as? HotlineClientError)?.userMessage)
@@ -799,9 +847,8 @@ extension HotlineState {
         return
       }
 
-
       // Request upload from server
-      guard let referenceNumber,
+      guard let upload,
             let server = self.server,
             let address = server.address as String?
       else {
@@ -813,16 +860,18 @@ extension HotlineState {
       // Invalidate cache for the upload destination
       self.invalidateFileListCache(for: path, includingAncestors: true)
 
+      let referenceNumber = upload.referenceNumber
       print("HotlineState: Got upload reference: \(referenceNumber)")
 
-      // Create upload client
+      // Create upload client, to send what the server doesn't have of it.
       let endpoint = self.transferEndpoint(for: server)
       guard let uploadClient = HotlineFileUploadClient(
         fileURL: fileURL,
         address: address,
         port: endpoint.port,
         tls: endpoint.tls,
-        reference: referenceNumber
+        reference: referenceNumber,
+        resume: upload.resume
       ) else {
         print("HotlineState: Failed to create upload client")
         fail(HotlineTransferClientError.failedToTransfer)
@@ -909,6 +958,20 @@ extension HotlineState {
       // Store the transfer, with what uploads it, for stopping it to stop that
       AppState.shared.registerTransferTask(uploadTask, transferID: transfer.id, client: uploadClient)
     }
+  }
+
+  /// An upload of `name` that didn't finish, among what's listed of the folder it's going to: a file
+  /// of type 'HTft' and creator 'HTLC', as classic servers and Mobius list one, under its name, or
+  /// from a Windows server, with ".hpf" after it.
+  static func unfinishedUpload(named name: String, in files: [FileInfo]) -> FileInfo? {
+    files.first { file in
+      !file.isFolder && file.type == "HTft" && file.creator == "HTLC" && (file.name == name || file.name == name + ".hpf")
+    }
+  }
+
+  /// Whether a folder of `name` is among what's listed of a folder
+  static func hasFolder(named name: String, in files: [FileInfo]) -> Bool {
+    files.contains { $0.isFolder && $0.name == name }
   }
 
   /// Uploads files and folders to a folder on the server, one after another, in turn, as some

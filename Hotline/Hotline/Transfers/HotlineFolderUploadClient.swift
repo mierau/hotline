@@ -14,6 +14,9 @@ private struct FolderItem {
   let url: URL
   let pathComponents: [String]  // Path relative to upload root
   let isFolder: Bool
+  /// How much a file is as it's sent from the start, all of which counts as sent when the server
+  /// has it already
+  var size: Int = 0
 }
 
 @MainActor
@@ -178,6 +181,8 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
     var itemIndex = 0
     var stage: UploadStage = .waitingForNextFile
     var currentItem: FolderItem?
+    // Where the server has the file it's picking up to
+    var resume: HotlineFileResumeData?
 
     // State machine loop
     while stage != .done {
@@ -235,10 +240,12 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
         }
 
         let action = try await self.readAction(socket: socket)
+        resume = nil
         switch action {
         case .nextFile:
-          // Server wants to skip this file
+          // Server has this file already, so it's as good as sent.
           completedItemCount += 1
+          totalBytesTransferred += currentItem?.size ?? 0
           // The .nextFile action means send next item, check if we have more
           if itemIndex < self.folderItems.count {
             currentItem = self.folderItems[itemIndex]
@@ -254,10 +261,14 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
           stage = .uploadingFile
 
         case .resumeFile:
-          // Server wants to resume
-          let resumeSizeData = try await socket.read(2)
-          let resumeSize = Int(resumeSizeData.read(UInt16.self, at: 0)!)
-          let _ = try await socket.read(resumeSize)
+          // Server has part of this file, from an upload that didn't finish, and wants the rest,
+          // from where it says. Sending all of it would add to what it has.
+          let resumeSize = try await socket.read(UInt16.self)
+          let resumeBytes = try await socket.read(Int(resumeSize))
+          guard let resumeData = HotlineFileResumeData(from: resumeBytes) else {
+            throw HotlineTransferClientError.failedToTransfer
+          }
+          resume = resumeData
           completedItemCount += 1
           stage = .uploadingFile
         }
@@ -279,8 +290,7 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
         let bytesUploaded = try await self.uploadFile(
           socket: socket,
           fileURL: item.url,
-          itemNumber: completedItemCount,
-          totalItems: self.totalItems,
+          resumingFrom: resume,
           totalBytesTransferredSoFar: totalBytesTransferred,
           progressHandler: progressHandler
         )
@@ -328,7 +338,7 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
           // Add file to list and calculate size, but not links, which aren't followed, as the
           // count the server was told of the folder's items leaves them out.
           if let fileSize = FileManager.default.getFlattenedFileSize(itemURL) {
-            folderItems.append(FolderItem(url: itemURL, pathComponents: itemPath, isFolder: false))
+            folderItems.append(FolderItem(url: itemURL, pathComponents: itemPath, isFolder: false, size: Int(fileSize)))
             transferTotal += Int(fileSize)
           }
         }
@@ -378,67 +388,32 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
     return action
   }
 
+  /// Sends a file the server's asked for, after how much of it's sent, from where the server has it
+  /// up to, when it's picking it up.
+  ///
+  /// - Returns: How much of the folder that is, what the server had included.
   private func uploadFile(
     socket: NetSocket,
     fileURL: URL,
-    itemNumber: Int,
-    totalItems: Int,
+    resumingFrom resume: HotlineFileResumeData?,
     totalBytesTransferredSoFar: Int,
     progressHandler: (@Sendable (HotlineTransferProgress) -> Void)?
   ) async throws -> Int {
-    var bytesUploaded = 0
     let filename = fileURL.lastPathComponent
-
-    // Get file metadata
-    guard let infoFork = HotlineFileInfoFork(file: fileURL) else {
+    let file: HotlineFlattenedFile
+    do {
+      file = try HotlineFlattenedFile(file: fileURL, resumingFrom: resume)
+    }
+    catch {
       throw HotlineTransferClientError.failedToTransfer
     }
-
-    guard let header = HotlineFileHeader(file: fileURL) else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-
-    guard let forkSizes = try? FileManager.default.getFileForkSizes(fileURL) else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-
-    guard let infoForkData = infoFork.data() else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-    
-    let dataForkSize = forkSizes.dataForkSize
-    let resourceForkSize = forkSizes.resourceForkSize
-
-    // Calculate total flattened file size
-    guard let flattenedSize = FileManager.default.getFlattenedFileSize(fileURL) else {
-      throw HotlineTransferClientError.failedToTransfer
-    }
-    let totalFileSize = Int(flattenedSize)
 
     // Send file size
-    let fileSizeData = Data(endian: .big) {
-      UInt32(totalFileSize)
-    }
-    try await socket.write(fileSizeData)
-    bytesUploaded += 4
-
-    // Send file header
-    let headerData = header.data()
-    try await socket.write(headerData)
-    bytesUploaded += headerData.count
-
-    // Send INFO fork header
-    let infoForkHeader = HotlineFileForkHeader(type: HotlineFileForkType.info.rawValue, dataSize: UInt32(infoForkData.count))
-    try await socket.write(infoForkHeader.data())
-    bytesUploaded += HotlineFileForkHeader.DataSize
-
-    // Send INFO fork data
-    try await socket.write(infoForkData)
-    bytesUploaded += infoForkData.count
+    let sizeSent = try await socket.write(UInt32(file.size))
 
     // Create per-file progress for Finder, as a file operation, which the button on the file there
     // stops the whole folder's upload with
-    let fileProgress = Progress(totalUnitCount: Int64(totalFileSize))
+    let fileProgress = Progress(totalUnitCount: Int64(file.wholeSize))
     fileProgress.kind = .file
     fileProgress.fileURL = fileURL.resolvingSymlinksInPath()
     fileProgress.fileOperationKind = Progress.FileOperationKind.uploading
@@ -453,92 +428,36 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
       fileProgress.unpublish()
     }
 
-    // Send DATA fork if present
-    let dataForkHeader = HotlineFileForkHeader(type: HotlineFileForkType.data.rawValue, dataSize: dataForkSize)
-    try await socket.write(dataForkHeader.data())
-    bytesUploaded += HotlineFileForkHeader.DataSize
+    // What the server has already counts as sent.
+    let alreadySent = file.alreadySent + sizeSent
+    try await file.send(over: socket) { sent, speed in
+      // Update per-file Finder progress
+      fileProgress.completedUnitCount = Int64(file.alreadySent + sent)
 
-    if dataForkSize > 0 {
-      // Stream DATA fork
-      let fileHandle = try FileHandle(forReadingFrom: fileURL)
-      defer { try? fileHandle.close() }
+      // Calculate overall folder progress
+      let totalBytesNow = totalBytesTransferredSoFar + alreadySent + sent
+      let rawProgress = self.transferTotal > 0 ? Double(totalBytesNow) / Double(self.transferTotal) : 0.0
+      let overallProgress = min(rawProgress, 1.0)
 
-      let updates = await socket.writeFile(from: fileHandle, length: Int(dataForkSize))
-      for try await p in updates {
-        // Update per-file Finder progress
-        fileProgress.completedUnitCount = Int64(bytesUploaded + p.sent)
-
-        // Calculate overall folder progress
-        let totalBytesNow = totalBytesTransferredSoFar + bytesUploaded + p.sent
-        let rawProgress = self.transferTotal > 0 ? Double(totalBytesNow) / Double(self.transferTotal) : 0.0
-        let overallProgress = min(rawProgress, 1.0)
-
-        // Calculate overall time estimate
-        let remainingBytes = max(0, self.transferTotal - totalBytesNow)
-        let estimate: TimeInterval? = if let speed = p.bytesPerSecond, speed > 0, remainingBytes > 0 {
-          TimeInterval(remainingBytes) / speed
-        } else {
-          nil
-        }
-
-        // Report overall folder progress
-        progressHandler?(.transfer(
-          name: filename,
-          size: totalBytesNow,
-          total: self.transferTotal,
-          progress: overallProgress,
-          speed: p.bytesPerSecond,
-          estimate: estimate
-        ))
+      // Calculate overall time estimate
+      let remainingBytes = max(0, self.transferTotal - totalBytesNow)
+      let estimate: TimeInterval? = if let speed, speed > 0, remainingBytes > 0 {
+        TimeInterval(remainingBytes) / speed
+      } else {
+        nil
       }
 
-      bytesUploaded += Int(dataForkSize)
+      // Report overall folder progress
+      progressHandler?(.transfer(
+        name: filename,
+        size: totalBytesNow,
+        total: self.transferTotal,
+        progress: overallProgress,
+        speed: speed,
+        estimate: estimate
+      ))
     }
 
-    // Send RESOURCE fork if present
-    if resourceForkSize > 0 {
-      let resourceURL = fileURL.urlForResourceFork()
-
-      let resourceForkHeader = HotlineFileForkHeader(type: HotlineFileForkType.resource.rawValue, dataSize: resourceForkSize)
-      try await socket.write(resourceForkHeader.data())
-      bytesUploaded += HotlineFileForkHeader.DataSize
-
-      // Stream RESOURCE fork
-      let resourceHandle = try FileHandle(forReadingFrom: resourceURL)
-      defer { try? resourceHandle.close() }
-
-      let updates = await socket.writeFile(from: resourceHandle, length: Int(resourceForkSize))
-      for try await p in updates {
-        // Update per-file Finder progress
-        fileProgress.completedUnitCount = Int64(bytesUploaded + p.sent)
-
-        // Calculate overall folder progress
-        let totalBytesNow = totalBytesTransferredSoFar + bytesUploaded + p.sent
-        let rawProgress = self.transferTotal > 0 ? Double(totalBytesNow) / Double(self.transferTotal) : 0.0
-        let overallProgress = min(rawProgress, 1.0)
-
-        // Calculate overall time estimate
-        let remainingBytes = max(0, self.transferTotal - totalBytesNow)
-        let estimate: TimeInterval? = if let speed = p.bytesPerSecond, speed > 0, remainingBytes > 0 {
-          TimeInterval(remainingBytes) / speed
-        } else {
-          nil
-        }
-
-        // Report overall folder progress
-        progressHandler?(.transfer(
-          name: filename,
-          size: totalBytesNow,
-          total: self.transferTotal,
-          progress: overallProgress,
-          speed: p.bytesPerSecond,
-          estimate: estimate
-        ))
-      }
-
-      bytesUploaded += Int(resourceForkSize)
-    }
-
-    return bytesUploaded
+    return alreadySent + file.size
   }
 }
