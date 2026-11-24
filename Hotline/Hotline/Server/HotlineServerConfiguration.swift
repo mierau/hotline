@@ -49,8 +49,8 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public var showsBanner: Bool = false
   /// How often the banner changes, when there are several.
   public var bannerInterval: Duration = .seconds(300)
-  /// Whether what's said in the chat is kept in the server's activity, which everyone's told as
-  /// they come in. What's said in private chats and messages never is.
+  /// Whether what's said in the chat is kept in the server's activity. What's said in private
+  /// chats and messages never is.
   public var recordsChat: Bool = false
   /// How many days of activity are kept.
   public var activityDays: Int = 30

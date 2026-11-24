@@ -28,17 +28,6 @@ enum HotlineServerText {
   /// The most lines one message to the chat can have.
   static let chatLines = 32
 
-  /// A line from the server itself to the chat, which clients show as they do emotes, as no one's.
-  static func notice(_ text: String) -> String {
-    "\r *** \(text)"
-  }
-
-  /// What people are told about the chat being recorded: as they come in while it is, and as the
-  /// host starts or stops recording it.
-  static let chatIsRecorded = "Chat on this server is recorded."
-  static let chatIsNowRecorded = "Chat on this server is now recorded."
-  static let chatIsNoLongerRecorded = "Chat on this server is no longer recorded."
-
   /// What someone said, as the server's activity keeps it: tidied, and cut short.
   static func kept(_ text: String) -> String {
     let limit = HotlineServerActivity.maxDetailBytes

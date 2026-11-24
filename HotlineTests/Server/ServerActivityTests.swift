@@ -96,7 +96,7 @@ struct ServerActivityTests {
     #expect(!everything.contains { $0.kind == .privateMessages && $0.detail != nil })
   }
 
-  @Test func chatIsKeptOnlyWhileItsRecordedAndEveryoneIsTold() async throws {
+  @Test func chatIsKeptOnlyWhileItsRecorded() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
     let ada = try await local.connect(name: "Ada")
@@ -109,7 +109,6 @@ struct ServerActivityTests {
     var configuration = local.configuration
     configuration.recordsChat = true
     try await local.server.update(configuration)
-    #expect(await ada.events.first { if case .chatMessage(let text) = $0, text == "\r *** Chat on this server is now recorded." { text } else { nil } } != nil)
 
     try await ada.client.sendChat("after")
     let line = try #require(await written(local, of: guest) { $0.kind == .chat })
@@ -117,14 +116,16 @@ struct ServerActivityTests {
     #expect(line.name == "Ada")
     #expect(try await local.database.activity(of: nil, limit: 1_000).contains { $0.detail == "before" } == false)
 
-    // Whoever comes in now is told as they do.
+    // No one's told in the chat, coming in, or as it stops: they hear only what's said.
     let bea = try await local.connect(name: "Bea")
     defer { Task { await bea.disconnect() } }
-    #expect(await bea.events.first { if case .chatMessage(let text) = $0, text == "\r *** Chat on this server is recorded." { text } else { nil } } != nil)
-
     configuration.recordsChat = false
     try await local.server.update(configuration)
-    #expect(await bea.events.first { if case .chatMessage(let text) = $0, text == "\r *** Chat on this server is no longer recorded." { text } else { nil } } != nil)
+    try await ada.client.sendChat("hello")
+    #expect(await bea.events.first { if case .chatMessage(let text) = $0, text.contains("hello") { text } else { nil } } != nil)
+    // What's said is all that's come: no line saying it's recorded, which would have come first.
+    #expect(bea.events.count { if case .chatMessage = $0 { true } else { false } } == 1)
+    #expect(ada.events.count { if case .chatMessage(let text) = $0 { text.contains("recorded") } else { false } } == 0)
   }
 
   @Test func renamesOneAfterAnotherAreCountedTogether() async throws {

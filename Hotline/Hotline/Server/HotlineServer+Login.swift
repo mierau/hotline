@@ -371,9 +371,6 @@ extension HotlineServer {
     if session.clientVersion >= 151 {
       self.announceBanner(to: [session])
     }
-    if self.configuration.recordsChat {
-      self.tellInChat(session, HotlineServerText.chatIsRecorded)
-    }
     self.eventSink.yield(.personJoined(self.person(session)))
 
     var visit = self.entry(.visit, about: session)

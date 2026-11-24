@@ -225,10 +225,6 @@ public actor HotlineServer {
     guard self.status.isRunning else {
       return
     }
-    if old.recordsChat != configuration.recordsChat {
-      // Everyone on is told, as they'd be told coming in.
-      self.tellEveryone(configuration.recordsChat ? HotlineServerText.chatIsNowRecorded : HotlineServerText.chatIsNoLongerRecorded)
-    }
     if old.showsBanner != configuration.showsBanner {
       self.bannerTurned(on: configuration.showsBanner, was: banner)
     }
@@ -729,21 +725,6 @@ public actor HotlineServer {
     let limits = self.configuration.limits
     let cost = Double(min(max(bytes, 128), max(limits.textBurst, 1)))
     return self.sessions[id]?.textAllowance.take(cost, burst: limits.textBurst, perSecond: Double(limits.textPerSecond)) ?? false
-  }
-
-  /// Tells everyone on something from the server, in the chat.
-  func tellEveryone(_ notice: String) {
-    for session in self.activeSessions() {
-      self.tellInChat(session, notice)
-    }
-  }
-
-  /// Tells someone something from the server, in the chat, where they'll see it among what's
-  /// said, rather than in a message they'd have to close.
-  func tellInChat(_ session: Session, _ notice: String) {
-    var line = self.newTransaction(.chatMessage)
-    line.setFieldText(type: .data, val: HotlineServerText.lineBreaks(HotlineServerText.notice(notice), for: session.textEncoding), encoding: session.textEncoding)
-    self.send(line, to: session)
   }
 
   /// Tells someone something, as to slow down, but no more than every ten seconds, so the telling

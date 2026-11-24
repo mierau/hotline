@@ -377,8 +377,8 @@ struct HostAdvancedPage: View {
 
       Section {
         Toggle(isOn: self.host.binding(\.recordsChat)) {
-          Text("Record chat")
-          Text("Everyone's told as they join. Private chats and messages never are.")
+          Text("Record public chat")
+          Text("Public chat is recorded in Activity. Private chats and messages are not recorded.")
         }
         Picker("Keep activity for", selection: self.host.binding(\.activityDays)) {
           ForEach(self.keptForChoices, id: \.days) { choice in
