@@ -36,8 +36,11 @@ final class ServerHost {
 
   private(set) var configuration: HotlineServerConfiguration
   private(set) var state: State = .stopped
-  /// What went wrong last, to show, or nil.
-  var problem: String?
+  /// What went wrong last, to show, with what puts it right, or nil.
+  var problem: HostProblem?
+  /// The page of Settings ▸ Server something asked to show, as a problem's fix does, or nil once
+  /// it has.
+  var settingsPageRequest: HostSettingsPage?
   private(set) var status = HotlineServerStatus()
   private(set) var people: [HotlineServerPerson] = []
   private(set) var trackerResults: [UUID: HotlineServerTrackerResult] = [:]
@@ -169,7 +172,7 @@ final class ServerHost {
       }
     } catch {
       self.state = .stopped
-      self.problem = Self.describe(error)
+      self.problem = Self.problem(error)
     }
   }
 
@@ -281,7 +284,7 @@ final class ServerHost {
           self.state = .stopped
           self.status = HotlineServerStatus()
           self.startedAt = nil
-          self.problem = reason
+          self.problem = HostProblem(reason)
           self.holdActivity(false)
           self.updateInternet()
         }
@@ -497,6 +500,20 @@ final class ServerHost {
     }
   }
 
+  /// What went wrong, as it's said, with what puts it right, when something in Hotline does:
+  /// other ports, for one that's taken, or a newer Hotline, for data a newer one saved.
+  static func problem(_ error: any Error) -> HostProblem {
+    let fix: HostProblem.Fix? = switch error {
+    case HotlineServer.StartFailure.portInUse(_), HotlineServer.StartFailure.cannotListen(_, _):
+      .ports
+    case HotlineServerDatabase.Failure.newerVersion:
+      .update
+    default:
+      nil
+    }
+    return HostProblem(Self.describe(error), fix: fix)
+  }
+
   // MARK: - Settings
 
   /// Changes its configuration, saves it, and has the running server take it, signing its
@@ -520,7 +537,7 @@ final class ServerHost {
     do {
       try self.folder.save(configuration)
     } catch {
-      self.problem = "Your server's settings couldn't be saved: \(error.localizedDescription)"
+      self.problem = HostProblem("Your server's settings couldn't be saved: \(error.localizedDescription)")
     }
     self.applyToServer(from: old, to: configuration)
     if old.internet != configuration.internet {
@@ -617,7 +634,7 @@ final class ServerHost {
           self.activityChanged()
         }
       } catch {
-        self.problem = Self.describe(error)
+        self.problem = Self.problem(error)
       }
     }
   }
@@ -787,6 +804,25 @@ final class ServerHost {
     case let count:
       "\(count) people are connected to your server and will be disconnected."
     }
+  }
+}
+
+/// Something that went wrong with the server, as Settings says it, and what puts it right, when
+/// something in Hotline does.
+struct HostProblem: Equatable {
+  let text: String
+  var fix: Fix?
+
+  enum Fix: Equatable {
+    /// Choosing other ports, on the Advanced page.
+    case ports
+    /// Updating Hotline.
+    case update
+  }
+
+  init(_ text: String, fix: Fix? = nil) {
+    self.text = text
+    self.fix = fix
   }
 }
 #endif

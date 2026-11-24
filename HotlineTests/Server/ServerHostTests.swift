@@ -70,7 +70,9 @@ struct ServerHostTests {
     try await withHost(port: blocker.port) { host in
       await host.start()
       #expect(host.state == .stopped)
-      #expect(host.problem == "Port \(blocker.port) is being used by another app. Quit it, or choose other ports for your server.")
+      #expect(host.problem?.text == "Port \(blocker.port) is being used by another app. Quit it, or choose other ports for your server.")
+      // Put right by choosing other ports.
+      #expect(host.problem?.fix == .ports)
     }
   }
 

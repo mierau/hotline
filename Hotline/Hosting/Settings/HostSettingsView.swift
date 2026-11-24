@@ -34,6 +34,13 @@ struct HostSettingsView: View {
           }
         }
     }
+    // A page something asked for, as putting a problem right does.
+    .onChange(of: self.host.settingsPageRequest, initial: true) { _, page in
+      if let page {
+        self.path = [page]
+        self.host.settingsPageRequest = nil
+      }
+    }
   }
 }
 
@@ -166,10 +173,19 @@ private struct HostHeroSection: View {
       } else {
         HostServerCard(host: self.host)
       }
+      // What went wrong, in a row of its own, as the card above is busy enough.
+      if let problem = self.problem {
+        HostProblemRow(host: self.host, problem: problem)
+      }
       if self.host.isRunning, let link = self.host.link {
         HostInviteRow(host: self.host, link: link)
       }
     }
+  }
+
+  /// What went wrong, and why it isn't taking secure connections while it's on, when it should.
+  private var problem: HostProblem? {
+    self.host.problem ?? (self.host.isRunning ? self.host.secureProblem.map { HostProblem($0) } : nil)
   }
 }
 
@@ -221,9 +237,6 @@ private struct HostWelcome: View {
         }
         .onDisappear(perform: self.setName)
       HostPowerButton(host: self.host, willStart: self.setName)
-      if let problem = self.host.problem {
-        HostProblemText(problem)
-      }
     }
     .frame(maxWidth: .infinity)
     .padding(.vertical, 8)
@@ -416,8 +429,9 @@ struct HostActivityButton: View {
 }
 
 /// How it's doing, under its name: on, and for how long until people come, then how many have, or
-/// off. Anything wrong is under it. While it's turning on or off, as its button says, it's as it
-/// was until it's done, so the buttons under it don't move as one's clicked.
+/// off. Anything wrong is in a row of its own under the card. While it's turning on or off, as its
+/// button says, it's as it was until it's done, so the buttons under it don't move as one's
+/// clicked.
 private struct HostStatusLine: View {
   let host: ServerHost
 
@@ -444,11 +458,6 @@ private struct HostStatusLine: View {
       case .stopped, .starting:
         Text("Server is offline")
       }
-      if let problem = self.host.problem {
-        HostProblemText(problem)
-      } else if self.host.isRunning, let problem = self.host.secureProblem {
-        HostProblemText(problem)
-      }
     }
     .font(.callout)
     .foregroundStyle(.secondary)
@@ -467,25 +476,55 @@ private struct HostStatusLine: View {
   }
 }
 
-/// Something that went wrong, to put right.
-private struct HostProblemText: View {
-  let text: String
+/// Something that went wrong, to put right, in a row of its own under the server: what, in orange
+/// on the left, and the way to put it right on the right, when Hotline has one.
+private struct HostProblemRow: View {
+  let host: ServerHost
+  let problem: HostProblem
 
-  init(_ text: String) {
-    self.text = text
-  }
+  @Environment(\.hostDrawsGlass) private var drawsGlass
 
   var body: some View {
-    Label {
-      Text(self.text)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-    } icon: {
-      Image(systemName: "exclamationmark.triangle.fill")
-        .foregroundStyle(.orange)
+    LabeledContent {
+      // Named for what it does, as "Fix" would sound like it's put right by itself.
+      if let fix = self.problem.fix {
+        Button(Self.title(of: fix)) {
+          self.perform(fix)
+        }
+        .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
+        .controlSize(.small)
+        // Not while an update's being checked for, or installed, as Check for Updates isn't.
+        .disabled(fix == .update && !AppUpdate.shared.canCheck)
+      }
+    } label: {
+      Label {
+        Text(self.problem.text)
+          .fixedSize(horizontal: false, vertical: true)
+      } icon: {
+        Image(systemName: "exclamationmark.triangle.fill")
+      }
+      .font(.subheadline)
+      .foregroundStyle(.orange)
     }
-    .font(.callout)
-    .foregroundStyle(.primary)
+  }
+
+  private static func title(of fix: HostProblem.Fix) -> LocalizedStringKey {
+    switch fix {
+    case .ports:
+      "Choose Ports…"
+    case .update:
+      "Check for Updates…"
+    }
+  }
+
+  private func perform(_ fix: HostProblem.Fix) {
+    switch fix {
+    case .ports:
+      // Where the ports are, near its top.
+      self.host.settingsPageRequest = .advanced
+    case .update:
+      AppUpdate.shared.checkForUpdates()
+    }
   }
 }
 

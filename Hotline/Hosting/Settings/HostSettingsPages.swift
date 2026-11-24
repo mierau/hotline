@@ -613,7 +613,7 @@ struct HostAdvancedPage: View {
               do {
                 ServerTrust.showCertificate(try await self.host.certificateToShow())
               } catch {
-                self.host.problem = ServerHost.describe(error)
+                self.host.problem = ServerHost.problem(error)
               }
             }
           }

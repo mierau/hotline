@@ -36,7 +36,7 @@ extension ServerHost {
     do {
       try await server.database.clearActivity()
     } catch {
-      self.problem = "Your server's activity couldn't be cleared: \(error.localizedDescription)"
+      self.problem = HostProblem("Your server's activity couldn't be cleared: \(error.localizedDescription)")
     }
     self.activityChanged()
   }
