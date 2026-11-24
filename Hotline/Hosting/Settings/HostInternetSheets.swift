@@ -113,8 +113,9 @@ struct HostNameSummary: View {
 
 // MARK: - Internet
 
-/// Letting people on the internet connect, in detail: what's open, where, and what to do when the
-/// router can't let them through by itself, which includes saying it's been done by hand.
+/// Letting people on the internet connect, in detail, for the host to follow and put right: whether
+/// they can, and what to do when they can't; the address they reach it at; and, when the router
+/// can't let them through by itself, what to forward by hand, saying when that's done.
 struct HostInternetSheet: View {
   let host: ServerHost
 
@@ -123,11 +124,10 @@ struct HostInternetSheet: View {
   var body: some View {
     Form {
       Section {
-        HStack(alignment: self.explanation == nil ? .center : .top, spacing: 12) {
-          Image(systemName: self.symbol)
-            .font(.title)
-            .foregroundStyle(self.tint)
-            .frame(width: 32)
+        // Beside the headline, when that's all there is.
+        HStack(alignment: self.explanation == nil && !self.canTryAgain ? .center : .top, spacing: 12) {
+          self.icon
+            .frame(width: 32, height: 28)
           VStack(alignment: .leading, spacing: 4) {
             Text(self.headline)
               .font(.headline)
@@ -136,31 +136,61 @@ struct HostInternetSheet: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
+            // Once the router's settings are changed, as the explanation says.
+            if self.canTryAgain {
+              Button("Try Again") {
+                self.host.internet.tryAgain()
+              }
+              .padding(.top, 6)
+            }
           }
         }
         .padding(.vertical, 4)
+      } header: {
+        Text("Internet Access")
       }
 
-      Section {
-        if let address = self.host.internet.expectedAddress {
-          LabeledContent("Your address", value: address)
+      if let address = self.host.internetAddress {
+        Section {
+          LabeledContent("Address") {
+            HStack(spacing: 8) {
+              Text(address)
+                .textSelection(.enabled)
+              HostCopyButton(text: address, help: "Copy Address")
+            }
+          }
+        } footer: {
+          HostFootnote("People who connect can see your home's address, as with any server.")
         }
-        if let local = HostInternet.localAddress {
-          LabeledContent("This Mac", value: local)
-        }
-        LabeledContent("Ports", value: HostInternetText.ports(for: self.host.configuration))
-      } footer: {
-        HostFootnote("People who connect can see your home's address, as with any server.")
       }
 
       if self.offersForwarding {
         Section {
+          if let local = HostInternet.localAddress {
+            LabeledContent("This Mac") {
+              HStack(spacing: 8) {
+                Text(local)
+                  .textSelection(.enabled)
+                HostCopyButton(text: local, help: "Copy This Mac's Address")
+              }
+            }
+          }
+          let configuration = self.host.configuration
+          LabeledContent("Secure ports", value: Self.ports(configuration.encryption.port))
+          if configuration.allowsOlderApps {
+            LabeledContent("Classic ports", value: Self.ports(configuration.port))
+          }
           Toggle("I forwarded the ports myself", isOn: self.host.binding(\.internet.forwardedByHand))
+        } header: {
+          Text("Forward the ports yourself")
+        } footer: {
+          HostFootnote("Routers often call this Port Forwarding or Virtual Server.")
         }
       }
     }
     .formStyle(.grouped)
-    .frame(width: 480, height: 460)
+    // Taller with the ports to forward.
+    .frame(width: 480, height: self.offersForwarding ? 540 : 300)
     .task(id: HostLookAhead(host: self.host)) {
       await HostLookAhead.ask(self.host)
     }
@@ -173,6 +203,11 @@ struct HostInternetSheet: View {
     }
   }
 
+  /// A port and the one after it, for its file transfers, as "TCP 5600 and 5601".
+  static func ports(_ port: UInt16) -> String {
+    "TCP \(port) and \(port &+ 1)"
+  }
+
   /// What the router said, before the server's on, would stop people reaching it once it is.
   private var problemAhead: HotlineServerPortMapper.Failure? {
     self.host.configuration.internet.isOn && self.host.internet.status == .off ? self.host.internet.ahead?.problem : nil
@@ -182,11 +217,20 @@ struct HostInternetSheet: View {
     self.host.configuration.internet.forwardedByHand
   }
 
-  /// Whether the ports can be said to be forwarded by hand: when they are, or when the router
-  /// couldn't open them, unless that's because the provider shares the address, which no
-  /// forwarding gets past.
+  /// Whether the router can be asked again: when it couldn't open the ports, as it may once its
+  /// settings are changed.
+  private var canTryAgain: Bool {
+    guard case .failed = self.host.internet.status else {
+      return false
+    }
+    return !self.byHand
+  }
+
+  /// Whether what to forward by hand is shown: when it is, and when the router couldn't open the
+  /// ports, or won't, being behind another, unless that's because the provider shares the
+  /// address, which no forwarding gets past.
   private var offersForwarding: Bool {
-    if self.byHand {
+    if self.byHand || self.problemAhead == .doubleNAT {
       return true
     }
     guard case .failed(let failure, _) = self.host.internet.status else {
@@ -196,6 +240,18 @@ struct HostInternetSheet: View {
       return false
     }
     return true
+  }
+
+  @ViewBuilder
+  private var icon: some View {
+    if self.host.internet.status == .opening {
+      ProgressView()
+        .controlSize(.small)
+    } else {
+      Image(systemName: self.symbol)
+        .font(.title)
+        .foregroundStyle(self.tint)
+    }
   }
 
   private var symbol: String {
@@ -232,46 +288,48 @@ struct HostInternetSheet: View {
     }
     return switch self.host.internet.status {
     case .off:
-      self.host.configuration.internet.isOn ? "Opens when your server's on" : "Only your network can connect"
+      self.host.configuration.internet.isOn ? "Not on the internet yet" : "Only your network can connect"
     case .opening:
       self.byHand ? "Finding your address…" : "Asking your router…"
     case .open:
       // Ports forwarded by hand can't be checked from here, so it isn't said they work.
-      self.byHand ? "Hotline can't check ports you forward" : "People anywhere can connect"
+      self.byHand ? "Using the ports you forwarded" : "People on the internet can connect"
     case .failed(let failure, _):
       HostInternetText.summary(of: failure)
     }
   }
 
-  /// A word more under the headline, only where it says what to do, or what's done for you.
+  /// What it means, and what to do, if anything.
   private var explanation: String? {
     if let problem = self.problemAhead {
       return HostInternetText.help(for: problem)
     }
     switch self.host.internet.status {
     case .off:
-      if self.byHand {
-        return nil
+      guard self.host.configuration.internet.isOn else {
+        return "Choose Just Your Community or Everyone in Audience to let people on the internet connect."
       }
-      return self.host.configuration.internet.isOn
-        ? "Hotline asks your router to let people in."
-        : "Turn this on, and Hotline asks your router to let people in while your server's on."
+      return self.byHand
+        ? "When your server's on, people on the internet connect through the ports you forwarded."
+        : "When your server's on, Hotline asks your router to let people on the internet connect."
     case .opening:
       return nil
     case .open:
-      return self.byHand ? "Ask someone outside your network to try your link." : nil
+      return self.byHand
+        ? "Hotline can't check them from here. Ask someone outside your network to try your link."
+        : "Your router lets them through to this Mac while your server's on."
     case .failed(let failure, _):
       return HostInternetText.help(for: failure)
     }
   }
 }
 
-/// What the Internet details say, by what came of asking the router.
+/// What Internet Access says, by what came of asking the router.
 enum HostInternetText {
   static func summary(of failure: HotlineServerPortMapper.Failure) -> String {
     switch failure {
     case .unsupported:
-      "Your router didn't open the ports"
+      "Your router didn't let people in"
     case .noAnswer:
       "Your router hasn't answered"
     case .doubleNAT:
@@ -285,30 +343,20 @@ enum HostInternetText {
     }
   }
 
-  /// What to do about it. The ports, and this Mac's address, are listed below it.
+  /// What to do about it. The ports to forward, and this Mac's address, are listed below it.
   static func help(for failure: HotlineServerPortMapper.Failure) -> String {
     switch failure {
     case .unsupported, .noAnswer:
-      "Turn on UPnP or NAT-PMP in your router's settings, or forward the ports below to this Mac."
+      "Turn on UPnP or NAT-PMP in your router's settings, then try again. Or forward the ports yourself, below."
     case .doubleNAT:
       "Put your provider's modem in bridge mode, or forward the ports below on both routers."
     case .sharedAddress:
       "People outside can't reach a shared address. Your provider may give you one of your own if you ask."
     case .portsMoved:
-      "Hotline apps can't use them. Choose other ports in Advanced…, or forward the ports below to this Mac."
+      "Hotline apps can't use them. Choose other ports in Advanced, or forward the ports yourself, below."
     case .other(let code):
-      "Forward the ports below to this Mac yourself. (Error \(code))"
+      "Forward the ports yourself, below. (Error \(code))"
     }
-  }
-
-  /// The ports to open, as "TCP 5600 and 5601, and 5500 and 5501 for classic Hotline".
-  static func ports(for configuration: HotlineServerConfiguration) -> String {
-    let secure = configuration.encryption.port
-    var text = "TCP \(secure) and \(secure &+ 1)"
-    if configuration.allowsOlderApps {
-      text += ", and \(configuration.port) and \(configuration.port &+ 1) for classic Hotline"
-    }
-    return text
   }
 }
 

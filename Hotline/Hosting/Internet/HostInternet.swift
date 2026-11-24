@@ -209,6 +209,17 @@ final class HostInternet {
     }
   }
 
+  /// Asks the router again, when it couldn't open the ports, as it may once its settings are
+  /// changed. Ports forwarded by hand aren't asked about.
+  func tryAgain() {
+    guard case .failed = self.status, !self.mappedByHand, !self.mappedPorts.isEmpty else {
+      return
+    }
+    let ports = self.mappedPorts
+    self.stopMapping()
+    self.startMapping(ports)
+  }
+
   private func stopMapping() {
     self.watching?.cancel()
     self.watching = nil

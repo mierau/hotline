@@ -444,6 +444,45 @@ struct ServerInternetTests {
     #expect(host.internet.status == .off)
   }
 
+  @MainActor
+  @Test func theRouterIsAskedAgainOnlyAfterItCouldnt() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Hotline Server Again \(UUID())")
+    let label = "Hotline Server Again \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: folder)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: folder), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+      $0.internet.isOn = true
+    }
+    // Off, there's nothing to ask.
+    host.internet.tryAgain()
+    #expect(host.internet.status == .off)
+
+    let port = host.configuration.port
+    let secure = host.configuration.encryption.port
+    await host.start()
+    defer { Task { await host.stop() } }
+    #expect(host.internet.status == .opening)
+
+    // Once it couldn't, it's asked again, and waited for, as a test's host never asks.
+    host.internet.handle(.failed(.unsupported))
+    #expect(host.internet.status == .failed(.unsupported, address: nil))
+    host.internet.tryAgain()
+    #expect(host.internet.status == .opening)
+
+    // Open, it's left as it is.
+    let ports: [UInt16: UInt16] = [port: port, port + 1: port + 1, secure: secure, secure + 1: secure + 1]
+    host.internet.handle(.open(address: "203.0.113.7", ports: ports))
+    host.internet.tryAgain()
+    #expect(host.internet.status == .open(address: "203.0.113.7", ports: ports))
+  }
+
   @Test func trackersListTheServerWithThePortsPeopleReachItOn() async throws {
     let tracker = try await FakeTracker.start()
     let local = try await LocalServer.start(trackerTiming: (.milliseconds(300), .milliseconds(50))) {
