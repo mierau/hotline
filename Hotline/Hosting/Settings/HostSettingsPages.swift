@@ -359,6 +359,20 @@ struct HostAdvancedPage: View {
           Text(self.host.canChangeListening ? "They can't connect securely." : "Turn off your server to change this.")
         }
         .disabled(!self.host.canChangeListening)
+        LabeledContent {
+          Button("Show Certificate") {
+            Task {
+              do {
+                ServerTrust.showCertificate(try await self.host.certificateToShow())
+              } catch {
+                self.host.problem = ServerHost.describe(error)
+              }
+            }
+          }
+        } label: {
+          Text("Certificate")
+          Text("Lets Hotline warn people if another server pretends to be yours.")
+        }
       } header: {
         Text("Connections")
       }
@@ -399,22 +413,6 @@ struct HostAdvancedPage: View {
           Spacer()
           HostActivityButton(host: self.host, title: "Show Activity")
         }
-      }
-
-      Section {
-        LabeledContent {
-          Button("Show Certificate") {
-            if let certificate = self.host.certificate {
-              ServerTrust.showCertificate(certificate)
-            }
-          }
-          .disabled(self.host.certificate == nil)
-        } label: {
-          Text("Certificate")
-          Text(self.host.certificate == nil ? "Made when your server first turns on." : "Hotline remembers it, to warn of impostors.")
-        }
-      } header: {
-        Text("Secure Connections")
       }
 
       Section {

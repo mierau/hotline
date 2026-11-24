@@ -41,6 +41,23 @@ struct ServerEncryptionTests {
     }
   }
 
+  @Test func theCertificateCanBeShownBeforeTheServersEverBeenOn() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Hotline Identity \(UUID())")
+    let label = "Hotline Identity \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: folder)
+    }
+    let shown = try HotlineServerIdentity.certificate(in: folder, name: "The Rusty Modem")
+    let certificate = try #require(SecCertificateCreateWithData(nil, shown as CFData))
+    #expect(SecCertificateCopySubjectSummary(certificate) as String? == "The Rusty Modem")
+
+    // The identity the server starts with, later, has the same key.
+    let identity = try HotlineServerIdentity.load(from: folder, name: "The Rusty Modem", label: label)
+    let started = try #require(SecCertificateCreateWithData(nil, identity.certificate as CFData))
+    #expect(try Self.publicKey(of: started) == Self.publicKey(of: certificate))
+  }
+
   @Test func encryptedConnectionsAreTrustedFirstThenKnownEvenAfterARename() async throws {
     try await withIdentity { folder, label, identity in
       let local = try await LocalServer.start(identity: identity)

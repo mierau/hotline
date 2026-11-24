@@ -598,6 +598,22 @@ final class ServerHost {
     return identity
   }
 
+  /// The certificate secure connections are answered with, to show, whether the server's on or
+  /// off: the one it's using, or else the one it will, made from its key, which is made first if
+  /// it's never been on.
+  func certificateToShow() async throws -> Data {
+    if let certificate = self.certificate {
+      return certificate
+    }
+    let folder = self.folder.identityURL
+    let name = self.configuration.name
+    let certificate = try await HotlineServerWork.run {
+      try HotlineServerIdentity.certificate(in: folder, name: name)
+    }
+    self.certificate = certificate
+    return certificate
+  }
+
   /// The identity for secure connections, or nil, saying why, when it can't be had, so the
   /// server runs without them rather than not at all. Only when older apps aren't let in, as then
   /// no one could connect, does that stop it.

@@ -23,6 +23,20 @@ public enum HotlineServerIdentity {
   /// - Parameter label: What its copy in the keychain is labeled, which a test changes so it
   ///   doesn't touch the app's.
   public static func load(from folder: URL, name: String, label: String = "Hotline Server") throws -> HotlineServerTLSIdentity {
+    let (key, certificate) = try self.signed(in: folder, name: name)
+    return HotlineServerTLSIdentity(identity: try self.keychainIdentity(key: key, certificate: certificate, label: label), certificate: certificate)
+  }
+
+  /// The certificate for the server in `folder`, named `name`, as it's shown, in DER, making its
+  /// key the first time, as for showing it before the server's ever been on. The keychain isn't
+  /// touched: the server's own identity is made from the same key when it starts.
+  public static func certificate(in folder: URL, name: String) throws -> Data {
+    try self.signed(in: folder, name: name).certificate
+  }
+
+  /// The key in `folder`, made the first time, and a certificate for it, signed again each time,
+  /// so it always has the server's name and a long while to run, kept beside it.
+  private static func signed(in folder: URL, name: String) throws -> (key: P256.Signing.PrivateKey, certificate: Data) {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let keyURL = folder.appending(component: "Key.pem")
     let certificateURL = folder.appending(component: "Certificate.pem")
@@ -36,11 +50,9 @@ public enum HotlineServerIdentity {
       try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path(percentEncoded: false))
     }
 
-    // Signed again each time, so it always has the server's name and a long while to run.
     let certificate = try self.certificate(for: key, commonName: name)
     try Data(self.pem(certificate, label: "CERTIFICATE").utf8).write(to: certificateURL, options: .atomic)
-
-    return HotlineServerTLSIdentity(identity: try self.keychainIdentity(key: key, certificate: certificate, label: label), certificate: certificate)
+    return (key, certificate)
   }
 
   /// Takes the keychain's copy away, as when a server's deleted, or a test is done.
