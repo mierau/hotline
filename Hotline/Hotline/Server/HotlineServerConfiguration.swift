@@ -49,6 +49,8 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public var showsBanner: Bool = false
   /// How often the banner changes, when there are several.
   public var bannerInterval: Duration = .seconds(300)
+  /// Which banner comes next, when there are several.
+  public var bannerOrder: BannerOrder = .inOrder
   /// Whether what's said in the chat is kept in the server's activity. What's said in private
   /// chats and messages never is.
   public var recordsChat: Bool = false
@@ -62,6 +64,13 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
 
   /// How long activity can be kept: not at all, or a day to a year.
   public static let activityDaysAllowed: ClosedRange<Int> = 0...366
+
+  /// Which banner comes next, when there are several: the next in the order they're in, or any
+  /// other one.
+  public enum BannerOrder: String, Codable, Sendable {
+    case inOrder
+    case random
+  }
 
   /// A banner, ready to send, with the name of the picture it was made from.
   public struct Banner: Codable, Sendable, Equatable, Identifiable {
@@ -373,6 +382,7 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
     self.reach = (try? container.decodeIfPresent(Reach.self, forKey: .reach)) ?? defaults.reach
     self.banners = Array(((try? container.decodeIfPresent([Banner].self, forKey: .banners)) ?? defaults.banners).prefix(Self.maxBanners))
     self.bannerInterval = (Duration.seconds(10)...Duration.seconds(86_400)).clamp(try container.decodeIfPresent(Duration.self, forKey: .bannerInterval) ?? defaults.bannerInterval)
+    self.bannerOrder = (try? container.decodeIfPresent(BannerOrder.self, forKey: .bannerOrder)) ?? defaults.bannerOrder
     // Shown, from a file from before they could be turned off, if there's one to show.
     self.showsAgreement = try container.decodeIfPresent(Bool.self, forKey: .showsAgreement) ?? !self.agreement.isEmpty
     self.showsBanner = try container.decodeIfPresent(Bool.self, forKey: .showsBanner) ?? !self.banners.isEmpty

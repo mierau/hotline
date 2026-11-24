@@ -228,9 +228,10 @@ struct HostAppearancePage: View {
   let host: ServerHost
 
   @State private var editingAgreement = false
-  @State private var editingBanners = false
+  @State private var choosingBanners = false
 
   var body: some View {
+    let configuration = self.host.configuration
     Form {
       Section {
         // No longer than every place they go shows whole: the local network, and trackers.
@@ -238,11 +239,57 @@ struct HostAppearancePage: View {
         DeferredTextField(title: "Description", text: self.host.binding(\.description), prompt: Text("What it's about"), cleanUp: HotlineServerConfiguration.cleanedDescription, limit: HotlineServerConfiguration.fittingDescription)
       }
       Section {
-        HostSwitchRow(title: "Banner", isOn: self.showsBanner, help: "Choose Banners") {
-          self.editingBanners = true
-        } subtitle: {
-          Text(self.bannerSummary)
+        Toggle(isOn: self.showsBanner) {
+          Text("Banner")
+          Text("Displayed to visitors in the server toolbar.")
         }
+        // While it's on, the banners themselves, in the order they're shown, to add to, take
+        // away from, and drag into another order.
+        if configuration.showsBanner {
+          ForEach(configuration.banners) { banner in
+            HostBannerRow(host: self.host, banner: banner)
+          }
+          // Said as a sentence: "Change in order every 5 minutes".
+          if configuration.banners.count > 1 {
+            HStack(spacing: 6) {
+              Text("Change")
+              Picker("Order", selection: self.host.binding(\.bannerOrder)) {
+                Text("in order")
+                  .tag(HotlineServerConfiguration.BannerOrder.inOrder)
+                Text("randomly")
+                  .tag(HotlineServerConfiguration.BannerOrder.random)
+              }
+              .labelsHidden()
+              .fixedSize()
+              Text("every")
+              Picker("How Often", selection: self.host.binding(\.bannerInterval)) {
+                ForEach(HostBannerInterval.choices, id: \.interval) { choice in
+                  Text(choice.name)
+                    .tag(choice.interval)
+                }
+                if !HostBannerInterval.choices.contains(where: { $0.interval == configuration.bannerInterval }) {
+                  Text(HostBannerInterval.name(configuration.bannerInterval))
+                    .tag(configuration.bannerInterval)
+                }
+              }
+              .labelsHidden()
+              .fixedSize()
+              Spacer(minLength: 0)
+            }
+          }
+          HStack {
+            // As small as the rows' descriptions, with "468 × 60" kept together when it wraps.
+            Text("Banner image dimensions are 468\u{00A0}×\u{00A0}60")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+            Spacer()
+            Button("Add Banner Image…") {
+              self.choosingBanners = true
+            }
+          }
+        }
+      }
+      Section {
         HostSwitchRow(title: "Agreement", isOn: self.showsAgreement, help: "Write the Agreement") {
           self.editingAgreement = true
         } subtitle: {
@@ -258,8 +305,12 @@ struct HostAppearancePage: View {
         self.host.update { $0.agreement = agreement }
       }
     }
-    .sheet(isPresented: self.$editingBanners) {
-      HostBannersSheet(host: self.host)
+    .fileImporter(isPresented: self.$choosingBanners, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+      if case .success(let urls) = result {
+        Task {
+          await self.host.addBanners(from: urls)
+        }
+      }
     }
   }
 
@@ -283,7 +334,7 @@ struct HostAppearancePage: View {
       self.host.configuration.showsBanner
     } set: { shows in
       if shows, self.host.configuration.banners.isEmpty {
-        self.editingBanners = true
+        self.choosingBanners = true
       } else {
         self.host.update { $0.showsBanner = shows }
       }
@@ -298,17 +349,123 @@ struct HostAppearancePage: View {
     }
     return (try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(line)
   }
+}
 
-  private var bannerSummary: String {
-    let configuration = self.host.configuration
-    switch configuration.banners.count {
-    case 0:
-      return "Shown at the top of everyone's window."
-    case 1:
-      return "1 picture"
-    case let count:
-      return "\(count) pictures · changes every \(HostBannersSheet.intervalName(configuration.bannerInterval).lowercased())"
+/// A banner, as people see it, with the way to take it away, dragged onto another to go where it
+/// is in the order.
+private struct HostBannerRow: View {
+  let host: ServerHost
+  let banner: HotlineServerConfiguration.Banner
+
+  var body: some View {
+    HStack(spacing: 10) {
+      // As wide as the row lets it be, and as tall as a banner that wide, whatever the picture's
+      // own size.
+      Color.clear
+        .aspectRatio(468.0 / 60.0, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .overlay {
+          HostBannerPreview(url: self.host.bannerURL(self.banner))
+        }
+        .clipShape(.rect(cornerRadius: 4))
+        .help(self.banner.name)
+        .accessibilityLabel(self.banner.name)
+        // Dragging, for VoiceOver.
+        .accessibilityActions {
+          if self.canMove(by: -1) {
+            Button("Move Up") {
+              self.move(by: -1)
+            }
+          }
+          if self.canMove(by: 1) {
+            Button("Move Down") {
+              self.move(by: 1)
+            }
+          }
+        }
+      Button {
+        self.host.removeBanner(self.banner)
+      } label: {
+        Image(systemName: "minus.circle.fill")
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.borderless)
+      .help("Remove Banner")
+      .accessibilityLabel("Remove \(self.banner.name)")
     }
+    .contextMenu {
+      Button("Move Up") {
+        self.move(by: -1)
+      }
+      .disabled(!self.canMove(by: -1))
+      Button("Move Down") {
+        self.move(by: 1)
+      }
+      .disabled(!self.canMove(by: 1))
+      Divider()
+      Button("Remove") {
+        self.host.removeBanner(self.banner)
+      }
+    }
+    .draggable(self.banner.id.uuidString)
+    .dropDestination(for: String.self) { dropped, _ in
+      self.move(dropped.first)
+    }
+  }
+
+  /// Where this banner is among them.
+  private var index: Int? {
+    self.host.configuration.banners.firstIndex { $0.id == self.banner.id }
+  }
+
+  /// Whether there's a place for this banner that many places up (-1) or down (1).
+  private func canMove(by offset: Int) -> Bool {
+    guard let index = self.index else {
+      return false
+    }
+    return self.host.configuration.banners.indices.contains(index + offset)
+  }
+
+  /// Moves this banner that many places up (-1) or down (1).
+  private func move(by offset: Int) {
+    guard let index = self.index, self.canMove(by: offset) else {
+      return
+    }
+    self.move(from: index, to: index + offset)
+  }
+
+  /// Moves the banner dropped here to where this one is.
+  private func move(_ dropped: String?) -> Bool {
+    let banners = self.host.configuration.banners
+    guard let dropped, let from = banners.firstIndex(where: { $0.id.uuidString == dropped }),
+          let to = self.index, from != to else {
+      return false
+    }
+    self.move(from: from, to: to)
+    return true
+  }
+
+  /// Moves the banner at one place to another, before what's there when it came from below, and
+  /// after it when it came from above.
+  private func move(from: Int, to: Int) {
+    self.host.moveBanners(from: IndexSet(integer: from), to: from < to ? to + 1 : to)
+  }
+}
+
+/// How often banners can change, when there are several, from a minute to an hour.
+enum HostBannerInterval {
+  /// Lowercase, as they're said in the middle of a sentence.
+  static let choices: [(name: String, interval: Duration)] = [
+    ("minute", .seconds(60)), ("5 minutes", .seconds(300)), ("15 minutes", .seconds(900)),
+    ("30 minutes", .seconds(1_800)), ("hour", .seconds(3_600)),
+  ]
+
+  /// How often, as the choices put it, as "5 minutes".
+  static func name(_ interval: Duration) -> String {
+    if let choice = self.choices.first(where: { $0.interval == interval }) {
+      return choice.name
+    }
+    return interval.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
   }
 }
 

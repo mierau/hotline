@@ -110,6 +110,27 @@ struct HostedBannerTests {
     }
   }
 
+  @Test func bannersChangeInOrderOrRandomlyButNeverToTheSameOne() throws {
+    #expect(HotlineServer.nextBanner(after: 0, of: 3, order: .inOrder) == 1)
+    #expect(HotlineServer.nextBanner(after: 2, of: 3, order: .inOrder) == 0)
+    for current in 0..<4 {
+      for _ in 0..<50 {
+        let next = HotlineServer.nextBanner(after: current, of: 4, order: .random)
+        #expect(next != current && (0..<4).contains(next))
+      }
+    }
+    // Of two, it's always the other.
+    #expect(HotlineServer.nextBanner(after: 0, of: 2, order: .random) == 1)
+    #expect(HotlineServer.nextBanner(after: 1, of: 2, order: .random) == 0)
+
+    // Kept as it's set, and in order when a file from before doesn't say.
+    var configuration = HotlineServerConfiguration()
+    configuration.bannerOrder = .random
+    let read = try JSONDecoder().decode(HotlineServerConfiguration.self, from: JSONEncoder().encode(configuration))
+    #expect(read.bannerOrder == .random)
+    #expect(try JSONDecoder().decode(HotlineServerConfiguration.self, from: Data("{}".utf8)).bannerOrder == .inOrder)
+  }
+
   @Test func bannersChangeInTurnAndEveryoneIsTold() async throws {
     let local = try await LocalServer.start { $0.showsBanner = true }
     defer { Task { await local.stop() } }

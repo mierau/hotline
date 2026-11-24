@@ -87,111 +87,8 @@ struct HostAgreementSheet: View {
 
 // MARK: - Banners
 
-/// The server's banners: none, one, or several shown in turn, each made to fit from a picture.
-struct HostBannersSheet: View {
-  let host: ServerHost
-
-  @Environment(\.dismiss) private var dismiss
-  @State private var selection: UUID?
-  @State private var choosing = false
-
-  /// How often they can change, from a minute to an hour.
-  static let intervals: [(name: String, interval: Duration)] = [
-    ("Minute", .seconds(60)), ("5 Minutes", .seconds(300)), ("15 Minutes", .seconds(900)),
-    ("30 Minutes", .seconds(1_800)), ("Hour", .seconds(3_600)),
-  ]
-
-  /// How often, as the choices put it, as "5 Minutes".
-  static func intervalName(_ interval: Duration) -> String {
-    if let choice = self.intervals.first(where: { $0.interval == interval }) {
-      return choice.name
-    }
-    return interval.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
-  }
-
-  var body: some View {
-    let banners = self.host.configuration.banners
-    VStack(alignment: .leading, spacing: 12) {
-      HostSheetHeader(title: "Banner", explanation: "Shown at the top of everyone's window. Banners are 468 × 60: Hotline scales and crops pictures to fill that, from the middle, and keeps animated ones moving. Drag them to change their order.")
-
-      List(selection: self.$selection) {
-        ForEach(banners) { banner in
-          HStack(spacing: 10) {
-            HostBannerPreview(url: self.host.bannerURL(banner))
-              .frame(width: 234, height: 30)
-              .clipShape(.rect(cornerRadius: 3))
-            Text(banner.name)
-              .lineLimit(1)
-              .truncationMode(.middle)
-              .foregroundStyle(.secondary)
-          }
-          .padding(.vertical, 2)
-          .tag(banner.id)
-          .contextMenu {
-            Button("Remove") {
-              self.host.removeBanner(banner)
-            }
-          }
-        }
-        .onMove { offsets, destination in
-          self.host.moveBanners(from: offsets, to: destination)
-        }
-      }
-      .listStyle(.bordered)
-      .alternatingRowBackgrounds()
-      .overlay {
-        if banners.isEmpty {
-          Text("No banners, so people see Hotline's own.")
-            .foregroundStyle(.secondary)
-        }
-      }
-      .frame(height: 200)
-
-      HStack {
-        HostListButtons(canRemove: self.selection != nil) {
-          self.choosing = true
-        } remove: {
-          if let banner = banners.first(where: { $0.id == self.selection }) {
-            self.host.removeBanner(banner)
-            self.selection = nil
-          }
-        }
-        Spacer()
-        if banners.count > 1 {
-          Picker("Change every", selection: self.host.binding(\.bannerInterval)) {
-            ForEach(Self.intervals, id: \.interval) { choice in
-              Text(choice.name)
-                .tag(choice.interval)
-            }
-            if !Self.intervals.contains(where: { $0.interval == self.host.configuration.bannerInterval }) {
-              Text(Self.intervalName(self.host.configuration.bannerInterval))
-                .tag(self.host.configuration.bannerInterval)
-            }
-          }
-          .fixedSize()
-        }
-      }
-    }
-    .padding(20)
-    .frame(width: 500)
-    .toolbar {
-      ToolbarItem(placement: .confirmationAction) {
-        Button("Done") {
-          self.dismiss()
-        }
-      }
-    }
-    .fileImporter(isPresented: self.$choosing, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
-      if case .success(let urls) = result {
-        Task {
-          await self.host.addBanners(from: urls)
-        }
-      }
-    }
-  }
-}
-
-/// A banner as it's sent, read from where it's kept.
+/// A banner as it's sent, read from where it's kept, and played, when it's an animated GIF, as
+/// the client plays banners.
 struct HostBannerPreview: View {
   let url: URL
 
@@ -201,7 +98,9 @@ struct HostBannerPreview: View {
     ZStack {
       Rectangle()
         .fill(.quaternary)
-      if let image = self.image {
+      if self.url.pathExtension.lowercased() == "gif" {
+        AnimatedBanner(fileURL: self.url)
+      } else if let image = self.image {
         Image(nsImage: image)
           .resizable()
           .aspectRatio(contentMode: .fill)

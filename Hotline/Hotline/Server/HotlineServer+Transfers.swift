@@ -126,8 +126,24 @@ extension HotlineServer {
     guard self.banners.count > 1 else {
       return
     }
-    self.bannerIndex = (self.bannerIndex + 1) % self.banners.count
+    self.bannerIndex = Self.nextBanner(after: self.bannerIndex, of: self.banners.count, order: self.configuration.bannerOrder)
     self.announceBanner(to: self.activeSessions())
+  }
+
+  /// Which of `count` banners comes after the one at `index`: the next, in order, or any other at
+  /// random, so the same one never shows twice running.
+  static func nextBanner(after index: Int, of count: Int, order: HotlineServerConfiguration.BannerOrder) -> Int {
+    guard count > 1 else {
+      return 0
+    }
+    let current = index % count
+    switch order {
+    case .inOrder:
+      return (current + 1) % count
+    case .random:
+      let other = Int.random(in: 0..<(count - 1))
+      return other >= current ? other + 1 : other
+    }
   }
 
   /// Tells people there's a banner to download, saying what kind. Hotline's client and classic
