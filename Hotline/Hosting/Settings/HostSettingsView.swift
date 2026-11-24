@@ -345,8 +345,8 @@ struct HostActivityButton: View {
   }
 }
 
-/// How it's doing, under its button: on, for how long, and who's connected, with the way to
-/// Activity, or off, and anything wrong.
+/// How it's doing, under its button, in a line with the way to Activity beside it: on, and for how
+/// long until people come, then how many have, or off. Anything wrong is under it.
 private struct HostStatusLine: View {
   let host: ServerHost
 
@@ -354,24 +354,31 @@ private struct HostStatusLine: View {
     VStack(spacing: 6) {
       switch self.host.state {
       case .running:
-        if let started = self.host.startedAt {
-          // Each minute counted from when it started, so a minute on is said as soon as it's been
-          // one.
-          TimelineView(.periodic(from: started, by: 60)) { context in
-            HStack(spacing: 6) {
-              Circle()
-                .fill(.green)
-                .frame(width: 7, height: 7)
-              Text(HostActivityText.uptime(since: started, at: context.date).map { "Server online for \($0)" } ?? "Server is online")
+        HStack(spacing: 8) {
+          HStack(spacing: 6) {
+            Circle()
+              .fill(.green)
+              .frame(width: 7, height: 7)
+            if let connected = self.connected {
+              Text(connected)
+            } else if let started = self.host.startedAt {
+              // Each minute counted from when it started, so a minute on is said as soon as it's
+              // been one.
+              TimelineView(.periodic(from: started, by: 60)) { context in
+                Text(HostActivityText.uptime(since: started, at: context.date).map { "Server online for \($0)" } ?? "Server is online")
+              }
+            } else {
+              Text("Server is online")
             }
           }
-        }
-        HStack(spacing: 8) {
-          Text(self.connected)
           HostActivityButton(host: self.host)
         }
       case .stopped:
-        Text("Server is offline")
+        // Who came while it was on can still be looked back on.
+        HStack(spacing: 8) {
+          Text("Server is offline")
+          HostActivityButton(host: self.host)
+        }
       case .starting, .stopping:
         EmptyView()
       }
@@ -385,11 +392,11 @@ private struct HostStatusLine: View {
     .foregroundStyle(.secondary)
   }
 
-  /// How many are connected: "Nobody connected", or "3 people connected".
-  private var connected: String {
+  /// How many are connected, as "3 people connected", or nil while nobody is.
+  private var connected: String? {
     switch self.host.people.count {
     case 0:
-      "Nobody connected"
+      nil
     case 1:
       "1 person connected"
     case let count:
