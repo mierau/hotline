@@ -409,11 +409,11 @@ final class ServerHost {
     !self.isRunning || self.status.encryptedPort != nil
   }
 
-  /// Where people on the internet reach it: its domain, once that points here, or its address,
-  /// while the router lets them through, or the address it will have, before then, as far as it's
-  /// known.
+  /// Where people on the internet reach it: while the router lets them through, its domain, once
+  /// that points here, or its address. Before then, the domain that's used, unless it's known not
+  /// to work, or else the address it will have, as far as it's known.
   var internetAddress: String? {
-    self.internet.host ?? self.internet.expectedAddress
+    self.internet.host ?? self.internet.domainInUse ?? self.internet.expectedAddress
   }
 
   /// The link people connect with, while it's running: from anywhere, by its name or address,
@@ -542,6 +542,19 @@ final class ServerHost {
       $0.internet.name = duckDNS?.name
       $0.internet.ownDomain = own
     }
+  }
+
+  /// Sets the domain names, as `setDomains` does, and uses them, or, with neither, stops: as the
+  /// Domain Name sheet does when it's done, as what's set up there is what's used.
+  func useDomains(duckDNS: (name: HotlineServerConfiguration.Name, token: String)?, own: HotlineServerConfiguration.Domain?) async throws {
+    try await self.setDomains(duckDNS: duckDNS, own: own)
+    let uses = self.canUseDomain
+    self.update { $0.internet.usesName = uses }
+  }
+
+  /// Stops using the domain names, keeping them, and the DuckDNS token, to use again.
+  func stopUsingDomains() {
+    self.update { $0.internet.usesName = false }
   }
 
   /// The token kept for the server's name, to show it's there.

@@ -150,7 +150,9 @@ struct HostInternetSheet: View {
         Text("Internet Access")
       }
 
-      if let address = self.host.internetAddress {
+      // The address itself, even with a domain name, as it's what the router forwards to, and
+      // what people who connect see.
+      if let address = self.host.internet.expectedAddress {
         Section {
           LabeledContent("Address") {
             HStack(spacing: 8) {
@@ -364,8 +366,10 @@ enum HostInternetText {
 
 /// Choosing the domain name people connect with, which stays the same when the server's address
 /// changes: a free one from DuckDNS, which Hotline keeps pointed at the server, or one of the
-/// host's own, which they point here with a record Hotline gives them, and checks. Their own can
-/// follow the server's address by pointing at a DuckDNS one, which Hotline keeps pointed here.
+/// host's own, or a name their router keeps up to date, which Hotline checks. Their own can follow
+/// the server's address by pointing at a DuckDNS one, which Hotline keeps pointed here. It's a
+/// grouped form, as Internet Access is, showing what's typed, where it points, and only while that
+/// isn't here, how to point it here.
 struct HostNameSheet: View {
   let host: ServerHost
 
@@ -376,20 +380,24 @@ struct HostNameSheet: View {
   }
 
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.openURL) private var openURL
   @State private var kind: Kind
   @State private var name = ""
   @State private var token = ""
   @State private var ownDomain = ""
   /// Whether your own domain follows the server's address by pointing at a DuckDNS domain.
-  @State private var followsWithDuckDNS = true
+  @State private var followsWithDuckDNS = false
+  /// Whether it did as the sheet opened, so its record was added for that.
+  @State private var followedAtFirst = false
   @FocusState private var typingOwnDomain: Bool
   @State private var saving = false
+  /// Whether stopping using the domain is being confirmed.
+  @State private var confirmingStop = false
+  /// What's wrong with the DuckDNS domain or its token, said under them.
   @State private var problem: String?
+  /// What's wrong with your own domain, said under it.
+  @State private var domainProblem: String?
   /// Where the domain typed as your own points, once it's been looked up.
   @State private var lookup: (domain: HotlineServerConfiguration.Domain, check: HostInternet.DomainCheck)?
-  /// Goes up to look it up again.
-  @State private var lookups = 0
 
   init(host: ServerHost) {
     self.host = host
@@ -398,41 +406,26 @@ struct HostNameSheet: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HostSheetHeader(title: "Domain Name", explanation: "A name is easier to share than your address, and keeps working when your address changes.")
-
-      Picker("Domain", selection: self.$kind) {
-        Text("Free from DuckDNS")
-          .tag(Kind.duckDNS)
-        Text("Your Own Domain")
-          .tag(Kind.own)
-      }
-      .pickerStyle(.segmented)
-      .labelsHidden()
-      .fixedSize()
-      .frame(maxWidth: .infinity)
-
+    Form {
       switch self.kind {
       case .duckDNS:
         self.duckDNSSection
       case .own:
-        self.ownDomainSection
-      }
-
-      if let problem = self.problem {
-        Text(problem)
-          .foregroundStyle(.red)
-          .fixedSize(horizontal: false, vertical: true)
+        self.ownDomainSections
       }
     }
-    .padding(20)
-    .frame(width: 440)
+    // As tall as what's in it, which a grouped form is by itself.
+    .formStyle(.grouped)
+    .frame(width: 480)
     .onAppear {
       let internet = self.host.configuration.internet
       self.name = internet.name?.label ?? ""
       self.token = internet.name == nil ? "" : self.host.folder.loadNameToken() ?? ""
       self.ownDomain = internet.ownDomain?.host ?? ""
-      self.followsWithDuckDNS = internet.ownDomain == nil || internet.name != nil
+      // Off to begin with, as a router can keep a name up to date, and on for one that's kept
+      // here through DuckDNS.
+      self.followsWithDuckDNS = internet.ownDomain != nil && internet.name != nil
+      self.followedAtFirst = self.followsWithDuckDNS
       // What's wrong with DuckDNS now, to put right here.
       if case .failed(let reason) = self.host.internet.nameStatus {
         self.problem = reason
@@ -440,6 +433,7 @@ struct HostNameSheet: View {
     }
     .onChange(of: self.kind) { _, kind in
       self.problem = nil
+      self.domainProblem = nil
       // Chosen, your own domain's typed in next, once its field's there.
       if kind == .own, self.ownDomain.isEmpty {
         Task {
@@ -447,211 +441,315 @@ struct HostNameSheet: View {
         }
       }
     }
-    // Looked up as it's typed, once typing pauses.
     .task(id: HostLookAhead(host: self.host)) {
       await HostLookAhead.ask(self.host)
     }
-    .task(id: LookupKey(domain: self.typedDomain, attempt: self.lookups, address: self.host.internet.expectedAddress)) {
-      guard let domain = self.typedDomain else {
+    // Looked up once typing pauses, then again every so often until it points here, so a record
+    // that's just been added shows without asking.
+    .task(id: LookupKey(domain: self.typedDomain, address: self.host.internet.expectedAddress)) {
+      guard let domain = self.typedDomain, Self.duckDNSLabel(of: domain) == nil else {
         self.lookup = nil
         return
       }
       if self.lookup?.domain != domain {
         self.lookup = nil
       }
-      do {
-        try await Task.sleep(for: .milliseconds(500))
-      } catch {
-        return
-      }
       let lookUp = self.host.internet.lookUp
-      let found = await lookUp(domain.host)
-      guard !Task.isCancelled else {
-        return
+      var wait = Duration.milliseconds(500)
+      while true {
+        do {
+          try await Task.sleep(for: wait)
+        } catch {
+          return
+        }
+        let found = await lookUp(domain.host)
+        guard !Task.isCancelled else {
+          return
+        }
+        let check = HostInternet.check(found, address: self.host.internet.expectedAddress, local: HostInternet.localAddresses)
+        if self.lookup?.domain != domain || self.lookup?.check != check {
+          withAnimation {
+            self.lookup = (domain, check)
+          }
+        }
+        guard check != .pointsHere else {
+          return
+        }
+        wait = .seconds(10)
       }
-      self.lookup = (domain, HostInternet.check(found, address: self.host.internet.expectedAddress, local: HostInternet.localAddresses))
     }
     .toolbar {
+      // While one's used, the way to stop, which keeps it, to use again. In red, and asked first,
+      // as links people saved with it may stop working.
+      if self.host.configuration.internet.usesName {
+        ToolbarItem(placement: .destructiveAction) {
+          Button("Stop Using Domain", role: .destructive) {
+            self.confirmingStop = true
+          }
+        }
+      }
       ToolbarItem(placement: .cancellationAction) {
         Button("Cancel") {
           self.dismiss()
         }
       }
+      // Saving uses what's set up, so while one's set up but off, that's what it says.
       ToolbarItem(placement: .confirmationAction) {
-        Button("Done") {
+        Button(self.isOff ? "Use Domain" : "Done") {
           self.save()
         }
         .disabled(self.saving)
       }
     }
+    .alert(self.stopTitle, isPresented: self.$confirmingStop) {
+      Button("Stop Using Domain", role: .destructive) {
+        self.host.stopUsingDomains()
+        self.dismiss()
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Links to your server will use its address instead. Anyone who saved the domain may not reach your server once your address changes.")
+    }
+  }
+
+  /// What stopping using the domain is confirmed with, naming the one used.
+  private var stopTitle: String {
+    let internet = self.host.configuration.internet
+    guard let domain = internet.ownDomain?.host ?? internet.name?.host else {
+      return "Stop using your domain?"
+    }
+    return "Stop using \(domain)?"
+  }
+
+  /// The sheet's title and what a domain's for, over the choice of one, which heads the first
+  /// section either way.
+  private var header: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      HostSheetHeader(title: "Domain Name", explanation: "A name is easier to share than your address, and keeps working when your address changes.")
+      Picker("Domain", selection: self.$kind) {
+        Text("DuckDNS")
+          .tag(Kind.duckDNS)
+        Text("Custom Domain")
+          .tag(Kind.own)
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .fixedSize()
+      .frame(maxWidth: .infinity)
+    }
+    .padding(.bottom, 8)
+  }
+
+  /// Whether a domain's set up but not used, as it is once it's been stopped.
+  private var isOff: Bool {
+    let internet = self.host.configuration.internet
+    return internet.hasDomain && !internet.usesName
   }
 
   private struct LookupKey: Equatable {
     var domain: HotlineServerConfiguration.Domain?
-    var attempt: Int
     /// The address it's checked against, which may only be found after it's typed.
     var address: String?
   }
 
   // MARK: DuckDNS
 
-  /// Getting a domain from DuckDNS: what to do there, and what to bring back.
+  /// Getting a domain from DuckDNS: the domain added there, and the token it gave, with what to do
+  /// there under them.
   private var duckDNSSection: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      self.duckDNSInstructions
+    Section {
       self.duckDNSFields(nameLabel: "Domain")
+    } header: {
+      self.header
+    } footer: {
+      self.duckDNSFooter("A free domain from DuckDNS, which Hotline keeps up to date.")
     }
   }
 
-  /// What to do at DuckDNS, beside the way there.
-  private var duckDNSInstructions: some View {
-    HStack(alignment: .firstTextBaseline) {
-      Self.note("Sign in at DuckDNS, add a domain, and copy your token.")
-      Spacer(minLength: 8)
-      Button {
-        if let url = URL(string: "https://www.duckdns.org") {
-          self.openURL(url)
-        }
-      } label: {
-        Label("Open DuckDNS", systemImage: "arrow.up.right")
-      }
-      .controlSize(.small)
-      .help("Open duckdns.org in your browser")
-    }
-  }
-
-  /// A DuckDNS domain, and the token DuckDNS gave for it.
+  /// A DuckDNS domain, typed as the part before ".duckdns.org", and the token DuckDNS gave for it.
+  @ViewBuilder
   private func duckDNSFields(nameLabel: String) -> some View {
-    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 10) {
-      GridRow {
-        Text(nameLabel)
-          .gridColumnAlignment(.trailing)
-        HStack(spacing: 4) {
-          TextField(nameLabel, text: self.$name, prompt: Text(self.suggestion))
-            .labelsHidden()
-            .textFieldStyle(.roundedBorder)
-          Text(".duckdns.org")
-            .foregroundStyle(.secondary)
-        }
-      }
-      GridRow {
-        Text("Token")
-        SecureField("Token", text: self.$token, prompt: Text("Paste your token"))
+    LabeledContent(nameLabel) {
+      HStack(spacing: 0) {
+        TextField(nameLabel, text: self.typing(self.$name, clears: self.$problem), prompt: Text(self.suggestion))
           .labelsHidden()
-          .textFieldStyle(.roundedBorder)
+          .multilineTextAlignment(.trailing)
+        Text(".duckdns.org")
+          .foregroundStyle(.secondary)
       }
     }
+    SecureField("Token", text: self.typing(self.$token, clears: self.$problem), prompt: Text("Paste your token"))
   }
 
-  // MARK: Your Own Domain
-
-  /// Your own domain: whether Hotline keeps it up to date, through DuckDNS, the record to add to
-  /// it, and where it points now.
-  private var ownDomainSection: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        Text("Domain")
-        TextField("Domain", text: self.$ownDomain, prompt: Text("hotline.example.com"))
-          .labelsHidden()
-          .textFieldStyle(.roundedBorder)
-          .focused(self.$typingOwnDomain)
+  /// What's wrong with the DuckDNS domain or its token, if anything is, then what the domain's
+  /// for, if that needs saying, and what to do at DuckDNS, with the way there.
+  private func duckDNSFooter(_ purpose: String?) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      if let problem = self.problem {
+        Text(problem)
+          .foregroundStyle(.red)
       }
+      if let purpose {
+        Text(purpose)
+          .foregroundStyle(.secondary)
+      }
+      Text("Sign in at [DuckDNS](https://www.duckdns.org), add a domain, and copy your token.")
+        .foregroundStyle(.secondary)
+    }
+    .font(.footnote)
+    .fixedSize(horizontal: false, vertical: true)
+  }
 
-      if self.typedDomain?.host.hasSuffix(".duckdns.org") == true {
-        Self.note("That's a DuckDNS domain. Choose Free from DuckDNS instead.")
-      } else {
-        VStack(alignment: .leading, spacing: 10) {
-          Toggle("Update automatically when your address changes", isOn: self.$followsWithDuckDNS)
-            .toggleStyle(.checkbox)
-          if self.followsWithDuckDNS {
-            VStack(alignment: .leading, spacing: 10) {
-              self.duckDNSInstructions
-              self.duckDNSFields(nameLabel: "DuckDNS")
-            }
-            .padding(.leading, 20)
+  // MARK: A Custom Domain
+
+  /// Your own domain, which is one you own or a name your router keeps up to date: where it
+  /// points, right under it, and only while that isn't here, Hotline keeping it pointed here,
+  /// through DuckDNS, if nothing else is to, then the record that points it here.
+  @ViewBuilder
+  private var ownDomainSections: some View {
+    Section {
+      TextField("Domain", text: self.typing(self.$ownDomain, clears: self.$domainProblem), prompt: Text("hotline.example.com"))
+        .focused(self.$typingOwnDomain)
+      if let domain = self.typedDomain {
+        self.status(of: domain)
+      }
+    } header: {
+      self.header
+    } footer: {
+      // What goes in it, until something does.
+      if self.domainProblem != nil || self.typedDomain == nil {
+        VStack(alignment: .leading, spacing: 4) {
+          if let problem = self.domainProblem {
+            Text(problem)
+              .foregroundStyle(.red)
+          }
+          if self.typedDomain == nil {
+            Text("A domain you own, or a name your router keeps up to date.")
+              .foregroundStyle(.secondary)
           }
         }
-
-        self.record
+        .font(.footnote)
+        .fixedSize(horizontal: false, vertical: true)
       }
-
-      self.lookupStatus
     }
-  }
 
-  /// The record to add for your own domain: one that points to the DuckDNS domain, which Hotline
-  /// keeps up to date, or to the address itself.
-  @ViewBuilder
-  private var record: some View {
-    let domain = self.typedDomain
-    VStack(alignment: .leading, spacing: 8) {
-      Self.note("Add this record to your domain's DNS settings:")
-      if self.followsWithDuckDNS {
-        HostDNSRecord(type: "CNAME", name: domain?.host, value: self.typedName?.host, unknownValue: "Your DuckDNS domain")
-        if let domain, domain.isBare {
-          Self.note("Most DNS hosts only allow this on a subdomain, like hotline.\(domain.host).")
+    // Decided before the record's added, as it's what the record points to.
+    if self.offersFollowing {
+      Section {
+        Toggle("Automatically update if your address changes", isOn: self.$followsWithDuckDNS.animation())
+        if self.followsWithDuckDNS {
+          self.duckDNSFields(nameLabel: "DuckDNS domain")
         }
-      } else {
-        HostDNSRecord(type: "A", name: domain?.host, value: self.host.internet.expectedAddress, unknownValue: "Your address, once your server's on")
+      } footer: {
+        if self.followsWithDuckDNS {
+          self.duckDNSFooter("Hotline keeps a free DuckDNS domain up to date, and yours points to it.")
+        }
       }
+    }
+
+    if self.showsRecord, let domain = self.typedDomain {
+      self.record(for: domain)
     }
   }
 
-  /// Where your own domain points, as it's typed, once it's been looked up.
+  /// Whether Hotline keeping your own domain up to date is offered: while it doesn't point here,
+  /// and while Hotline does, or did as the sheet opened, so turning it off doesn't take it away.
+  /// Once it points here, there's nothing more to do, unless Hotline's what keeps it here.
+  private var offersFollowing: Bool {
+    self.needsPointing || self.followsWithDuckDNS || self.followedAtFirst
+  }
+
+  /// Whether the record to add is shown: while your own domain doesn't point here, and once
+  /// Hotline keeping it up to date is turned on or off, which changes what it has to point to.
+  private var showsRecord: Bool {
+    self.needsPointing || self.followsWithDuckDNS != self.followedAtFirst
+  }
+
+  /// Whether your own domain's been looked up and doesn't point here, as far as can be told, so
+  /// how to point it here is shown.
+  private var needsPointing: Bool {
+    guard let domain = self.typedDomain, let lookup = self.lookup, lookup.domain == domain else {
+      return false
+    }
+    return lookup.check != .pointsHere
+  }
+
+  /// Where your own domain points, once it's been looked up, or, for a DuckDNS domain, the way to
+  /// DuckDNS's own choice, where Hotline keeps it up to date.
   @ViewBuilder
-  private var lookupStatus: some View {
-    if let domain = self.typedDomain {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        if let lookup = self.lookup, lookup.domain == domain {
-          switch lookup.check {
-          case .pointsHere:
-            Image(systemName: "checkmark.circle.fill")
-              .foregroundStyle(.green)
-            Text("It points to your server.")
-          case .pointsElsewhere(let addresses):
-            Image(systemName: "exclamationmark.triangle.fill")
-              .foregroundStyle(.orange)
-            Text("It points to \(addresses.formatted()), not your server.")
-          case .pointsAt(let addresses):
-            Image(systemName: "info.circle")
-              .foregroundStyle(.secondary)
-            Text("It points to \(addresses.formatted()).")
-          case .notFound:
-            Image(systemName: "clock")
-              .foregroundStyle(.secondary)
-            Text("No record yet. New records can take a few minutes to appear.")
-          case .failed:
-            Image(systemName: "exclamationmark.triangle.fill")
-              .foregroundStyle(.orange)
-            Text("It couldn't be checked.")
-          }
-          if lookup.check != .pointsHere {
-            Spacer(minLength: 4)
-            Button("Check Again") {
-              self.lookup = nil
-              self.lookups += 1
-            }
-            .controlSize(.small)
+  private func status(of domain: HotlineServerConfiguration.Domain) -> some View {
+    if let label = Self.duckDNSLabel(of: domain) {
+      HostDomainStatus(symbol: "info.circle.fill", tint: .blue, title: "This is a DuckDNS domain", detail: "Hotline can keep it up to date for you.") {
+        Button("Switch to DuckDNS") {
+          self.name = label
+          self.kind = .duckDNS
+        }
+      }
+    } else if let lookup = self.lookup, lookup.domain == domain {
+      switch lookup.check {
+      case .pointsHere:
+        HostDomainStatus(symbol: "checkmark.circle.fill", tint: .green, title: "Points to your server")
+      case .pointsElsewhere(let addresses):
+        HostDomainStatus(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Points to \(addresses.formatted())", detail: "That isn't your server's address.")
+      case .pointsAt(let addresses):
+        HostDomainStatus(symbol: "info.circle.fill", tint: .secondary, title: "Points to \(addresses.formatted())")
+      case .notFound:
+        HostDomainStatus(symbol: "clock.fill", tint: .secondary, title: "No record yet", detail: "New records can take a few minutes to appear.")
+      case .failed:
+        HostDomainStatus(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Couldn't check it", detail: "Hotline will try again in a moment.")
+      }
+    } else {
+      HostDomainStatus(symbol: nil, tint: .secondary, title: "Checking…")
+    }
+  }
+
+  /// The record to add for your own domain, as DNS hosts ask for one: one that points to the
+  /// DuckDNS domain, which Hotline keeps up to date, or to the address itself.
+  private func record(for domain: HotlineServerConfiguration.Domain) -> some View {
+    let value = self.followsWithDuckDNS ? self.typedName?.host : self.host.internet.expectedAddress
+    return Section {
+      LabeledContent("Type", value: self.followsWithDuckDNS ? "CNAME" : "A")
+      LabeledContent("Name") {
+        Text(domain.host)
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .textSelection(.enabled)
+      }
+      LabeledContent("Points to") {
+        if let value {
+          HStack(spacing: 8) {
+            Text(value)
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .textSelection(.enabled)
+            HostCopyButton(text: value, help: "Copy \(value)")
           }
         } else {
-          ProgressView()
-            .controlSize(.small)
-          Text("Checking…")
+          Text(self.followsWithDuckDNS ? "Your DuckDNS domain" : "Your address, once your server's on")
+            .foregroundStyle(.tertiary)
         }
       }
-      .font(.callout)
-      .fixedSize(horizontal: false, vertical: true)
+    } header: {
+      Text("Add this record to your domain's DNS")
+    } footer: {
+      if self.followsWithDuckDNS, domain.isBare {
+        HostFootnote("Most DNS hosts only allow this on a subdomain, like hotline.\(domain.host).")
+      }
     }
-  }
-
-  private static func note(_ text: String) -> some View {
-    Text(text)
-      .font(.callout)
-      .foregroundStyle(.secondary)
-      .fixedSize(horizontal: false, vertical: true)
   }
 
   // MARK: What's Typed
+
+  /// What's typed in a field, which clears what was wrong with it, as typing may put that right.
+  /// Only typing does, not filling it in as the sheet opens.
+  private func typing(_ text: Binding<String>, clears problem: Binding<String?>) -> Binding<String> {
+    Binding {
+      text.wrappedValue
+    } set: { typed in
+      text.wrappedValue = typed
+      problem.wrappedValue = nil
+    }
+  }
 
   /// A name to give as an example, from the server's own.
   private var suggestion: String {
@@ -668,17 +766,27 @@ struct HostNameSheet: View {
     self.kind == .own ? HotlineServerConfiguration.Domain(self.ownDomain) : nil
   }
 
+  /// The part of a DuckDNS domain before ".duckdns.org", if it's one, which is better set up as
+  /// one, for Hotline to keep up to date.
+  private static func duckDNSLabel(of domain: HotlineServerConfiguration.Domain) -> String? {
+    guard domain.host.hasSuffix(".duckdns.org") else {
+      return nil
+    }
+    return HotlineServerConfiguration.Name(domain.host)?.label
+  }
+
   /// Uses the domain chosen: a DuckDNS one, once DuckDNS has taken it and its token, which points
   /// it here, or your own, which needn't point here yet, as its record may not have reached
   /// everyone, with a DuckDNS one behind it, if it's to follow your address that way. A DuckDNS
   /// domain left empty isn't used, and nor is anything at all.
   private func save() {
     self.problem = nil
+    self.domainProblem = nil
     var own: HotlineServerConfiguration.Domain?
     var usesDuckDNS = true
     if self.kind == .own {
       guard let domain = HotlineServerConfiguration.Domain(self.ownDomain) else {
-        self.problem = "Type a domain, like hotline.example.com."
+        self.domainProblem = "Type a domain, like hotline.example.com."
         self.typingOwnDomain = true
         return
       }
@@ -706,80 +814,58 @@ struct HostNameSheet: View {
     Task {
       defer { self.saving = false }
       do {
-        try await self.host.setDomains(duckDNS: duckDNS, own: own)
+        try await self.host.useDomains(duckDNS: duckDNS, own: own)
         self.dismiss()
       } catch {
+        // DuckDNS turning down the domain or the token, said under them.
         self.problem = error.localizedDescription
       }
     }
   }
 }
 
-/// A DNS record to add, laid out as DNS hosts' settings ask for one, with what it points to, to
-/// copy.
-private struct HostDNSRecord: View {
-  let type: String
-  /// The domain it's for, or nil, until one's typed.
-  let name: String?
-  /// What it points to, or nil, while that isn't known, which `unknownValue` describes.
-  let value: String?
-  let unknownValue: String
+/// Where your own domain points, as a row: a symbol in its color, or a spinner while it's looked
+/// up, what it means, with what to do under that, if anything, and a button at its end, if there's
+/// one.
+private struct HostDomainStatus<Accessory: View>: View {
+  /// The symbol, or nil for a spinner.
+  let symbol: String?
+  let tint: Color
+  let title: String
+  var detail: String?
+  @ViewBuilder let accessory: () -> Accessory
 
   var body: some View {
-    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
-      GridRow {
-        Text("Type")
-          .foregroundStyle(.secondary)
-          .gridColumnAlignment(.trailing)
-        Text(self.type)
-          .monospaced()
-      }
-      GridRow {
-        Text("Name")
-          .foregroundStyle(.secondary)
-        Group {
-          if let name = self.name {
-            Text(name)
-              .textSelection(.enabled)
-          } else {
-            Text("hotline.example.com")
-              .foregroundStyle(.tertiary)
-          }
-        }
-        .monospaced()
-        .lineLimit(1)
-        .truncationMode(.middle)
-      }
-      GridRow {
-        Text("Points to")
-          .foregroundStyle(.secondary)
-        if let value = self.value {
-          HStack(spacing: 6) {
-            Text(value)
-              .monospaced()
-              .lineLimit(1)
-              .truncationMode(.middle)
-              .textSelection(.enabled)
-            Button {
-              ServerHost.copy(value)
-            } label: {
-              Image(systemName: "doc.on.doc")
-            }
-            .buttonStyle(.borderless)
-            .help("Copy \(value)")
-            .accessibilityLabel("Copy \(value)")
-          }
+    HStack(alignment: self.detail == nil ? .center : .firstTextBaseline, spacing: 8) {
+      Group {
+        if let symbol = self.symbol {
+          Image(systemName: symbol)
+            .foregroundStyle(self.tint)
         } else {
-          Text(self.unknownValue)
-            .foregroundStyle(.tertiary)
+          ProgressView()
+            .controlSize(.small)
+        }
+      }
+      .frame(width: 18)
+      .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(self.title)
+        if let detail = self.detail {
+          Text(detail)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
+      Spacer(minLength: 8)
+      self.accessory()
     }
-    .font(.callout)
-    .padding(10)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+  }
+}
+
+extension HostDomainStatus where Accessory == EmptyView {
+  init(symbol: String?, tint: Color, title: String, detail: String? = nil) {
+    self.init(symbol: symbol, tint: tint, title: title, detail: detail, accessory: { EmptyView() })
   }
 }
 #endif

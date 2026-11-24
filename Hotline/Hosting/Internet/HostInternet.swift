@@ -517,6 +517,31 @@ final class HostInternet {
     return address
   }
 
+  /// The domain people will connect with, while one's used and isn't known not to work: the host's
+  /// own, unless it's been found to point elsewhere, or else the name, unless pointing it here
+  /// failed. It's what's shown before the server's on, or while the router hasn't let people in,
+  /// when `host` has nothing to say.
+  var domainInUse: String? {
+    guard self.settings.usesName else {
+      return nil
+    }
+    if let domain = self.settings.ownDomain {
+      switch self.domainStatus {
+      case .checked(.pointsElsewhere), .checked(.notFound):
+        break
+      default:
+        return domain.host
+      }
+    }
+    if let name = self.settings.name {
+      if case .failed = self.nameStatus {
+        return nil
+      }
+      return name.host
+    }
+    return nil
+  }
+
   /// The port people on the internet reach `port` on.
   func outsidePort(_ port: UInt16) -> UInt16 {
     if case .open(_, let ports) = self.status, let outside = ports[port] {

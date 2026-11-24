@@ -314,7 +314,7 @@ struct ServerInternetTests {
   }
 
   @MainActor
-  @Test func settingDomainsLeavesUsingThemToTheirSwitch() async throws {
+  @Test func settingDomainsLeavesWhetherTheyreUsedAlone() async throws {
     let folder = FileManager.default.temporaryDirectory.appending(component: "Hotline Server Domains \(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
     let serverFolder = HotlineServerFolder(url: folder)
@@ -338,6 +338,33 @@ struct ServerInternetTests {
     try await host.setDomains(duckDNS: nil, own: nil)
     #expect(!host.configuration.internet.usesName)
     #expect(!host.canUseDomain)
+  }
+
+  /// What the Domain Name sheet sets up is used, and is where people connect, even before the
+  /// server's on, until it's stopped, which keeps it.
+  @MainActor
+  @Test func aDomainSetUpIsUsedUntilItsStopped() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Hotline Server Domains \(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let host = ServerHost(folder: HotlineServerFolder(url: folder), keychainLabel: "Hotline Server Domains \(UUID())", affectsThisMac: false)
+    host.update { $0.internet.isOn = true }
+    let domain = try #require(HotlineServerConfiguration.Domain("hotline.example.com"))
+
+    try await host.useDomains(duckDNS: nil, own: domain)
+    #expect(host.configuration.internet.usesName)
+    #expect(host.internetAddress == "hotline.example.com")
+
+    host.stopUsingDomains()
+    #expect(!host.configuration.internet.usesName)
+    #expect(host.configuration.internet.ownDomain == domain)
+    #expect(host.internetAddress == nil)
+
+    // Used again, then emptied, there's nothing to use.
+    try await host.useDomains(duckDNS: nil, own: domain)
+    #expect(host.configuration.internet.usesName)
+    try await host.useDomains(duckDNS: nil, own: nil)
+    #expect(!host.configuration.internet.usesName)
+    #expect(!host.configuration.internet.hasDomain)
   }
 
   @MainActor
