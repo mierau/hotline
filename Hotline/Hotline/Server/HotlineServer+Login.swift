@@ -155,9 +155,12 @@ extension HotlineServer {
     if isGuest {
       if self.configuration.allowsGuests {
         account = try? await self.database.account(login: Self.guestLogin)
-        // Guests come in whatever password their client sends, unless the guest account has one.
+        // Guests come in whatever password their client sends, unless the guest account has one,
+        // or can see or change accounts, which would let everyone do that.
         if let stored = account?.password {
           verdict = await Self.verify(password, stored)
+        } else if let account, Self.needsPassword(account) {
+          verdict = .incorrect
         } else {
           verdict = .correct
         }
@@ -169,7 +172,9 @@ extension HotlineServer {
       isHost = true
     } else if let found = try? await self.database.account(login: login) {
       account = found
-      verdict = await Self.verify(password, found.password)
+      // One that can see or change accounts never comes in without a password, however it came
+      // to have none, as from an import, and is turned away in as long as checking one would take.
+      verdict = Self.needsPassword(found) ? await Self.verifyNoAccount(password) : await Self.verify(password, found.password)
     } else {
       verdict = await Self.verifyNoAccount(password)
     }

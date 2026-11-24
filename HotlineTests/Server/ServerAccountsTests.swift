@@ -61,6 +61,68 @@ struct ServerAccountsTests {
     #expect(try await local.database.account(login: "admin")?.managesAccounts == true)
   }
 
+  @Test func accountsThatManageAccountsNeedAPassword() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let host = try await local.connectAsAdmin()
+    defer { Task { await host.disconnect() } }
+    var manager = HotlineUserAccessOptions.guest
+    manager.insert(.canModifyUsers)
+
+    // Not made without one, from Hotline, which is told why.
+    let refused = await #expect(throws: HotlineClientError.self) {
+      try await host.client.createUser(name: "Mod", login: "mod", password: nil, access: manager.rawValue)
+    }
+    if case .serverError(_, let message)? = refused {
+      #expect(message == HotlineServer.AccountFailure.needsPassword.localizedDescription)
+    } else {
+      Issue.record("Refused without saying why: \(String(describing: refused))")
+    }
+
+    // Nor has it taken away, from Hotline or from the app.
+    try await host.client.createUser(name: "Mod", login: "mod", password: "modpass", access: manager.rawValue)
+    await #expect(throws: HotlineClientError.self) {
+      try await host.client.setUser(name: "Mod", login: "mod", newLogin: nil, password: "", access: manager.rawValue)
+    }
+    await #expect(throws: HotlineServer.AccountFailure.needsPassword) {
+      try await local.server.save(HotlineServerAccount(login: "mod", name: "Mod", access: manager), replacing: "mod")
+    }
+    await (try await local.connect(login: "mod", password: "modpass")).disconnect()
+
+    // Nor can one without a password be let manage accounts.
+    try await host.client.createUser(name: "Bea", login: "bea", password: nil, access: HotlineUserAccessOptions.guest.rawValue)
+    await #expect(throws: HotlineClientError.self) {
+      try await host.client.setUser(name: "Bea", login: "bea", newLogin: nil, password: nil, access: manager.rawValue)
+    }
+    #expect(try await local.database.account(login: "bea")?.managesAccounts == false)
+
+    // Or only see accounts, which would hand out every login to guess at.
+    var reader = HotlineUserAccessOptions.guest
+    reader.insert(.canOpenUsers)
+    await #expect(throws: HotlineClientError.self) {
+      try await host.client.createUser(name: "Reader", login: "reader", password: nil, access: reader.rawValue)
+    }
+    try await host.client.createUser(name: "Reader", login: "reader", password: "readpass", access: reader.rawValue)
+
+    // One that has none anyway, as from an import, can't be logged in as.
+    try await local.database.insert(HotlineServerAccount(login: "old", name: "Old", access: manager))
+    await #expect(throws: HotlineClientError.self) {
+      _ = try await local.connect(login: "old", password: "")
+    }
+
+    // Nor can guests come in while the guest account could delete accounts, which would let
+    // everyone do that.
+    var guest = try #require(await local.database.account(login: "guest"))
+    guest.access.insert(.canDeleteUsers)
+    await #expect(throws: HotlineServer.AccountFailure.needsPassword) {
+      try await local.server.save(guest, replacing: "guest")
+    }
+    try await local.database.update(guest, login: "guest")
+    await #expect(throws: HotlineClientError.self) {
+      _ = try await local.connect()
+    }
+  }
+
   @Test func changesToAnAccountReachThoseLoggedInWithIt() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
@@ -110,5 +172,17 @@ struct ServerAccountsTests {
     #expect(one.matches("hunter2"))
     #expect(!one.matches("hunter3"))
     #expect(!one.matches(""))
+  }
+
+  @Test func theAccountEditorTakesNoMoreThanServersKeep() {
+    let limit = AccountDetailsView.nameLimit
+    #expect(AccountDetailsView.limited(String(repeating: "a", count: 70), characters: limit.characters, bytes: limit.bytes) == String(repeating: "a", count: 64))
+    // A letter piled with accents is one character, but every byte of it counts.
+    let piled = "e" + String(repeating: "\u{301}", count: 100)
+    #expect(piled.count == 1)
+    #expect(AccountDetailsView.limited(piled + piled, characters: limit.characters, bytes: limit.bytes) == piled)
+    // Passwords count by bytes, as they're hashed.
+    #expect(AccountDetailsView.limited(String(repeating: "é", count: 200), characters: .max, bytes: AccountDetailsView.passwordLimit) == String(repeating: "é", count: 128))
+    #expect(AccountDetailsView.limited("short", characters: .max, bytes: AccountDetailsView.passwordLimit) == "short")
   }
 }

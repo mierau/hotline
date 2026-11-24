@@ -168,6 +168,13 @@ private struct HostWelcome: View {
             self.setName()
           }
         }
+        // No longer than every place it goes shows whole.
+        .onChange(of: self.name) { _, typed in
+          let kept = HotlineServerConfiguration.fittingName(typed)
+          if kept != typed {
+            self.name = kept
+          }
+        }
         .onAppear {
           self.name = self.host.configuration.name
         }
@@ -183,7 +190,7 @@ private struct HostWelcome: View {
 
   /// Sets the name as it's typed, unless it's been emptied.
   private func setName() {
-    let name = self.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let name = HotlineServerConfiguration.cleanedName(self.name)
     if !name.isEmpty, name != self.host.configuration.name {
       self.host.update { $0.name = name }
     }

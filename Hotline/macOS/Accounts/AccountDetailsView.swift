@@ -5,11 +5,13 @@ fileprivate let PASSWORD_PLACEHOLDER = "xxxxxxxxxxxxxxxxxx"
 enum AccountDetailsError: Error {
   case noLogin
   case failedToSave
+  /// The server wouldn't take it, and said why.
+  case refused(String)
   
   var alertTitle: String {
     switch self {
     case .noLogin: "A login is required"
-    case .failedToSave: "Failed to save account"
+    case .failedToSave, .refused: "Failed to save account"
     }
   }
   
@@ -17,6 +19,7 @@ enum AccountDetailsError: Error {
     switch self {
     case .noLogin: "Users with accounts are required to have a login. Please add one and try again."
     case .failedToSave: "An error occurred while saving this account. Please try again."
+    case .refused(let reason): reason
     }
   }
 }
@@ -120,6 +123,13 @@ struct AccountDetailsView: View {
         try await self.manager?.createUser(name: accountName, login: self.account.login, password: self.password, access: self.account.access.rawValue)
       }
     }
+    // Why the server wouldn't take it, when it says.
+    catch HotlineClientError.serverError(_, let message?) where !message.isEmpty {
+      throw AccountDetailsError.refused(message)
+    }
+    catch let failure as HotlineServer.AccountFailure {
+      throw AccountDetailsError.refused(failure.localizedDescription)
+    }
     catch {
       throw AccountDetailsError.failedToSave
     }
@@ -132,6 +142,29 @@ struct AccountDetailsView: View {
   private var isEditable: Bool {
     self.manager?.access?.contains(.canModifyUsers) == true
   }
+
+  /// The longest a login or an account's name can be, in characters and bytes of UTF-8, as
+  /// Hotline's own server keeps them. Classic servers use the first 31 bytes of a login.
+  static let nameLimit = (characters: 64, bytes: 256)
+  /// The longest a password can be, in bytes of UTF-8, as Hotline's own server takes them.
+  static let passwordLimit = 256
+
+  /// Text cut to at most `characters` characters and `bytes` bytes of UTF-8, at a character.
+  static func limited(_ text: String, characters: Int, bytes: Int) -> String {
+    var count = 0
+    var size = 0
+    var end = text.startIndex
+    while end < text.endIndex {
+      let next = text.index(after: end)
+      count += 1
+      size += text.utf8.distance(from: end, to: next)
+      guard count <= characters, size <= bytes else {
+        break
+      }
+      end = next
+    }
+    return String(text[..<end])
+  }
   
   private var detailsView: some View {
     Form {
@@ -139,17 +172,37 @@ struct AccountDetailsView: View {
         TextField(text: self.$account.name, prompt: Text(DEFAULT_ACCOUNT_NAME)) {
           Text("Account")
         }
+        .onChange(of: self.account.name) { _, typed in
+          let kept = Self.limited(typed, characters: Self.nameLimit.characters, bytes: Self.nameLimit.bytes)
+          if kept != typed {
+            self.account.name = kept
+          }
+        }
       }
       .disabled(!self.isEditable)
       
       Section {
         TextField("Login", text: self.$account.login, prompt: Text("Required"))
           .disabled(self.account.persisted)
+          .onChange(of: self.account.login) { _, typed in
+            let kept = Self.limited(typed, characters: Self.nameLimit.characters, bytes: Self.nameLimit.bytes)
+            if kept != typed {
+              self.account.login = kept
+            }
+          }
         
-        if self.account.persisted {
-          SecureField("Password", text: self.$password, prompt: Text("Optional"))
-        } else {
-          TextField("Password", text: self.$password, prompt: Text("Optional"))
+        Group {
+          if self.account.persisted {
+            SecureField("Password", text: self.$password, prompt: Text("Optional"))
+          } else {
+            TextField("Password", text: self.$password, prompt: Text("Optional"))
+          }
+        }
+        .onChange(of: self.password) { _, typed in
+          let kept = Self.limited(typed, characters: .max, bytes: Self.passwordLimit)
+          if kept != typed {
+            self.password = kept
+          }
         }
       }
       .sectionActions {

@@ -227,8 +227,9 @@ struct HostWhatPeopleSeePage: View {
   var body: some View {
     Form {
       Section {
-        DeferredTextField(title: "Name", text: self.host.binding(\.name), cleanUp: { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-        DeferredTextField(title: "Description", text: self.host.binding(\.description), prompt: Text("What it's about"), cleanUp: { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        // No longer than every place they go shows whole: the local network, and trackers.
+        DeferredTextField(title: "Name", text: self.host.binding(\.name), cleanUp: HotlineServerConfiguration.cleanedName, limit: HotlineServerConfiguration.fittingName)
+        DeferredTextField(title: "Description", text: self.host.binding(\.description), prompt: Text("What it's about"), cleanUp: HotlineServerConfiguration.cleanedDescription, limit: HotlineServerConfiguration.fittingDescription)
       }
       Section {
         HostSwitchRow(title: "Banner", isOn: self.showsBanner, help: "Choose Banners") {

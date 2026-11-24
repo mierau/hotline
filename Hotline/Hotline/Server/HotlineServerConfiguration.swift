@@ -6,8 +6,26 @@ import Foundation
 /// It's kept as JSON, so a setting added later reads back with its default from an older file,
 /// and one a newer version wrote is skipped.
 public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
-  public var name: String = "Hotline Server"
-  public var description: String = ""
+  /// What it's called: one line, without invisible characters, and no longer than `nameLimit`,
+  /// however it's set.
+  public var name: String = "Hotline Server" {
+    didSet {
+      let cleaned = Self.cleanedName(self.name)
+      if cleaned != self.name {
+        self.name = cleaned
+      }
+    }
+  }
+  /// What it's about, as trackers list it: one line, without invisible characters, and no longer
+  /// than a listing carries, however it's set.
+  public var description: String = "" {
+    didSet {
+      let cleaned = Self.cleanedDescription(self.description)
+      if cleaned != self.description {
+        self.description = cleaned
+      }
+    }
+  }
   /// Shown to everyone before they join, in Markdown, while `showsAgreement` is on.
   public var agreement: String = ""
   /// Whether the agreement's shown, which it can only be when there is one.
@@ -282,13 +300,69 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public static let maxTrackers = 32
   public static let maxBanners = 32
 
+  /// The longest its name can be, in bytes of UTF-8: the most every place it goes shows whole, as
+  /// a name on the local network can be 63 bytes, in a certificate 64 characters, and on a tracker
+  /// 255 bytes.
+  public static let nameLimit = 63
+  /// The longest its description can be, in bytes as trackers get it, in Mac OS Roman when it can
+  /// be and UTF-8 when it can't: what a tracker listing carries.
+  public static let descriptionLimit = 255
+
+  /// A name as it's typed, no longer than `nameLimit`, cut at a character.
+  public static func fittingName(_ name: String) -> String {
+    HotlineServerText.fitting(name, characters: Self.nameLimit, bytes: Self.nameLimit)
+  }
+
+  /// A name as it goes out: one line, without invisible characters or the ones that change which
+  /// way text runs, trimmed, and no longer than `nameLimit`.
+  public static func cleanedName(_ name: String) -> String {
+    let cleaned = HotlineServerText.name(name, limit: (characters: Self.nameLimit, bytes: Self.nameLimit))
+    return cleaned.trimmingCharacters(in: .whitespaces)
+  }
+
+  /// A description as it's typed, no longer than a tracker listing carries, cut at a character.
+  public static func fittingDescription(_ description: String) -> String {
+    // A character's never more bytes in Mac OS Roman than in UTF-8, so text this short fits either way.
+    if description.utf8.count <= Self.descriptionLimit {
+      return description
+    }
+    // As much as fits as it would go out: in Mac OS Roman while every character so far can be,
+    // and UTF-8 from the first that can't, so one that can't, added at the end, is all that's cut.
+    var macRomanSize = 0
+    var utf8Size = 0
+    var isMacRoman = true
+    var end = description.startIndex
+    while end < description.endIndex {
+      let next = description.index(after: end)
+      let character = description[end..<next]
+      utf8Size += character.utf8.count
+      if isMacRoman, let bytes = character.data(using: .macOSRoman) {
+        macRomanSize += bytes.count
+      } else {
+        isMacRoman = false
+      }
+      guard (isMacRoman ? macRomanSize : utf8Size) <= Self.descriptionLimit else {
+        break
+      }
+      end = next
+    }
+    return String(description[..<end])
+  }
+
+  /// A description as it goes out: one line, without invisible characters, trimmed, and no longer
+  /// than a tracker listing carries.
+  public static func cleanedDescription(_ description: String) -> String {
+    let line = HotlineServerText.name(description, limit: (characters: .max, bytes: 4 * Self.descriptionLimit))
+    return Self.fittingDescription(line).trimmingCharacters(in: .whitespaces)
+  }
+
   /// Reads one back, with everything kept to what a server can have, whatever the file says, as
   /// it may have been changed by hand, or come from somewhere else.
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     let defaults = HotlineServerConfiguration()
-    self.name = String((try container.decodeIfPresent(String.self, forKey: .name) ?? defaults.name).prefix(255))
-    self.description = String((try container.decodeIfPresent(String.self, forKey: .description) ?? defaults.description).prefix(4_096))
+    self.name = Self.cleanedName(try container.decodeIfPresent(String.self, forKey: .name) ?? defaults.name)
+    self.description = Self.cleanedDescription(try container.decodeIfPresent(String.self, forKey: .description) ?? defaults.description)
     self.agreement = String((try container.decodeIfPresent(String.self, forKey: .agreement) ?? defaults.agreement).prefix(60_000))
     self.port = Self.portsAllowed.clamp(try container.decodeIfPresent(UInt16.self, forKey: .port) ?? defaults.port)
     self.encryption = try container.decodeIfPresent(Encryption.self, forKey: .encryption) ?? defaults.encryption

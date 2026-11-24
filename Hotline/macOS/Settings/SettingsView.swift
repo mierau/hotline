@@ -145,6 +145,8 @@ struct DeferredTextField: View {
   var prompt: Text? = nil
   /// What's set for what was typed, like a name without the spaces around it.
   var cleanUp: (String) -> String = { $0 }
+  /// What's kept of what's typed, as it's typed, like no more than a server takes.
+  var limit: (String) -> String = { $0 }
 
   @FocusState private var focused: Bool
 
@@ -156,6 +158,12 @@ struct DeferredTextField: View {
         .onChange(of: self.focused) { _, focused in
           if !focused {
             commit()
+          }
+        }
+        .onChange(of: draft.wrappedValue) { _, typed in
+          let kept = self.limit(typed)
+          if kept != typed {
+            draft.wrappedValue = kept
           }
         }
     }

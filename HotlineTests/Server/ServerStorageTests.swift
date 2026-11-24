@@ -141,4 +141,39 @@ struct ServerStorageTests {
     #expect(kept.limits.requestsPerSecond == 0.1)
     #expect(kept.limits.handshakeTimeout == .seconds(86_400))
   }
+
+  @Test func theServersNameAndDescriptionFitWhereverTheyGo() throws {
+    var configuration = HotlineServerConfiguration()
+
+    // One line, without invisible characters or ones that turn text around, and trimmed.
+    configuration.name = "  The Rusty\u{200B} Modem\r\n"
+    #expect(configuration.name == "The Rusty Modem")
+    configuration.description = "Dial-up\nnostalgia\u{202E}, every night\t "
+    #expect(configuration.description == "Dial-up nostalgia, every night")
+
+    // A name's no longer than one on the local network can be, 63 bytes, cut before a character
+    // that won't fit whole.
+    configuration.name = String(repeating: "a", count: 60) + "🎉🎉"
+    #expect(configuration.name == String(repeating: "a", count: 60))
+    #expect(HotlineServerConfiguration.fittingName(String(repeating: "é", count: 40)) == String(repeating: "é", count: 31))
+
+    // A description's as long as a tracker listing carries, 255 bytes: in Mac OS Roman when it
+    // can be, where an é is one byte, or else UTF-8, where it's two.
+    configuration.description = String(repeating: "é", count: 300)
+    #expect(configuration.description == String(repeating: "é", count: 255))
+    configuration.description = "🎉" + String(repeating: "é", count: 300)
+    #expect(configuration.description == "🎉" + String(repeating: "é", count: 125))
+    // A character that can't be in Mac OS Roman, typed at the end of a long description, is all
+    // that's cut, not what was typed before it.
+    let typed = String(repeating: "é", count: 200)
+    #expect(HotlineServerConfiguration.fittingDescription(typed + "🎉") == typed)
+    #expect(HotlineServerConfiguration.fittingDescription("Short") == "Short")
+
+    // Read back the same way, whatever the file says.
+    let long = String(repeating: "x", count: 300)
+    let file = #"{"name": "\tLine one\nline two \u200B", "description": "\#(long)"}"#
+    let read = try JSONDecoder().decode(HotlineServerConfiguration.self, from: Data(file.utf8))
+    #expect(read.name == "Line one line two")
+    #expect(read.description == String(repeating: "x", count: 255))
+  }
 }

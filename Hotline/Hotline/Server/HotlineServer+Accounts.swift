@@ -81,6 +81,10 @@ extension HotlineServer {
     }
     let name = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
     let account = HotlineServerAccount(login: login, name: name.isEmpty ? login : name, access: access, password: hash)
+    guard !Self.needsPassword(account) else {
+      self.replyError(to: request, in: id, AccountFailure.needsPassword.localizedDescription)
+      return
+    }
     do {
       try await self.database.insert(account)
     } catch HotlineServerDatabase.Failure.accountExists {
@@ -149,7 +153,11 @@ extension HotlineServer {
     }
 
     if existing.managesAccounts, !account.managesAccounts, await self.isLastAccountManager(existing) {
-      self.replyError(to: request, in: id, "That would leave no account that can manage accounts.")
+      self.replyError(to: request, in: id, AccountFailure.lastAccountManager.localizedDescription)
+      return
+    }
+    guard !Self.needsPassword(account) else {
+      self.replyError(to: request, in: id, AccountFailure.needsPassword.localizedDescription)
       return
     }
     do {
@@ -233,6 +241,9 @@ extension HotlineServer {
     guard !account.login.isEmpty else {
       throw AccountFailure.noLogin
     }
+    guard !Self.needsPassword(account) else {
+      throw AccountFailure.needsPassword
+    }
     if let login {
       guard let existing = try await self.database.account(login: login) else {
         throw HotlineServerDatabase.Failure.noSuchAccount(login)
@@ -291,7 +302,7 @@ extension HotlineServer {
     }
   }
 
-  public enum AccountFailure: Error {
+  public enum AccountFailure: LocalizedError {
     /// It would leave no account that can manage accounts.
     case lastAccountManager
     /// An account needs a login.
@@ -300,7 +311,29 @@ extension HotlineServer {
     case passwordTooLong
     /// There are as many accounts as a server keeps, `maxAccounts`.
     case tooManyAccounts
+    /// It can see or change accounts, and has no password, which would let anyone do that.
+    case needsPassword
+
+    public var errorDescription: String? {
+      switch self {
+      case .lastAccountManager: "That would leave no account that can manage accounts."
+      case .noLogin: "An account needs a login."
+      case .passwordTooLong: "Passwords can be up to \(HotlineServerPassword.maximumLength) characters."
+      case .tooManyAccounts: "This server has as many accounts as it can keep."
+      case .needsPassword: "An account that can see or change accounts needs a password."
+      }
+    }
   }
+
+  /// Whether an account would let anyone in as it with no password, to see or change accounts:
+  /// to list every login to guess at, make accounts that outlast it, delete them, or take them
+  /// over. Its host never needs one, on this Mac.
+  static func needsPassword(_ account: HotlineServerAccount) -> Bool {
+    !account.access.isDisjoint(with: Self.accountAccess) && account.password == nil
+  }
+
+  /// What can be done with accounts: making, deleting, reading and changing them.
+  static let accountAccess: HotlineUserAccessOptions = [.canCreateUsers, .canDeleteUsers, .canOpenUsers, .canModifyUsers]
 
   /// Access as accounts can have it: only what there is, whatever else a client sets.
   static func access(_ bits: UInt64) -> HotlineUserAccessOptions {

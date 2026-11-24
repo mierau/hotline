@@ -276,15 +276,16 @@ struct ServerProtectionTests {
     defer { Task { await local.stop() } }
     var moderator = HotlineUserAccessOptions.guest
     moderator.formUnion([.canOpenUsers, .canCreateUsers, .canModifyUsers, .canDeleteUsers])
-    try await local.database.insert(HotlineServerAccount(login: "mod", name: "Mod", access: moderator))
-    let mod = try await local.connect(name: "Mod", login: "mod")
+    // Accounts that manage accounts need a password.
+    try await local.database.insert(HotlineServerAccount(login: "mod", name: "Mod", access: moderator, password: HotlineServerPassword("modpass", iterations: 1_000)))
+    let mod = try await local.connect(name: "Mod", login: "mod", password: "modpass")
     defer { Task { await mod.disconnect() } }
 
     // Not more than they can do themselves.
     var more = moderator
     more.insert(.canDisconnectUsers)
     await #expect(throws: HotlineClientError.self) {
-      try await mod.client.createUser(name: "Pal", login: "pal", password: nil, access: more.rawValue)
+      try await mod.client.createUser(name: "Pal", login: "pal", password: "pw", access: more.rawValue)
     }
     // Nor touch an account that can do more than they can, as the admin's, to take it over.
     await #expect(throws: HotlineClientError.self) {
