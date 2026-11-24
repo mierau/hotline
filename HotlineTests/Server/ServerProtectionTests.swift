@@ -320,15 +320,16 @@ struct ServerProtectionTests {
       for _ in 0..<6 {
         group.addTask {
           await hashing.run {
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: 0.5)
             return 1
           }
         }
       }
       return await group.reduce(into: [Int?]()) { $0.append($1) }
     }
-    #expect(results.contains(nil))
-    #expect(results.contains(1))
+    // As many as can be at it or waiting, and no more, however many come at once.
+    #expect(results.compactMap { $0 }.count == 2)
+    #expect(results.filter { $0 == nil }.count == 4)
   }
 
   // MARK: - Bans

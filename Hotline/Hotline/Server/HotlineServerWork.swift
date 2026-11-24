@@ -1,6 +1,7 @@
 #if os(macOS)
 import Dispatch
 import Foundation
+import Synchronization
 
 /// Where a server's work runs: on queues of its own, at a lower priority than the app around it, so
 /// nothing it does, however busy it gets or however hard it's pushed, takes time from the app.
@@ -90,6 +91,9 @@ final class HotlineServerHashing: @unchecked Sendable {
   private let queue = OperationQueue()
   /// How many can be at it or waiting for their turn before more are turned away.
   private let maxWaiting: Int
+  /// How many are at it or waiting, counted as each is let in, so a burst can't all be let in
+  /// before any is counted, as it could by the queue's own count.
+  private let admitted = Mutex(0)
 
   init(atOnce: Int = 2, maxWaiting: Int = 32) {
     self.queue.name = "Hotline Server Passwords"
@@ -99,12 +103,21 @@ final class HotlineServerHashing: @unchecked Sendable {
   }
 
   func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T? {
-    guard self.queue.operationCount < self.maxWaiting else {
+    let isAdmitted = self.admitted.withLock { admitted in
+      guard admitted < self.maxWaiting else {
+        return false
+      }
+      admitted += 1
+      return true
+    }
+    guard isAdmitted else {
       return nil
     }
     return await withCheckedContinuation { continuation in
       self.queue.addOperation {
-        continuation.resume(returning: work())
+        let result = work()
+        self.admitted.withLock { $0 -= 1 }
+        continuation.resume(returning: result)
       }
     }
   }

@@ -32,8 +32,9 @@ struct ServerUsersTests {
     let beaID = try await local.userID(of: "Bea")
 
     try await bea.client.setClientUserInfo(username: "Bea", iconID: 128, options: .automaticResponse, autoresponse: "Back soon")
-    _ = await eventually { await local.server.people().first { $0.name == "Bea" } }
-    try await Task.sleep(for: .milliseconds(100))
+    // The server takes each person's requests in turn, so once this one's answered, it has her
+    // response, however busy the Mac is.
+    _ = try await bea.client.getUserList()
 
     try await ada.client.sendInstantMessage("there?", to: beaID)
     let response = await ada.events.first { if case .privateMessage(_, _, let text, _, let kind) = $0, kind == .automaticResponse { text } else { nil } }

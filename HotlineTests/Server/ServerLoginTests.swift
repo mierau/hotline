@@ -195,12 +195,13 @@ struct ServerLoginTests {
     defer { Task { await ada.disconnect() } }
 
     // A reply that beat the client to waiting for it used to be dropped, and the request then
-    // waited 30 seconds. A server on this Mac answers that fast.
+    // waited 30 seconds. A server on this Mac answers that fast. Well under 30 seconds, however
+    // busy the Mac is with other tests, means none was.
     let started = ContinuousClock.now
     for _ in 0..<200 {
       _ = try await ada.client.getUserList()
     }
-    #expect(ContinuousClock.now - started < .seconds(10))
+    #expect(ContinuousClock.now - started < .seconds(25))
   }
 
   @Test func stoppingDisconnectsEveryoneAndFreesThePort() async throws {
