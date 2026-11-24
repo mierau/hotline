@@ -75,10 +75,17 @@ struct GeneralSettingsView: View {
 
 /// Opening Hotline at login, as macOS keeps it, in System Settings ▸ General ▸ Login Items, where
 /// it can be changed too, and where macOS may want it allowed first. A server that was on when
-/// Hotline quit comes back on with it.
-private struct OpenAtLoginToggle: View {
+/// Hotline quit comes back on with it, so Settings ▸ Server has this too, beside the server's own
+/// settings for this Mac. Each reads macOS's answer as it appears, so the two always agree.
+struct OpenAtLoginToggle: View {
+  private let title: LocalizedStringKey
   @State private var status = SMAppService.mainApp.status
   @State private var problem: String?
+
+  /// "Open at login" in General, or named for where else it is.
+  init(_ title: LocalizedStringKey = "Open at login") {
+    self.title = title
+  }
 
   var body: some View {
     Toggle(isOn: Binding {
@@ -86,7 +93,7 @@ private struct OpenAtLoginToggle: View {
     } set: { opens in
       self.open(atLogin: opens)
     }) {
-      Text("Open at login")
+      Text(self.title)
       if let problem = self.problem {
         Text(problem)
       }

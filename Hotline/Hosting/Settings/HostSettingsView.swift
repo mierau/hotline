@@ -6,7 +6,7 @@ import SwiftUI
 /// more. The first time, before it's ever been on, that's a welcome instead. Under it are the parts
 /// of setting it up, a row each, saying how they're set, which open as pages of their own, as
 /// System Settings' do. They're there whether it's on or off, so anything can be set up first. Last
-/// are this Mac's own switches for it: staying awake, and the menu bar.
+/// are this Mac's own switches for it: opening at login, staying awake, and the menu bar.
 struct HostSettingsView: View {
   /// Your server, or another, as a test has it.
   let host: ServerHost
@@ -70,7 +70,10 @@ private struct HostSettingsHome: View {
       }
 
       // This Mac's preferences, not the server's, so they aren't in its folder or its export.
+      // Opening at login is Hotline's own, in General too, and here as it's what brings the server
+      // back after a restart.
       Section {
+        OpenAtLoginToggle("Open Hotline at login")
         Toggle("Keep this Mac awake while it's on", isOn: Binding {
           self.host.keepsMacAwake
         } set: { keeps in
@@ -82,7 +85,7 @@ private struct HostSettingsHome: View {
           self.host.showMenuBarItem(shows)
         })
       } footer: {
-        HostFootnote("Your server comes back on with Hotline, if it was on when Hotline quit. To open Hotline at login, turn that on in General.")
+        HostFootnote("Your server will come back online automatically when Hotline opens, if it was turned on previously.")
       }
     }
     .formStyle(.grouped)
