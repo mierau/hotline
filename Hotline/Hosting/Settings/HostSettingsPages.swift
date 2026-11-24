@@ -629,8 +629,10 @@ struct HostAdvancedPage: View {
       // there with Bonjour, whose record points Hotline at the secure port, and classic Hotline is
       // turned away there.
       Section {
-        TextField("Secure port", value: self.portBinding(\.encryption.port), format: .number.grouping(.never))
-        TextField("Classic port", value: self.portBinding(\.port), format: .number.grouping(.never))
+        // Emptied, each goes back to the port Hotline uses unless told otherwise, which it shows
+        // while it's empty.
+        TextField("Secure port", value: self.portBinding(\.encryption.port, default: HotlinePorts.DefaultTLSPort), format: .number.grouping(.never), prompt: Text(verbatim: String(HotlinePorts.DefaultTLSPort)))
+        TextField("Classic port", value: self.portBinding(\.port, default: HotlinePorts.DefaultServerPort), format: .number.grouping(.never), prompt: Text(verbatim: String(HotlinePorts.DefaultServerPort)))
       } header: {
         Text("Ports")
       } footer: {
@@ -703,12 +705,13 @@ struct HostAdvancedPage: View {
   }
 
   /// A port, kept to those a server can listen on, as each one's transfers are on the one after.
-  private func portBinding(_ keyPath: WritableKeyPath<HotlineServerConfiguration, UInt16>) -> Binding<Int> {
+  /// A port as it's typed: within the ports a server can use, or its default once it's emptied.
+  private func portBinding(_ keyPath: WritableKeyPath<HotlineServerConfiguration, UInt16>, default standard: Int) -> Binding<Int?> {
     Binding {
       Int(self.host.configuration[keyPath: keyPath])
     } set: { value in
       let allowed = HotlineServerConfiguration.portsAllowed
-      let port = UInt16(min(max(value, Int(allowed.lowerBound)), Int(allowed.upperBound)))
+      let port = UInt16(min(max(value ?? standard, Int(allowed.lowerBound)), Int(allowed.upperBound)))
       self.host.update { $0[keyPath: keyPath] = port }
     }
   }
