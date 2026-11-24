@@ -14,25 +14,28 @@ struct HostAgreementSheet: View {
   @State private var editor = MarkdownEditor()
   @State private var previewing = false
 
-  private static let inset = NSSize(width: 8, height: 6)
+  /// How far in the words are, the same writing and previewing, so they stay put between the two.
+  private static let inset = NSSize(width: 14, height: 12)
+  private static let previewInset = Self.inset
+  private static let cornerRadius: CGFloat = 10
+  /// The preview button's size, and how far in it is from the editor's corner.
+  private static let buttonSize: CGFloat = 32
+  private static let buttonMargin: CGFloat = 8
+
+  /// The room the preview button takes from words `inset` in from the editor's edges, with a little
+  /// more beside it.
+  private static func cornerClearance(inset: NSSize) -> CGSize {
+    let reach = Self.buttonMargin + Self.buttonSize + 4
+    return CGSize(width: reach - inset.width, height: reach - inset.height)
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HostSheetHeader(title: "Agreement", explanation: "Everyone's shown this before they join, and agrees to it to come in. Leave it empty to let people straight in.")
-
-      Picker("Show", selection: self.$previewing) {
-        Text("Write")
-          .tag(false)
-        Text("Preview")
-          .tag(true)
-      }
-      .pickerStyle(.segmented)
-      .labelsHidden()
-      .fixedSize()
+      HostSheetHeader(title: "Server Agreement", explanation: "All users must agree to this before connecting, though it can be hidden for specific accounts.")
 
       // Both stay, so what's being written keeps its place, and its undo.
       ZStack {
-        PostEditor(text: self.$text, controller: self.editor, inset: Self.inset)
+        PostEditor(text: self.$text, controller: self.editor, inset: Self.inset, clearedCorner: Self.cornerClearance(inset: Self.inset))
           .overlay(alignment: .topLeading) {
             if self.text.isEmpty {
               Text("Write your server's agreement…")
@@ -46,16 +49,22 @@ struct HostAgreementSheet: View {
           .allowsHitTesting(!self.previewing)
         if self.previewing {
           ScrollView(.vertical) {
-            MarkdownText(text: self.text, inset: NSSize(width: 12, height: 12))
+            MarkdownText(text: self.text, inset: Self.previewInset, clearedCorner: Self.cornerClearance(inset: Self.previewInset))
               .frame(maxWidth: .infinity, alignment: .leading)
           }
           .background(.background)
         }
       }
-      .clipShape(.rect(cornerRadius: 6))
+      .clipShape(.rect(cornerRadius: Self.cornerRadius))
       .overlay {
-        RoundedRectangle(cornerRadius: 6)
+        RoundedRectangle(cornerRadius: Self.cornerRadius)
           .strokeBorder(.separator)
+      }
+      // Over the corner the words keep clear of, so it takes no room of its own.
+      .overlay(alignment: .topTrailing) {
+        HostPreviewButton(previewing: self.$previewing)
+          .frame(width: Self.buttonSize, height: Self.buttonSize)
+          .padding(Self.buttonMargin)
       }
       .frame(height: 260)
     }
@@ -81,6 +90,38 @@ struct HostAgreementSheet: View {
           self.dismiss()
         }
       }
+    }
+  }
+}
+
+/// Previewing the agreement as people will see it, or writing it: a round glass button with an
+/// eye, in the accent while it's previewing.
+private struct HostPreviewButton: View {
+  @Binding var previewing: Bool
+
+  @Environment(\.hostDrawsGlass) private var drawsGlass
+
+  var body: some View {
+    let button = Button {
+      self.previewing.toggle()
+    } label: {
+      Image(systemName: "eye")
+        .font(.system(size: 14, weight: .semibold))
+        .frame(width: 22, height: 22)
+    }
+    .buttonBorderShape(.circle)
+    .help(self.previewing ? "Hide Preview" : "Show Preview")
+    .accessibilityLabel("Preview")
+    .accessibilityAddTraits(self.previewing ? [.isToggle, .isSelected] : .isToggle)
+    switch (self.drawsGlass, self.previewing) {
+    case (true, true):
+      button.buttonStyle(.glassProminent)
+    case (true, false):
+      button.buttonStyle(.glass)
+    case (false, true):
+      button.buttonStyle(.borderedProminent)
+    case (false, false):
+      button.buttonStyle(.bordered)
     }
   }
 }

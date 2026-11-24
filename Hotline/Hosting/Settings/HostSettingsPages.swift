@@ -290,11 +290,12 @@ struct HostAppearancePage: View {
         }
       }
       Section {
-        HostSwitchRow(title: "Agreement", isOn: self.showsAgreement, help: "Write the Agreement") {
+        HostSwitchRow(title: "Agreement", isOn: self.showsAgreement, help: "Edit the Agreement", symbol: "square.and.pencil") {
           self.editingAgreement = true
         } subtitle: {
+          // An agreement's first line kept to one, and what it's for, when there isn't one, whole.
           Text(self.agreementSummary)
-            .lineLimit(1)
+            .lineLimit(self.hasAgreement ? 1 : nil)
         }
       }
     }
@@ -341,11 +342,16 @@ struct HostAppearancePage: View {
     }
   }
 
+  /// Whether there's an agreement written, whose first line the row shows.
+  private var hasAgreement: Bool {
+    !self.host.configuration.agreement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   /// The agreement's first line, styled as it's written, or what it's for, when there isn't one.
   private var agreementSummary: AttributedString {
     let agreement = self.host.configuration.agreement.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let line = agreement.components(separatedBy: .newlines).first, !line.isEmpty else {
-      return AttributedString("Shown to everyone before they come in.")
+      return AttributedString("Shown to people before they connect to your server. For server info, rules, conduct, etc.")
     }
     return (try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(line)
   }

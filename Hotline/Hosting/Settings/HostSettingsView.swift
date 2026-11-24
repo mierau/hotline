@@ -691,13 +691,15 @@ struct HostSwitchRow<Subtitle: View>: View {
   let isOn: Binding<Bool>
   /// What ⓘ does, as its tooltip says.
   let help: String
+  /// Its button's symbol: ⓘ, for details, or another, like a pencil, for what's written there.
+  var symbol = "info.circle"
   let details: () -> Void
   @ViewBuilder let subtitle: () -> Subtitle
 
   var body: some View {
     LabeledContent {
       HStack(spacing: 10) {
-        HostInfoButton(help: self.help, action: self.details)
+        HostInfoButton(help: self.help, symbol: self.symbol, action: self.details)
         Toggle(self.title, isOn: self.isOn)
           .labelsHidden()
           .toggleStyle(.switch)
@@ -709,15 +711,16 @@ struct HostSwitchRow<Subtitle: View>: View {
   }
 }
 
-/// ⓘ, for something's details.
+/// ⓘ, for something's details, or another symbol, as for editing it.
 struct HostInfoButton: View {
   /// What it does, as its tooltip says.
   let help: String
+  var symbol = "info.circle"
   let action: () -> Void
 
   var body: some View {
     Button(action: self.action) {
-      Image(systemName: "info.circle")
+      Image(systemName: self.symbol)
     }
     .buttonStyle(.borderless)
     .help(self.help)

@@ -15,6 +15,8 @@ struct PostEditor: NSViewRepresentable {
   var startsHere = true
   /// How far in from its edges the text is, as far as what's around it is in.
   var inset: NSSize = Self.inset
+  /// Room kept clear of words in its top trailing corner, as for a button over it there.
+  var clearedCorner: CGSize = .zero
   /// How it's laid out as it's written, as the board does, or with words alone, as a broadcast is.
   var layout: Markdown.Layout = .board
   /// What's done once you're done writing, and you've gone on to something else.
@@ -54,6 +56,7 @@ struct PostEditor: NSViewRepresentable {
     textView.textContainerInset = self.inset
     // From the inset, as the card's top and the placeholder are.
     textView.textContainer?.lineFragmentPadding = 0
+    textView.clearedCorner = self.clearedCorner
     // For pictures dropped on it, as well as text, where they can be drawings.
     textView.takesPictures = self.layout.blocks
     textView.updateDragTypeRegistration()
@@ -95,6 +98,7 @@ struct PostEditor: NSViewRepresentable {
     }
     textView.applyServerTheme(self.theme)
     context.coordinator.use(Markdown.Colors(theme: self.theme), in: textView)
+    (textView as? PostTextView)?.clearedCorner = self.clearedCorner
     self.controller.textView = textView
   }
 
@@ -156,6 +160,23 @@ struct PostEditor: NSViewRepresentable {
 /// The post's text view, where a picture dropped or pasted in goes in as a drawing of it. Rich text
 /// pasted goes in as Markdown, as it does wherever Markdown's written. See `MarkdownEditingTextView`.
 final class PostTextView: MarkdownEditingTextView {
+  // MARK: Its Corner
+
+  /// Room kept clear of words in its top trailing corner, as for a button over it there.
+  var clearedCorner = CGSize.zero {
+    didSet {
+      if self.clearedCorner != oldValue {
+        self.keepCornerClear(self.clearedCorner)
+      }
+    }
+  }
+
+  // Kept clear at its new width, as its words are as wide as it is.
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    self.keepCornerClear(self.clearedCorner)
+  }
+
   // MARK: Pictures
 
   /// Whether a picture goes in as a drawing, which needs lines of its own, and not where they're

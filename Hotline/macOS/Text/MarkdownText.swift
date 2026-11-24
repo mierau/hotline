@@ -10,6 +10,8 @@ struct MarkdownText: NSViewRepresentable {
   var layout: Markdown.Layout = .board
   /// How far in from its edges its words are.
   var inset: NSSize = .zero
+  /// Room kept clear of its words in its top trailing corner, as for a button over it there.
+  var clearedCorner: CGSize = .zero
   /// What its menu has first, before what's for words, like Quote in New Post.
   var menuItems: () -> [NSMenuItem] = { [] }
   /// The menu for a link to a file, like the Files list's for the file.
@@ -44,6 +46,7 @@ struct MarkdownText: NSViewRepresentable {
     textView.menuItems = self.menuItems
     textView.fileLinkMenu = self.fileLinkMenu
     textView.inset = self.inset
+    textView.clearedCorner = self.clearedCorner
     textView.applyServerTheme(environment.serverTheme)
     var layout = self.layout
     if !self.previewsImages {
@@ -99,6 +102,15 @@ final class MarkdownTextView: NSTextView, LinkActions {
       if self.inset != oldValue {
         self.measured = nil
         self.textContainerInset = self.inset
+      }
+    }
+  }
+  /// Room kept clear of its words in its top trailing corner, as for a button over it there.
+  var clearedCorner = CGSize.zero {
+    didSet {
+      if self.clearedCorner != oldValue {
+        self.measured = nil
+        self.keepCornerClear(self.clearedCorner)
       }
     }
   }
@@ -182,6 +194,7 @@ final class MarkdownTextView: NSTextView, LinkActions {
     }
     let inset = self.inset
     container.size = NSSize(width: max(width - 2 * inset.width, 1), height: CGFloat.greatestFiniteMagnitude)
+    self.keepCornerClear(self.clearedCorner)
     layoutManager.ensureLayout(for: layoutManager.documentRange)
     let usage = layoutManager.usageBoundsForTextContainer
 
@@ -224,6 +237,7 @@ final class MarkdownTextView: NSTextView, LinkActions {
     let width = max((width ?? self.frame.width) - 2 * self.textContainerInset.width, 1)
     if abs(container.size.width - width) > 0.5 {
       container.size = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+      self.keepCornerClear(self.clearedCorner)
     }
   }
 
@@ -788,5 +802,27 @@ extension NSScrollView {
   func scroll(_ amount: KeyScroll, down: Bool) {
     self.contentView.scroll(to: self.origin(scrolled: amount, down: down))
     self.reflectScrolledClipView(self.contentView)
+  }
+}
+
+extension NSTextView {
+  /// Keeps words out of the top trailing corner of where they're laid out, `size` across and down,
+  /// as for a button over it there, at the width they're laid out at now. Nothing, for no size.
+  func keepCornerClear(_ size: CGSize) {
+    guard let container = self.textContainer else {
+      return
+    }
+    let width = container.size.width
+    guard size.width > 0, size.height > 0, width > size.width else {
+      if !container.exclusionPaths.isEmpty {
+        container.exclusionPaths = []
+      }
+      return
+    }
+    let corner = NSRect(x: width - size.width, y: 0, width: size.width, height: size.height)
+    // Only when it's moved, as setting it lays everything out again.
+    if container.exclusionPaths.count != 1 || container.exclusionPaths.first?.bounds != corner {
+      container.exclusionPaths = [NSBezierPath(rect: corner)]
+    }
   }
 }
