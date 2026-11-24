@@ -31,7 +31,7 @@ private struct HostMenuBarLabel: View {
         Image(systemName: HostIcon.symbol)
       }
     }
-    .accessibilityLabel(self.host.isRunning ? "Hotline Server, \(self.host.statusText)" : "Hotline Server, off")
+    .accessibilityLabel(self.host.isRunning ? "Hotline Server, \(self.host.statusText)" : "Hotline Server, offline")
   }
 }
 
@@ -138,8 +138,8 @@ struct HostMenuBarPanel: View {
         Text("Hotline Server")
           .font(.headline)
         if let started = self.host.startedAt {
-          TimelineView(.everyMinute) { context in
-            Text("On · up \(HostActivityText.duration(from: started, to: context.date))")
+          TimelineView(.periodic(from: started, by: 60)) { context in
+            Text(HostActivityText.uptime(since: started, at: context.date).map { "Online for \($0)" } ?? "Online")
               .font(.callout)
               .foregroundStyle(.secondary)
           }

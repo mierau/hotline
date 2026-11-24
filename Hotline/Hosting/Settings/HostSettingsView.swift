@@ -219,9 +219,8 @@ private struct HostServerCard: View {
       }
       HostPowerButton(host: self.host)
       HostStatusLine(host: self.host)
-      if self.host.isRunning {
+      if self.host.isRunning, !self.host.people.isEmpty {
         HostPeopleStrip(host: self.host)
-          .padding(.top, 4)
       }
     }
     .frame(maxWidth: .infinity)
@@ -273,7 +272,7 @@ private struct HostPowerButton: View {
       Text(self.title)
         .frame(minWidth: 160)
     }
-    .modifier(HostPowerButtonStyle(prominent: !isOn, glass: self.drawsGlass))
+    .modifier(HostGlassButtonStyle(prominent: !isOn, glass: self.drawsGlass))
     .controlSize(.extraLarge)
     .disabled(self.host.state == .starting || self.host.state == .stopping)
     .confirmationDialog("Turn off your server?", isPresented: self.$confirmingStop) {
@@ -307,9 +306,9 @@ private struct HostPowerButton: View {
   }
 }
 
-/// Glass, prominent to turn it on, or in pictures taken offscreen, which can't draw glass, capsules
-/// in the same colors.
-private struct HostPowerButtonStyle: ViewModifier {
+/// Glass, prominent for turning it on, or in pictures taken offscreen, which can't draw glass,
+/// capsules in the same colors.
+private struct HostGlassButtonStyle: ViewModifier {
   let prominent: Bool
   let glass: Bool
 
@@ -327,28 +326,41 @@ private struct HostPowerButtonStyle: ViewModifier {
   }
 }
 
-/// How it's doing, under its button: on for how long, or off since when, and anything wrong.
+/// How it's doing, under its button: on, for how long, and who's connected, with the way to
+/// Activity, or off, and anything wrong.
 private struct HostStatusLine: View {
   let host: ServerHost
+
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.hostDrawsGlass) private var drawsGlass
 
   var body: some View {
     VStack(spacing: 6) {
       switch self.host.state {
       case .running:
         if let started = self.host.startedAt {
-          TimelineView(.everyMinute) { context in
+          // Each minute counted from when it started, so a minute on is said as soon as it's been
+          // one.
+          TimelineView(.periodic(from: started, by: 60)) { context in
             HStack(spacing: 6) {
               Circle()
                 .fill(.green)
                 .frame(width: 7, height: 7)
-              Text("On · up \(HostActivityText.duration(from: started, to: context.date))")
+              Text(HostActivityText.uptime(since: started, at: context.date).map { "Server online for \($0)" } ?? "Server is online")
             }
           }
         }
-      case .stopped:
-        TimelineView(.everyMinute) { context in
-          Text(self.offText(at: context.date))
+        HStack(spacing: 8) {
+          Text(self.connected)
+          Button("Activity") {
+            self.host.requestActivity(of: nil)
+            self.openWindow(id: HostActivityWindow.id)
+          }
+          .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
+          .controlSize(.small)
         }
+      case .stopped:
+        Text("Server is offline")
       case .starting, .stopping:
         EmptyView()
       }
@@ -362,12 +374,16 @@ private struct HostStatusLine: View {
     .foregroundStyle(.secondary)
   }
 
-  /// "Off", and since when, once that's more than a moment.
-  private func offText(at now: Date) -> String {
-    guard let lastOn = self.host.lastOn, now.timeIntervalSince(lastOn) >= 60 else {
-      return "Off"
+  /// How many are connected: "Nobody connected", or "3 people connected".
+  private var connected: String {
+    switch self.host.people.count {
+    case 0:
+      "Nobody connected"
+    case 1:
+      "1 person connected"
+    case let count:
+      "\(count) people connected"
     }
-    return "Off · last on \(lastOn.formatted(.relative(presentation: .named, unitsStyle: .wide)))"
   }
 }
 
@@ -393,8 +409,8 @@ private struct HostProblemText: View {
   }
 }
 
-/// Who's here, by their icons, doubled as pixels double, with how many and a way to all of them,
-/// and what's happened, in the Activity window.
+/// Who's here, by their icons, doubled as pixels double, each with what can be done about them.
+/// How many, and the way to everyone in the Activity window, are on the status line above it.
 private struct HostPeopleStrip: View {
   let host: ServerHost
 
@@ -406,40 +422,30 @@ private struct HostPeopleStrip: View {
   private static let shown = 5
 
   var body: some View {
-    VStack(spacing: 8) {
-      let people = self.host.people
-      if !people.isEmpty {
-        HStack(alignment: .top, spacing: 12) {
-          ForEach(people.prefix(Self.shown)) { person in
-            HostPersonIcon(person: person)
-              .onTapGesture(count: 2) {
-                self.showActivity(of: person.visitor)
-              }
-              .contextMenu {
-                Button("Show Activity") {
-                  self.showActivity(of: person.visitor)
-                }
-                Button("Send Message…") {
-                  self.messaging = person
-                }
-                Divider()
-                Button("Disconnect") {
-                  Task { await self.host.disconnect(person) }
-                }
-                if person.canBeBanned {
-                  Button("Ban…") {
-                    self.banning = person
-                  }
-                }
-              }
+    HStack(alignment: .top, spacing: 12) {
+      ForEach(self.host.people.prefix(Self.shown)) { person in
+        HostPersonIcon(person: person)
+          .onTapGesture(count: 2) {
+            self.showActivity(of: person.visitor)
           }
-        }
+          .contextMenu {
+            Button("Show Activity") {
+              self.showActivity(of: person.visitor)
+            }
+            Button("Send Message…") {
+              self.messaging = person
+            }
+            Divider()
+            Button("Disconnect") {
+              Task { await self.host.disconnect(person) }
+            }
+            if person.canBeBanned {
+              Button("Ban…") {
+                self.banning = person
+              }
+            }
+          }
       }
-      Button(self.summary) {
-        self.showActivity(of: nil)
-      }
-      .buttonStyle(.link)
-      .font(.callout)
     }
     .sheet(item: self.$messaging) { person in
       HostMessageSheet(name: person.name) { text in
@@ -456,17 +462,6 @@ private struct HostPeopleStrip: View {
       if let person = self.banning {
         Task { await self.host.ban(person, permanently: permanently) }
       }
-    }
-  }
-
-  private var summary: String {
-    switch self.host.people.count {
-    case 0:
-      "No one's here yet · Activity…"
-    case 1:
-      "1 person here · Activity…"
-    case let count:
-      "\(count) people here · Activity…"
     }
   }
 
@@ -766,7 +761,7 @@ struct HostSettingsLabel: View {
         .frame(width: 7, height: 7)
         .padding(.trailing, 2)
         .accessibilityElement()
-        .accessibilityLabel(self.host.isRunning ? "On" : "Off")
+        .accessibilityLabel(self.host.isRunning ? "Online" : "Offline")
       }
     } icon: {
       HostIcon()

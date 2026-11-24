@@ -65,8 +65,6 @@ final class ServerHost {
   private(set) var keepsMacAwake: Bool
   /// Whether it's ever been on, on this Mac. Until it has, Settings welcomes the host to it.
   private(set) var hasStarted: Bool
-  /// When it was last on, once it's been turned off, or stopped by itself.
-  private(set) var lastOn: Date?
 
   @ObservationIgnored private(set) var server: HotlineServer?
   @ObservationIgnored private var preparing: Task<HotlineServer, any Error>?
@@ -93,7 +91,6 @@ final class ServerHost {
     self.showsMenuBarItem = affectsThisMac && defaults.bool(forKey: Self.menuBarKey)
     self.keepsMacAwake = affectsThisMac && defaults.bool(forKey: Self.awakeKey)
     self.hasStarted = affectsThisMac && defaults.bool(forKey: Self.startedKey)
-    self.lastOn = affectsThisMac ? defaults.object(forKey: Self.lastOnKey) as? Date : nil
   }
 
   /// A new server's name, after whoever uses this Mac, as "Dustin's Server", to change before it's
@@ -129,10 +126,9 @@ final class ServerHost {
   }
 
   /// Where this Mac keeps whether it was running, so it starts again with Hotline, whether it's
-  /// ever been on, when it was last on, and how it fits in on this Mac.
+  /// ever been on, and how it fits in on this Mac.
   private static let runningKey = "server running"
   private static let startedKey = "server has started"
-  private static let lastOnKey = "server last on"
   private static let menuBarKey = "server in menu bar"
   private static let awakeKey = "server keeps mac awake"
 
@@ -186,7 +182,6 @@ final class ServerHost {
     self.startedAt = nil
     self.holdActivity(false)
     self.remember(running: false)
-    self.rememberLastOn()
     self.updateInternet()
   }
 
@@ -284,7 +279,6 @@ final class ServerHost {
           self.startedAt = nil
           self.problem = reason
           self.holdActivity(false)
-          self.rememberLastOn()
           self.updateInternet()
         }
       case .personJoined(let person):
@@ -348,14 +342,6 @@ final class ServerHost {
     }
   }
 
-  /// Notes that it was on until now, as it's just gone off.
-  private func rememberLastOn() {
-    self.lastOn = .now
-    if self.affectsThisMac {
-      UserDefaults.standard.set(self.lastOn, forKey: Self.lastOnKey)
-    }
-  }
-
   // MARK: - On This Mac
 
   /// Puts it in the menu bar, or takes it out.
@@ -384,11 +370,11 @@ final class ServerHost {
 
   // MARK: - Showing It
 
-  /// How it is, in a few words: "Off", "Starting…", or "On · 2 people connected".
+  /// How it is, in a few words: "Offline", "Starting…", or "Online · 2 people connected".
   var statusText: String {
     switch self.state {
     case .stopped:
-      "Off"
+      "Offline"
     case .starting:
       "Starting…"
     case .stopping:
@@ -396,11 +382,11 @@ final class ServerHost {
     case .running:
       switch self.people.count {
       case 0:
-        "On"
+        "Online"
       case 1:
-        "On · 1 person connected"
+        "Online · 1 person connected"
       case let count:
-        "On · \(count) people connected"
+        "Online · \(count) people connected"
       }
     }
   }

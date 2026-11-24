@@ -205,24 +205,23 @@ struct ServerHostTests {
 
   @Test func howItFitsInOnThisMacIsLeftAloneByTests() async throws {
     try await withHost { host in
-      let keys = ["server in menu bar", "server keeps mac awake", "server running", "server has started", "server last on"]
+      let keys = ["server in menu bar", "server keeps mac awake", "server running", "server has started"]
       let before = keys.map { UserDefaults.standard.object(forKey: $0).map { "\($0)" } }
       host.showMenuBarItem(true)
       host.keepMacAwake(true)
       #expect(host.showsMenuBarItem && host.keepsMacAwake)
       // Never on before, it's welcomed, with the name a test's own server keeps.
-      #expect(!host.hasStarted && host.lastOn == nil)
+      #expect(!host.hasStarted)
       #expect(host.configuration.name == HotlineServerConfiguration().name)
       await host.start()
       #expect(host.hasStarted)
       #expect(host.startedAt != nil)
-      #expect(host.statusText == "On")
+      #expect(host.statusText == "Online")
       #expect(host.link?.hasPrefix("hotlines://") == true)
       await host.stop()
       #expect(host.startedAt == nil)
       #expect(host.link == nil)
       #expect(host.hasStarted)
-      #expect(host.lastOn.map { abs($0.timeIntervalSinceNow) < 60 } == true)
       // This Mac's own preferences are only the app's to change.
       #expect(keys.map { UserDefaults.standard.object(forKey: $0).map { "\($0)" } } == before)
     }

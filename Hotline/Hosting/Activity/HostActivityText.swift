@@ -297,6 +297,12 @@ enum HostActivityText {
     return seconds < 3_600 ? "In \(duration)" : "Over \(duration)"
   }
 
+  /// How long something's been on, once it's been a minute, as "1 minute" or "3 hours", or nil
+  /// before then. A second's leeway lets a minute counted from `start` be one.
+  static func uptime(since start: Date, at now: Date) -> String? {
+    now.timeIntervalSince(start) >= 59 ? self.duration(from: start, to: now) : nil
+  }
+
   /// How long, in its largest unit, as "2 minutes" or "3 hours".
   static func duration(from start: Date, to end: Date) -> String {
     let seconds = max(60, end.timeIntervalSince(start))

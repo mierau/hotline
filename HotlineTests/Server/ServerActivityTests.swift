@@ -9,6 +9,17 @@ import Testing
 /// who was turned away, what admins did, and only while it's recorded, the chat.
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct ServerActivityTests {
+  @Test func howLongItsBeenOnIsSaidOnceItsBeenAMinute() {
+    let started = Date(timeIntervalSinceReferenceDate: 815_000_000.123_456)
+    #expect(HostActivityText.uptime(since: started, at: started) == nil)
+    #expect(HostActivityText.uptime(since: started, at: started.addingTimeInterval(30)) == nil)
+    // A minute counted from when it started is one, whatever the clock's arithmetic makes of it.
+    #expect(HostActivityText.uptime(since: started, at: started.addingTimeInterval(60)) == "1 minute")
+    #expect(HostActivityText.uptime(since: started, at: started.addingTimeInterval(60 - 1e-6)) == "1 minute")
+    #expect(HostActivityText.uptime(since: started, at: started.addingTimeInterval(240)) == "4 minutes")
+    #expect(HostActivityText.uptime(since: started, at: started.addingTimeInterval(7_200)) == "2 hours")
+  }
+
   @Test func visitsAreKeptWithWhoTheyWereAndHowLong() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
