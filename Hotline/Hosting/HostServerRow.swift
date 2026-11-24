@@ -15,8 +15,11 @@ struct HostServerRow: View {
 
   /// Narrower than this, the buttons go under its name and description, so they aren't cut short.
   private static let narrowWidth: CGFloat = 420
+  /// How far in from the row's edges it is, on each side.
+  private static let inset: CGFloat = 4
   private static let iconSize: CGFloat = 32
-  private static let iconSpacing: CGFloat = 10
+  /// Between its icon and its name, so its name starts where the names of the rows under it do.
+  private static let iconSpacing: CGFloat = TrackerItemView.nameInset - Self.inset - Self.iconSize
 
   var body: some View {
     Group {
@@ -48,7 +51,7 @@ struct HostServerRow: View {
       }
     }
     .padding(.vertical, 8)
-    .padding(.horizontal, 4)
+    .padding(.horizontal, Self.inset)
     .contentShape(.rect)
     .onGeometryChange(for: Bool.self) { geometry in
       geometry.size.width < Self.narrowWidth
