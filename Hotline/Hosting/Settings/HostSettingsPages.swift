@@ -66,7 +66,9 @@ struct HostWhoCanJoinPage: View {
     let reach = self.host.configuration.hostReach
     Form {
       Section {
-        HostReachChoice(symbol: "wifi", color: .teal, reach: .network, caption: "Macs nearby find it in Hotline.", isChosen: reach == .network) {
+        // Not shown on the network, it's found by its link there too.
+        let nearby = self.host.configuration.advertisesOnNetwork ? "Macs nearby find it in Hotline." : "Macs nearby join with your link."
+        HostReachChoice(symbol: "wifi", color: .teal, reach: .network, caption: nearby, isChosen: reach == .network) {
           self.choose(.network)
         }
         HostReachChoice(symbol: "link", color: .blue, reach: .link, caption: "Friends anywhere join with your link.", isChosen: reach == .link) {
@@ -109,6 +111,10 @@ struct HostWhoCanJoinPage: View {
       }
 
       Section {
+        Toggle(isOn: self.host.binding(\.advertisesOnNetwork)) {
+          Text("Show on local network")
+          Text("Nearby Macs find it with Bonjour.")
+        }
         Toggle(isOn: self.host.binding(\.allowsGuests)) {
           Text("Allow guests")
           Text("People can join without an account.")
@@ -337,8 +343,8 @@ struct HostOnThisMacPage: View {
 
 // MARK: - Advanced
 
-/// What's set once and left alone: older apps and Bonjour, the ports, how long activity's kept, the
-/// server's certificate, and backing it up, to keep a copy, or to move it to another Mac.
+/// What's set once and left alone: older apps, the ports, how long activity's kept, the server's
+/// certificate, and backing it up, to keep a copy, or to move it to another Mac.
 struct HostAdvancedPage: View {
   let host: ServerHost
 
@@ -353,10 +359,6 @@ struct HostAdvancedPage: View {
           Text(self.host.canChangeListening ? "They can't connect securely." : "Turn off your server to change this.")
         }
         .disabled(!self.host.canChangeListening)
-        Toggle(isOn: self.host.binding(\.advertisesOnNetwork)) {
-          Text("Show on local network")
-          Text("Nearby Macs find it with Bonjour.")
-        }
       } header: {
         Text("Connections")
       }
