@@ -105,8 +105,6 @@ struct HostAudiencePage: View {
 
   @State private var showingInternet = false
   @State private var choosingName = false
-  /// Whether a domain name's being chosen to turn using one on, which it is if one was.
-  @State private var turningOnName = false
   @State private var editingTrackers = false
   /// Whether trackers are being chosen for everyone to find it, which they can if any are.
   @State private var turningOnTrackers = false
@@ -142,45 +140,49 @@ struct HostAudiencePage: View {
 
       if reach != .network {
         Section {
-          LabeledContent {
-            HStack {
-              if let address = self.host.internetAddress {
-                HostCopyButton(text: address, help: "Copy Address")
-              }
-              HostInfoButton(help: "Internet Details") {
-                self.showingInternet = true
-              }
-            }
+          // What it is, with the address itself after it, and how it's going under it, across the
+          // row, as the address is in the title's line. It opens Internet Access, with a chevron,
+          // as there's more to see and set there, including the address to copy.
+          HostDisclosureRow(help: "Show Internet Access") {
+            self.showingInternet = true
           } label: {
-            Label {
+            HStack(spacing: 8) {
+              Text("Internet address")
+                .layoutPriority(1)
+              Spacer(minLength: 0)
               HostInternetAddress(host: self.host)
-            } icon: {
-              HostServerGlobe(host: self.host)
+                .foregroundStyle(.secondary)
             }
             HostInternetSummary(host: self.host)
           }
-          HostSwitchRow(title: "Domain name", isOn: self.usesName, help: "Choose a Domain Name") {
+          // Whether one's set up, and used, as it says, is in the sheet it opens, with the way to
+          // stop using it.
+          HostDisclosureRow(help: "Set Up a Domain Name") {
             self.choosingName = true
-          } subtitle: {
+          } label: {
+            Text("Domain name")
             HostNameSummary(host: self.host)
           }
         }
       } else {
+        // As the internet address is: what it is, with the address itself after it.
         Section {
           LabeledContent {
             if let address = self.host.networkAddress {
               HostCopyButton(text: address, help: "Copy Address")
             }
           } label: {
-            Label {
+            HStack(spacing: 8) {
+              Text("Network address")
+                .layoutPriority(1)
+              Spacer(minLength: 0)
               if let address = self.host.networkAddress {
                 Text(address)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
                   .textSelection(.enabled)
-              } else {
-                Text("Network address")
               }
-            } icon: {
-              HostServerGlobe(host: self.host)
             }
             Text(self.networkAddressText)
           }
@@ -189,10 +191,8 @@ struct HostAudiencePage: View {
 
       if reach == .everyone {
         Section {
-          LabeledContent {
-            HostInfoButton(help: "Choose Trackers") {
-              self.editingTrackers = true
-            }
+          HostDisclosureRow(help: "Choose Trackers") {
+            self.editingTrackers = true
           } label: {
             Text("Trackers")
             Text(self.trackersSummary)
@@ -216,14 +216,7 @@ struct HostAudiencePage: View {
     .sheet(isPresented: self.$showingInternet) {
       HostInternetSheet(host: self.host)
     }
-    .sheet(isPresented: self.$choosingName, onDismiss: {
-      // Turned on to choose one, it's on if one was.
-      if self.turningOnName {
-        let uses = self.host.canUseDomain
-        self.host.update { $0.internet.usesName = uses }
-      }
-      self.turningOnName = false
-    }) {
+    .sheet(isPresented: self.$choosingName) {
       HostNameSheet(host: self.host)
     }
     .sheet(isPresented: self.$editingTrackers, onDismiss: {
@@ -248,37 +241,12 @@ struct HostAudiencePage: View {
     self.host.update { $0.hostReach = reach }
   }
 
-  /// Using a domain name, which has one chosen first when there isn't one to use.
-  private var usesName: Binding<Bool> {
-    Binding {
-      self.host.configuration.internet.usesName
-    } set: { uses in
-      if uses, !self.host.canUseDomain {
-        self.turningOnName = true
-        self.choosingName = true
-      } else {
-        self.host.update { $0.internet.usesName = uses }
-      }
-    }
-  }
-
   private var trackersSummary: String {
     let trackers = self.host.configuration.trackers
     guard let first = trackers.first else {
       return "None yet"
     }
     return trackers.count == 1 ? first.host : "\(first.host) and \(trackers.count - 1) more"
-  }
-}
-
-/// Your server's globe, as people see it in their Servers list beside its name: Hotline's own, with
-/// the lock while it takes secure connections.
-private struct HostServerGlobe: View {
-  let host: ServerHost
-
-  var body: some View {
-    ServerIcon(isSecure: self.host.takesSecureConnections)
-      .frame(width: 16, height: 16)
   }
 }
 

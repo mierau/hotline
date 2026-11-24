@@ -756,49 +756,46 @@ struct HostPersonRow: View {
   }
 }
 
-/// A row for something optional, as System Settings ▸ Sharing has them: what it is, with what it
-/// says, its details behind ⓘ, and a switch to turn it on and off.
-struct HostSwitchRow<Subtitle: View>: View {
-  let title: String
-  let isOn: Binding<Bool>
-  /// What ⓘ does, as its tooltip says.
+/// A row with more behind it, as the main page's rows have: a chevron at its end says so, and a
+/// click anywhere on it opens it. What's beside the chevron, like a copy button, still does what it
+/// does. The chevron's the button VoiceOver finds.
+struct HostDisclosureRow<Label: View, Accessory: View>: View {
+  /// What opening it shows, as the chevron's tooltip says.
   let help: String
-  let details: () -> Void
-  @ViewBuilder let subtitle: () -> Subtitle
+  let open: () -> Void
+  @ViewBuilder let label: () -> Label
+  @ViewBuilder let accessory: () -> Accessory
 
   var body: some View {
     LabeledContent {
       HStack(spacing: 10) {
-        HostInfoButton(help: self.help, action: self.details)
-        Toggle(self.title, isOn: self.isOn)
-          .labelsHidden()
-          .toggleStyle(.switch)
+        self.accessory()
+        Button(action: self.open) {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.tertiary)
+        }
+        .buttonStyle(.borderless)
+        .help(self.help)
+        .accessibilityLabel(self.help)
       }
     } label: {
-      Text(self.title)
-      self.subtitle()
+      self.label()
     }
+    .contentShape(.rect)
+    .onTapGesture(perform: self.open)
   }
 }
 
-/// ⓘ, for something's details.
-struct HostInfoButton: View {
-  /// What it does, as its tooltip says.
-  let help: String
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: self.action) {
-      Image(systemName: "info.circle")
-    }
-    .buttonStyle(.borderless)
-    .help(self.help)
-    .accessibilityLabel(self.help)
+extension HostDisclosureRow where Accessory == EmptyView {
+  /// One with nothing beside its chevron.
+  init(help: String, open: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+    self.init(help: help, open: open, label: label, accessory: { EmptyView() })
   }
 }
 
-/// Copies `text`, as its icon says, at a row's trailing edge, as an ⓘ is, and says so with a
-/// checkmark for a moment, as the link does.
+/// Copies `text`, as its icon says, at a row's trailing edge, and says so with a checkmark for a
+/// moment, as the link does.
 struct HostCopyButton: View {
   let text: String
   /// What it copies, as its tooltip says.

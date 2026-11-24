@@ -3,18 +3,17 @@ import SwiftUI
 
 // MARK: - Summaries
 
-/// The address people on the internet reach the server at, or will, as its row's title, which can
-/// be selected to copy: its domain, once that points here, or its address, or, until there is one,
-/// what the row's about.
+/// The address people on the internet reach the server at, or will, after its row's title: its
+/// domain, while one's used, or its address, as far as it's known. Not selectable, as a click on
+/// its row opens Internet Access, which has it to copy.
 struct HostInternetAddress: View {
   let host: ServerHost
 
   var body: some View {
     if let address = self.host.internetAddress {
       Text(address)
-        .textSelection(.enabled)
-    } else {
-      Text("Internet address")
+        .lineLimit(1)
+        .truncationMode(.middle)
     }
   }
 }
@@ -76,37 +75,37 @@ struct HostLookAhead: Equatable {
   }
 }
 
-/// The domain name people connect with, and how pointing it at the server is going, under its
-/// switch.
+/// Whether a domain name's set up, and used, and which, and how pointing it at the server is going,
+/// under its row's title, as the row has no switch to say so.
 struct HostNameSummary: View {
   let host: ServerHost
 
   var body: some View {
     let settings = self.host.configuration.internet
     let internet = self.host.internet
-    if settings.usesName, settings.hasDomain {
-      if case .failed(let reason) = internet.nameStatus {
-        Text(reason)
+    if !settings.hasDomain {
+      Text("Not set up")
+    } else if !settings.usesName {
+      Text("Off")
+    } else if case .failed(let reason) = internet.nameStatus {
+      Text(reason)
+        .foregroundStyle(.orange)
+    } else if let domain = settings.ownDomain {
+      switch internet.domainStatus {
+      case .checking:
+        Text("Checking \(domain.host)…")
+      case .checked(.pointsElsewhere), .checked(.notFound):
+        Text("\(domain.host) doesn't point to your server yet.")
           .foregroundStyle(.orange)
-      } else if let domain = settings.ownDomain {
-        switch internet.domainStatus {
-        case .checking:
-          Text("Checking \(domain.host)…")
-        case .checked(.pointsElsewhere), .checked(.notFound):
-          Text("\(domain.host) doesn't point to your server yet.")
-            .foregroundStyle(.orange)
-        default:
-          Text(domain.host)
-        }
-      } else if let name = settings.name {
-        if case .updating = internet.nameStatus {
-          Text("Updating \(name.host)…")
-        } else {
-          Text(name.host)
-        }
+      default:
+        Text("Using \(domain.host)")
       }
-    } else {
-      Text("Links and bookmarks keep working when your address changes.")
+    } else if let name = settings.name {
+      if case .updating = internet.nameStatus {
+        Text("Updating \(name.host)…")
+      } else {
+        Text("Using \(name.host)")
+      }
     }
   }
 }
@@ -331,7 +330,7 @@ enum HostInternetText {
   static func summary(of failure: HotlineServerPortMapper.Failure) -> String {
     switch failure {
     case .unsupported:
-      "Your router didn't let people in"
+      "Your router is blocking access to your server"
     case .noAnswer:
       "Your router hasn't answered"
     case .doubleNAT:
