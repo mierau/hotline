@@ -26,6 +26,8 @@ struct SpinningGlobeView: View {
   ]
 
   @State private var currentFrameIndex = 0
+  /// Held still, on the Americas, with Reduce Motion on
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   init(frameDelay: TimeInterval = 0.25) {
     self.frameDelay = frameDelay
@@ -33,7 +35,11 @@ struct SpinningGlobeView: View {
 
   var body: some View {
     Image(systemName: globeFrames[currentFrameIndex])
-      .task {
+      .task(id: self.reduceMotion) {
+        guard !self.reduceMotion else {
+          self.currentFrameIndex = 0
+          return
+        }
         while !Task.isCancelled {
           try? await Task.sleep(for: .seconds(frameDelay))
 

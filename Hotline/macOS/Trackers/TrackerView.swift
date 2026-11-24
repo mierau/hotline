@@ -90,6 +90,11 @@ struct TrackerView: View {
     }
   }
   
+  /// The servers Bonjour's found, but your own, which is at the top of the list.
+  private var bonjourServers: [BonjourState.BonjourServer] {
+    AppState.shared.bonjourState.discoveredServers.filter { !ServerHost.shared.isThisServer(address: $0.address, port: $0.port) }
+  }
+
   var bonjourRowView: some View {
     HStack(alignment: .center, spacing: 6) {
       Button {
@@ -120,9 +125,9 @@ struct TrackerView: View {
       
       Spacer(minLength: 0)
       
-      if AppState.shared.bonjourState.isExpanded && !AppState.shared.bonjourState.discoveredServers.isEmpty {
+      if AppState.shared.bonjourState.isExpanded && !self.bonjourServers.isEmpty {
         HStack(spacing: 4) {
-          Text(String(AppState.shared.bonjourState.discoveredServers.count))
+          Text(String(self.bonjourServers.count))
 
           SpinningGlobeView()
             .fontWeight(.semibold)
@@ -148,6 +153,12 @@ struct TrackerView: View {
 
   var body: some View {
     List(selection: $selection) {
+      // Your own server, while it's on, with its own buttons, and not to select.
+      if HostServerRow.isShown(for: ServerHost.shared, searching: self.searchText) {
+        HostServerRow(host: ServerHost.shared)
+          .selectionDisabled()
+      }
+
       ForEach(filteredBookmarks, id: \.self) { bookmark in
         TrackerItemView(
           bookmark: bookmark,
@@ -193,7 +204,7 @@ struct TrackerView: View {
       if AppState.shared.bonjourState.isExpanded {
         // By name, so a server found again, on another interface or at a new address, is the
         // same row.
-        ForEach(AppState.shared.bonjourState.discoveredServers) { record in
+        ForEach(self.bonjourServers) { record in
           BonjourServerRow(server: record)
             .tag(TrackerSelection.bonjourServer(record))
             .padding(.leading, 16 + 8 + 10)

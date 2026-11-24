@@ -662,6 +662,29 @@ final class ServerHost {
     return target
   }
 
+  /// A server to connect to this one as a guest, to see it as visitors do, in a window of its own
+  /// beside the admin's, which is on 127.0.0.1.
+  func guestServer() -> Server? {
+    guard self.state == .running, let port = self.status.port else {
+      return nil
+    }
+    var target = Server(
+      name: self.configuration.name, description: nil, address: "localhost", port: Int(port),
+      tlsPort: self.status.encryptedPort.map(Int.init), login: nil, password: nil
+    )
+    target.tlsRequired = self.status.refusesUnencrypted
+    return target
+  }
+
+  /// Whether a server found on the network is this one: on this Mac, on the port it's on.
+  func isThisServer(address: String?, port: UInt16?) -> Bool {
+    guard self.isRunning, let address, let port, port == self.status.port else {
+      return false
+    }
+    let found = address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    return found == self.hostName?.lowercased() || ["127.0.0.1", "::1", "localhost"].contains(found)
+  }
+
   // MARK: - Moving
 
   /// Writes the whole server, but its shared files, to one file locked with `password`.

@@ -2,6 +2,7 @@ import Foundation
 import Network
 import NetSocket
 import Testing
+import SystemConfiguration
 import UniformTypeIdentifiers
 @testable import Hotline
 
@@ -224,6 +225,63 @@ struct ServerHostTests {
       #expect(host.lastOn.map { abs($0.timeIntervalSinceNow) < 60 } == true)
       // This Mac's own preferences are only the app's to change.
       #expect(keys.map { UserDefaults.standard.object(forKey: $0).map { "\($0)" } } == before)
+    }
+  }
+
+  // MARK: - In the Servers List
+
+  @Test func yourServerIsAtTheTopOfTheServersListWhileItsOn() async throws {
+    try await withHost { host in
+      host.update {
+        $0.name = "The Rusty Modem"
+        $0.description = "Dial-up nostalgia"
+      }
+      #expect(!HostServerRow.isShown(for: host, searching: ""))
+      await host.start()
+      #expect(HostServerRow.isShown(for: host, searching: ""))
+      // Searched for as a tracker's servers are, by every word of its name and description
+      #expect(HostServerRow.isShown(for: host, searching: "rusty MODEM"))
+      #expect(HostServerRow.isShown(for: host, searching: "modem nostalgia"))
+      #expect(!HostServerRow.isShown(for: host, searching: "rusty phone"))
+      await host.stop()
+      #expect(!HostServerRow.isShown(for: host, searching: ""))
+    }
+  }
+
+  @Test func yourServerIsKnownWhenBonjourFindsIt() async throws {
+    try await withHost { host in
+      let port = host.configuration.port
+      #expect(!host.isThisServer(address: "127.0.0.1", port: port))
+      await host.start()
+      #expect(host.isThisServer(address: "127.0.0.1", port: port))
+      #expect(host.isThisServer(address: "localhost.", port: port))
+      // This Mac by its name on the network, as Bonjour resolves it, with its last dot
+      let name = try #require(SCDynamicStoreCopyLocalHostName(nil) as String?)
+      #expect(host.isThisServer(address: "\(name.uppercased()).local.", port: port))
+      // Another port here, or the same port elsewhere, is another server.
+      #expect(!host.isThisServer(address: "127.0.0.1", port: port + 1))
+      #expect(!host.isThisServer(address: "elsewhere.local", port: port))
+      #expect(!host.isThisServer(address: nil, port: port))
+    }
+  }
+
+  @Test func youCanConnectAsAGuestBesideTheAdmin() async throws {
+    try await withHost { host in
+      #expect(host.guestServer() == nil)
+      await host.start()
+      let guest = try #require(host.guestServer())
+      let admin = try #require(await host.adminServer())
+      #expect((guest.login ?? "").isEmpty)
+      #expect(guest.port == Int(host.configuration.port))
+      // Windows are one to a server, so the guest's is its own.
+      #expect(guest != admin)
+
+      let client = try await HotlineClient.connect(
+        host: guest.address, port: UInt16(guest.port), connectTimeout: 5,
+        login: HotlineLogin(login: "", password: "", username: "Visitor", iconID: 128)
+      )
+      #expect(await eventually { @MainActor in host.people.map(\.name) == ["Visitor"] ? true : nil } == true)
+      await client.disconnect()
     }
   }
 

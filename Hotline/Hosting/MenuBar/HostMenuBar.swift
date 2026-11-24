@@ -25,10 +25,10 @@ private struct HostMenuBarLabel: View {
     let count = self.host.isRunning ? self.host.people.count : 0
     Group {
       if count > 0 {
-        Label("\(count)", systemImage: "server.rack")
+        Label("\(count)", systemImage: HostIcon.symbol)
           .labelStyle(.titleAndIcon)
       } else {
-        Image(systemName: "server.rack")
+        Image(systemName: HostIcon.symbol)
       }
     }
     .accessibilityLabel(self.host.isRunning ? "Hotline Server, \(self.host.statusText)" : "Hotline Server, off")

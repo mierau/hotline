@@ -715,6 +715,10 @@ struct HostInfoButton: View {
 
 /// The server's icon, in the style of Settings' others: green while it's on.
 struct HostIcon: View {
+  /// What's on it, and what the menu bar shows: broadcasting, until the server has an icon of its
+  /// own. Not Wi-Fi, which the menu bar has already, and Who Can Join has for your network.
+  static let symbol = "dot.radiowaves.left.and.right"
+
   var size: CGFloat = 22
   var isOn = true
 
@@ -725,7 +729,7 @@ struct HostIcon: View {
         startPoint: .top, endPoint: .bottom
       ))
       .overlay {
-        Image(systemName: "server.rack")
+        Image(systemName: Self.symbol)
           .font(.system(size: self.size * 0.5, weight: .semibold))
           .foregroundStyle(.white)
       }
