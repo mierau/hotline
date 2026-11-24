@@ -55,9 +55,21 @@ final class HostInternet {
     case failed
   }
 
+  /// What the router said of its address while the server was off, for showing ahead of turning
+  /// it on: the address people on the internet would reach the server at, and why they couldn't,
+  /// when that's sure from the address alone.
+  struct Ahead: Equatable {
+    var address: String?
+    /// Its address is shared, or it's behind another router, either of which stays so once it's
+    /// asked to open the ports.
+    var problem: HotlineServerPortMapper.Failure?
+  }
+
   private(set) var status: Status = .off
   private(set) var nameStatus: NameStatus = .off
   private(set) var domainStatus: DomainStatus = .off
+  /// What `lookAhead()` found, which is only for while the server's off.
+  private(set) var ahead: Ahead?
 
   @ObservationIgnored private var mapper: HotlineServerPortMapper?
   @ObservationIgnored private var watching: Task<Void, Never>?
@@ -80,6 +92,11 @@ final class HostInternet {
   @ObservationIgnored private let reachesOut: Bool
   /// Finds the address the internet knows this Mac by, which a test's is given instead.
   @ObservationIgnored var findAddress: @Sendable () async -> String?
+  /// Asks the router for its address alone, which a test's is told instead.
+  @ObservationIgnored var askRouter: @Sendable () async -> HotlineServerPortMapper.Address
+  /// When `ahead` was found, as it's asked again only after a while.
+  @ObservationIgnored private var lookedAheadAt: ContinuousClock.Instant?
+  @ObservationIgnored private var lookingAhead = false
   /// Looks up where a domain points, which a test's is told instead.
   @ObservationIgnored var lookUp: @Sendable (String) async -> HotlineServerNameService.Lookup
 
@@ -87,9 +104,11 @@ final class HostInternet {
     self.reachesOut = reachesOut
     if reachesOut {
       self.findAddress = { await HostInternet.publicAddress() }
+      self.askRouter = { await HotlineServerPortMapper.askAddress() }
       self.lookUp = { host in await HotlineServerNameService.lookUp(host) }
     } else {
       self.findAddress = { nil }
+      self.askRouter = { .unreachable(.noAnswer) }
       self.lookUp = { _ in .failed }
     }
   }
@@ -105,6 +124,11 @@ final class HostInternet {
     self.folder = folder
     self.listening = listening
 
+    // Nothing's asked of the router for a server that won't be on the internet.
+    if !settings.isOn {
+      self.ahead = nil
+      self.lookedAheadAt = nil
+    }
     let ports = isRunning && settings.isOn ? Self.ports(of: listening) : []
     if ports != self.mappedPorts || settings.forwardedByHand != self.mappedByHand {
       self.stopMapping()
@@ -409,7 +433,48 @@ final class HostInternet {
     }
   }
 
+  // MARK: - Before It's On
+
+  /// Finds, while the server's off, the address people on the internet would reach it at, for
+  /// Settings to show before it's turned on: the router's asked for its address alone, which
+  /// opens nothing, and Cloudflare, as when it's on, only when the router can't say. It's asked
+  /// again, as it can change, once a minute's gone by.
+  func lookAhead() async {
+    guard self.status == .off, !self.lookingAhead else {
+      return
+    }
+    if self.ahead != nil, let at = self.lookedAheadAt, ContinuousClock.now - at < .seconds(60) {
+      return
+    }
+    self.lookingAhead = true
+    defer { self.lookingAhead = false }
+
+    let ahead: Ahead
+    switch await self.askRouter() {
+    case .reachable(let address):
+      ahead = Ahead(address: address)
+    case .unreachable(.sharedAddress(let address)):
+      // No one outside can reach a shared address, so it isn't shown, as when the server's on.
+      ahead = Ahead(problem: .sharedAddress(address))
+    case .unreachable(let failure):
+      // The address is still worth knowing, to open the ports by hand. A router that doesn't say
+      // may still open them once it's asked to, but one behind another router won't.
+      ahead = Ahead(address: await self.findAddress(), problem: failure == .doubleNAT ? .doubleNAT : nil)
+    }
+    self.lookedAheadAt = .now
+    // The server may have come on meanwhile, and then its own answer's the one that counts.
+    if self.status == .off {
+      self.ahead = ahead
+    }
+  }
+
   // MARK: - Showing It
+
+  /// The address people on the internet reach the server at, or would, before it's on, as far as
+  /// it's known.
+  var expectedAddress: String? {
+    self.status == .off ? self.ahead?.address : self.address
+  }
 
   /// The address people on the internet reach it at, while the router's opened its ports, or
   /// that's been found another way.

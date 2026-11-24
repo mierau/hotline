@@ -72,6 +72,66 @@ struct ServerInternetTests {
     #expect(!HotlineServerPortMapper.isShared(172 << 24 | 32 << 16))
   }
 
+  @Test func theRoutersAddressAloneIsReadAsItsPortsAre() {
+    // Asked for its address alone, the router answers as it does for a port: for none, the 0th.
+    func asked(_ address: UInt32, error: Int = 0) -> HotlineServerPortMapper.Address? {
+      HotlineServerPortMapper.address(from: HotlineServerPortMapper.state(of: [0: Reply(error: Int32(error), address: address, externalPort: 0)], asked: [0]))
+    }
+    #expect(asked(Self.publicAddress) == .reachable("203.0.113.7"))
+    #expect(asked(100 << 24 | 72 << 16 | 1) == .unreachable(.sharedAddress("100.72.0.1")))
+    #expect(asked(0, error: kDNSServiceErr_DoubleNAT) == .unreachable(.doubleNAT))
+    #expect(asked(0, error: kDNSServiceErr_NATPortMappingUnsupported) == .unreachable(.unsupported))
+    // No address yet, as while the network comes up, is waited out.
+    #expect(asked(0) == nil)
+  }
+
+  @MainActor
+  @Test func yourAddressIsShownBeforeTheServersOn() async {
+    let asks = OSAllocatedUnfairLock(initialState: 0)
+    let internet = HostInternet(reachesOut: false)
+    internet.askRouter = {
+      asks.withLock { $0 += 1 }
+      return .reachable("203.0.113.9")
+    }
+    internet.findAddress = { "198.51.100.1" }
+    await internet.lookAhead()
+    #expect(internet.ahead == HostInternet.Ahead(address: "203.0.113.9"))
+    #expect(internet.expectedAddress == "203.0.113.9")
+    // Nothing's open, so it isn't where anyone connects yet.
+    #expect(internet.address == nil)
+    #expect(internet.host == nil)
+    // It's only asked again after a while.
+    await internet.lookAhead()
+    #expect(asks.withLock { $0 } == 1)
+
+    // A router that can't say leaves it to Cloudflare.
+    let quiet = HostInternet(reachesOut: false)
+    quiet.findAddress = { "198.51.100.1" }
+    await quiet.lookAhead()
+    #expect(quiet.ahead == HostInternet.Ahead(address: "198.51.100.1"))
+
+    // No one can reach a shared address, so it isn't shown, but why is.
+    let shared = HostInternet(reachesOut: false)
+    shared.askRouter = { .unreachable(.sharedAddress("100.72.0.1")) }
+    shared.findAddress = { "198.51.100.1" }
+    await shared.lookAhead()
+    #expect(shared.ahead == HostInternet.Ahead(problem: .sharedAddress("100.72.0.1")))
+    #expect(shared.expectedAddress == nil)
+
+    // Behind another router, it's shown, for forwarding the ports by hand, and why it won't open.
+    let behind = HostInternet(reachesOut: false)
+    behind.askRouter = { .unreachable(.doubleNAT) }
+    behind.findAddress = { "198.51.100.1" }
+    await behind.lookAhead()
+    #expect(behind.ahead == HostInternet.Ahead(address: "198.51.100.1", problem: .doubleNAT))
+
+    // Kept off the internet, nothing's kept of it.
+    let folder = HotlineServerFolder(url: FileManager.default.temporaryDirectory.appending(component: "Hotline Server Ahead \(UUID())"))
+    internet.update(server: nil, isRunning: false, listening: HotlineServerStatus(), settings: HotlineServerConfiguration.Internet(), folder: folder)
+    #expect(internet.ahead == nil)
+    #expect(internet.expectedAddress == nil)
+  }
+
   @Test func onlyThePortsItListensOnAreOpened() {
     var status = HotlineServerStatus()
     status.isRunning = true

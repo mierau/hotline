@@ -162,6 +162,91 @@ public final class HotlineServerPortMapper: Sendable {
     self.continuation.finish()
   }
 
+  // MARK: - Asking for the Address Alone
+
+  /// What the router says when it's asked only for its address on the internet.
+  public enum Address: Sendable, Equatable {
+    /// People on the internet would reach this Mac at this address, once its ports are open.
+    case reachable(String)
+    /// They couldn't, or the router couldn't say, for the reasons opening the ports fails.
+    case unreachable(Failure)
+  }
+
+  /// Asks the router this Mac's behind for its address on the internet, which opens nothing, as
+  /// Settings shows it before the server's on, waiting up to `time` for it to answer. The system
+  /// asks it as it does for ports, by PCP, NAT-PMP or UPnP.
+  public static func askAddress(within time: TimeInterval = 10) async -> Address {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Address, Never>) in
+      let queue = DispatchQueue(label: "Hotline Server Router Address", qos: .utility)
+      let asking = Asking(continuation)
+      let context = Unmanaged.passRetained(Context(port: 0) { _, reply in
+        if let address = Self.address(from: Self.state(of: [0: reply], asked: [0])) {
+          asking.finish(address, on: queue)
+        }
+      })
+      // Nothing for a protocol, the ports or how long they're kept asks for the address alone.
+      var reference: DNSServiceRef?
+      let error = DNSServiceNATPortMappingCreate(&reference, 0, 0, 0, 0, 0, 0, Self.answered, context.toOpaque())
+      guard error == DNSServiceErrorType(kDNSServiceErr_NoError), let reference else {
+        context.release()
+        let failed = Self.state(of: [0: Reply(error: error, address: 0, externalPort: 0)], asked: [0])
+        continuation.resume(returning: Self.address(from: failed) ?? .unreachable(.other(error)))
+        return
+      }
+      asking.request = Request(reference: reference, context: context)
+      DNSServiceSetDispatchQueue(reference, queue)
+      queue.asyncAfter(deadline: .now() + time) {
+        asking.finish(.unreachable(.noAnswer), on: queue)
+      }
+    }
+  }
+
+  /// What a state says of the router's address, as asking for it alone takes it, or nil while
+  /// there's no answer yet, as while the network comes up.
+  static func address(from state: State) -> Address? {
+    switch state {
+    case .opening:
+      nil
+    case .open(let address, _):
+      .reachable(address)
+    case .failed(let failure):
+      .unreachable(failure)
+    }
+  }
+
+  /// Asking the router for its address: who's waiting for it, and what to end once it's said.
+  /// It's only used on the queue the system answers on, but for its request, which is set
+  /// before the system can answer.
+  private final class Asking: @unchecked Sendable {
+    private var continuation: CheckedContinuation<Address, Never>?
+    var request: Request?
+
+    init(_ continuation: CheckedContinuation<Address, Never>) {
+      self.continuation = continuation
+    }
+
+    /// Says what came of it, the first time, and stops asking.
+    func finish(_ address: Address, on queue: DispatchQueue) {
+      guard let continuation = self.continuation else {
+        return
+      }
+      self.continuation = nil
+      continuation.resume(returning: address)
+      guard let request = self.request else {
+        return
+      }
+      self.request = nil
+      // Ended just after the system's call that said it, rather than in it, on the same queue,
+      // and only then is what it answered with let go of.
+      queue.async {
+        if let reference = request.reference {
+          DNSServiceRefDeallocate(reference)
+        }
+        request.context.release()
+      }
+    }
+  }
+
   /// What the system calls with what came of a port.
   private static let answered: DNSServiceNATPortMappingReply = { _, _, _, error, address, _, _, externalPort, _, context in
     guard let context else {

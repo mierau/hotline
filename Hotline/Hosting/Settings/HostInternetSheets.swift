@@ -8,10 +8,27 @@ struct HostInternetSummary: View {
   let host: ServerHost
 
   var body: some View {
+    self.summary
+      .task(id: HostLookAhead(host: self.host)) {
+        await HostLookAhead.ask(self.host)
+      }
+  }
+
+  @ViewBuilder
+  private var summary: some View {
     let internet = self.host.internet
     switch internet.status {
     case .off:
-      Text(self.host.configuration.internet.isOn ? "Opens when your server's on." : "Hotline asks your router to let them in.")
+      if !self.host.configuration.internet.isOn {
+        Text("Hotline asks your router to let them in.")
+      } else if let problem = internet.ahead?.problem {
+        Text(HostInternetText.summary(of: problem))
+          .foregroundStyle(.orange)
+      } else if let address = internet.ahead?.address {
+        Text("Opens at \(address) when your server's on.")
+      } else {
+        Text("Opens when your server's on.")
+      }
     case .opening:
       Text(self.host.configuration.internet.forwardedByHand ? "Finding your address…" : "Asking your router…")
     case .open(let address, _):
@@ -19,6 +36,26 @@ struct HostInternetSummary: View {
     case .failed(let failure, _):
       Text(HostInternetText.summary(of: failure))
         .foregroundStyle(.orange)
+    }
+  }
+}
+
+/// When Settings asks the router, ahead of the server being on, what address people on the internet
+/// would reach it at: whenever it's showing that, while the server's off and on the internet.
+struct HostLookAhead: Equatable {
+  var isOn: Bool
+  var isOff: Bool
+
+  @MainActor
+  init(host: ServerHost) {
+    self.isOn = host.configuration.internet.isOn
+    self.isOff = host.internet.status == .off
+  }
+
+  @MainActor
+  static func ask(_ host: ServerHost) async {
+    if host.configuration.internet.isOn, host.internet.status == .off {
+      await host.internet.lookAhead()
     }
   }
 }
@@ -89,7 +126,7 @@ struct HostInternetSheet: View {
       }
 
       Section {
-        if let address = self.host.internet.address {
+        if let address = self.host.internet.expectedAddress {
           LabeledContent("Your address", value: address)
         }
         if let local = HostInternet.localAddress {
@@ -108,6 +145,9 @@ struct HostInternetSheet: View {
     }
     .formStyle(.grouped)
     .frame(width: 480, height: 460)
+    .task(id: HostLookAhead(host: self.host)) {
+      await HostLookAhead.ask(self.host)
+    }
     .toolbar {
       ToolbarItem(placement: .confirmationAction) {
         Button("Done") {
@@ -115,6 +155,11 @@ struct HostInternetSheet: View {
         }
       }
     }
+  }
+
+  /// What the router said, before the server's on, would stop people reaching it once it is.
+  private var problemAhead: HotlineServerPortMapper.Failure? {
+    self.host.configuration.internet.isOn && self.host.internet.status == .off ? self.host.internet.ahead?.problem : nil
   }
 
   private var byHand: Bool {
@@ -138,7 +183,10 @@ struct HostInternetSheet: View {
   }
 
   private var symbol: String {
-    switch self.host.internet.status {
+    if self.problemAhead != nil {
+      return "exclamationmark.triangle.fill"
+    }
+    return switch self.host.internet.status {
     case .open:
       self.byHand ? "globe" : "checkmark.circle.fill"
     case .failed:
@@ -149,7 +197,10 @@ struct HostInternetSheet: View {
   }
 
   private var tint: Color {
-    switch self.host.internet.status {
+    if self.problemAhead != nil {
+      return .orange
+    }
+    return switch self.host.internet.status {
     case .open:
       self.byHand ? .secondary : .green
     case .failed:
@@ -160,7 +211,10 @@ struct HostInternetSheet: View {
   }
 
   private var headline: String {
-    switch self.host.internet.status {
+    if let problem = self.problemAhead {
+      return HostInternetText.summary(of: problem)
+    }
+    return switch self.host.internet.status {
     case .off:
       self.host.configuration.internet.isOn ? "Opens when your server's on" : "Only your network can connect"
     case .opening:
@@ -175,6 +229,9 @@ struct HostInternetSheet: View {
 
   /// A word more under the headline, only where it says what to do, or what's done for you.
   private var explanation: String? {
+    if let problem = self.problemAhead {
+      return HostInternetText.help(for: problem)
+    }
     switch self.host.internet.status {
     case .off:
       if self.byHand {
@@ -327,7 +384,10 @@ struct HostNameSheet: View {
       }
     }
     // Looked up as it's typed, once typing pauses.
-    .task(id: LookupKey(domain: self.typedDomain, attempt: self.lookups)) {
+    .task(id: HostLookAhead(host: self.host)) {
+      await HostLookAhead.ask(self.host)
+    }
+    .task(id: LookupKey(domain: self.typedDomain, attempt: self.lookups, address: self.host.internet.expectedAddress)) {
       guard let domain = self.typedDomain else {
         self.lookup = nil
         return
@@ -345,7 +405,7 @@ struct HostNameSheet: View {
       guard !Task.isCancelled else {
         return
       }
-      self.lookup = (domain, HostInternet.check(found, address: self.host.internet.address, local: HostInternet.localAddresses))
+      self.lookup = (domain, HostInternet.check(found, address: self.host.internet.expectedAddress, local: HostInternet.localAddresses))
     }
     .toolbar {
       ToolbarItem(placement: .cancellationAction) {
@@ -365,6 +425,8 @@ struct HostNameSheet: View {
   private struct LookupKey: Equatable {
     var domain: HotlineServerConfiguration.Domain?
     var attempt: Int
+    /// The address it's checked against, which may only be found after it's typed.
+    var address: String?
   }
 
   // MARK: DuckDNS
@@ -466,7 +528,7 @@ struct HostNameSheet: View {
           Self.note("Most DNS hosts only allow this on a subdomain, like hotline.\(domain.host).")
         }
       } else {
-        HostDNSRecord(type: "A", name: domain?.host, value: self.host.internet.address, unknownValue: "Your address, once your server's on")
+        HostDNSRecord(type: "A", name: domain?.host, value: self.host.internet.expectedAddress, unknownValue: "Your address, once your server's on")
       }
     }
   }
