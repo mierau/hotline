@@ -289,17 +289,28 @@ struct ServerInternetTests {
     #expect(pointsHere == true)
     #expect(host.link == "hotlines://hotline.example.com:\(secure)")
     #expect(host.linkForOlderApps == "hotline://hotline.example.com:\(port)")
+    #expect(host.internetAddress == "hotline.example.com")
 
     // At a new address it doesn't point at yet, as with an A record, links have the address.
     host.internet.handle(.open(address: "198.51.100.4", ports: open))
     let elsewhere = await eventually { @MainActor in host.internet.domainStatus == .checked(.pointsElsewhere(["203.0.113.7"])) ? true : nil }
     #expect(elsewhere == true)
     #expect(host.link == "hotlines://198.51.100.4:\(secure)")
+    #expect(host.internetAddress == "198.51.100.4")
 
     // Not used, it isn't checked.
     host.update { $0.internet.usesName = false }
     #expect(host.internet.domainStatus == .off)
     #expect(host.link == "hotlines://198.51.100.4:\(secure)")
+
+    // Used again while the server's on, it's checked again, and in links once it points here.
+    records.set("hotline.example.com", .found(["198.51.100.4"]))
+    host.update { $0.internet.usesName = true }
+    let pointsHereAgain = await eventually { @MainActor in host.internet.domainStatus == .checked(.pointsHere) ? true : nil }
+    #expect(pointsHereAgain == true)
+    #expect(host.isRunning)
+    #expect(host.link == "hotlines://hotline.example.com:\(secure)")
+    #expect(host.internetAddress == "hotline.example.com")
   }
 
   @MainActor

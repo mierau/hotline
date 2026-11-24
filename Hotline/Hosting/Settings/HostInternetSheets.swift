@@ -3,7 +3,23 @@ import SwiftUI
 
 // MARK: - Summaries
 
-/// How letting people on the internet connect is going, under its switch.
+/// The address people on the internet reach the server at, or will, as its row's title, which can
+/// be selected to copy: its domain, once that points here, or its address, or, until there is one,
+/// what the row's about.
+struct HostInternetAddress: View {
+  let host: ServerHost
+
+  var body: some View {
+    if let address = self.host.internetAddress {
+      Text(address)
+        .textSelection(.enabled)
+    } else {
+      Text("Internet address")
+    }
+  }
+}
+
+/// How letting people on the internet connect is going, under its address.
 struct HostInternetSummary: View {
   let host: ServerHost
 
@@ -24,15 +40,15 @@ struct HostInternetSummary: View {
       } else if let problem = internet.ahead?.problem {
         Text(HostInternetText.summary(of: problem))
           .foregroundStyle(.orange)
-      } else if let address = internet.ahead?.address {
-        Text("Opens at \(address) when your server's on.")
+      } else if internet.ahead?.address != nil {
+        Text("Your server will be accessible on the internet at this address once started.")
       } else {
-        Text("Opens when your server's on.")
+        Text("Your server will be accessible on the internet once started.")
       }
     case .opening:
       Text(self.host.configuration.internet.forwardedByHand ? "Finding your address…" : "Asking your router…")
-    case .open(let address, _):
-      Text("Open at \(internet.host ?? address)")
+    case .open:
+      Text("Your server is accessible on the internet at this address.")
     case .failed(let failure, _):
       Text(HostInternetText.summary(of: failure))
         .foregroundStyle(.orange)
@@ -285,12 +301,12 @@ enum HostInternetText {
     }
   }
 
-  /// The ports to open, as "TCP 5600 and 5601, and 5500 and 5501 for older apps".
+  /// The ports to open, as "TCP 5600 and 5601, and 5500 and 5501 for classic Hotline".
   static func ports(for configuration: HotlineServerConfiguration) -> String {
     let secure = configuration.encryption.port
     var text = "TCP \(secure) and \(secure &+ 1)"
     if configuration.allowsOlderApps {
-      text += ", and \(configuration.port) and \(configuration.port &+ 1) for older apps"
+      text += ", and \(configuration.port) and \(configuration.port &+ 1) for classic Hotline"
     }
     return text
   }

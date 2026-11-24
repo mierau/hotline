@@ -396,6 +396,26 @@ final class ServerHost {
     (SCDynamicStoreCopyLocalHostName(nil) as String?).map { "\($0).local" }
   }
 
+  /// Where people on this network reach it: this Mac's name there, or its address, when it has no
+  /// name.
+  var networkAddress: String? {
+    self.hostName ?? HostInternet.localAddress
+  }
+
+  /// Whether people connect to it securely, as the lock on its globe says: while it's on, whether
+  /// it's taking secure connections, and before then, as it always will unless its certificate
+  /// can't be had.
+  var takesSecureConnections: Bool {
+    !self.isRunning || self.status.encryptedPort != nil
+  }
+
+  /// Where people on the internet reach it: its domain, once that points here, or its address,
+  /// while the router lets them through, or the address it will have, before then, as far as it's
+  /// known.
+  var internetAddress: String? {
+    self.internet.host ?? self.internet.expectedAddress
+  }
+
   /// The link people connect with, while it's running: from anywhere, by its name or address,
   /// while the router lets them through, or on this network. It's a secure one, while it takes
   /// secure connections, which Hotline then always connects with securely, whatever port it's on.

@@ -6,23 +6,22 @@ import SwiftUI
 enum HostSettingsPage: Hashable {
   case audience
   case appearance
-  case onThisMac
   case advanced
 }
 
-/// Who can join, as one choice, as AirDrop has it: people on this network, anyone you give the link
-/// to, wherever they are, or everyone, from trackers' lists of servers.
+/// Who can join, as one choice, as AirDrop has it: people on this network, your community, who
+/// reach it from wherever they are with its address, or everyone, from trackers' lists of servers.
 enum HostReach: Hashable, CaseIterable {
   case network
-  case link
+  case community
   case everyone
 
   var name: String {
     switch self {
     case .network:
-      "People on your network"
-    case .link:
-      "Anyone with your link"
+      "Just Your Network"
+    case .community:
+      "Just Your Community"
     case .everyone:
       "Everyone"
     }
@@ -30,15 +29,15 @@ enum HostReach: Hashable, CaseIterable {
 }
 
 extension HotlineServerConfiguration {
-  /// Who can join: anyone with the link once the internet's let in, and everyone once it's listed
-  /// on trackers too. Showing it to nearby Macs with Bonjour is set apart, in Advanced, and on for
-  /// all three.
+  /// Who can join: your community, from anywhere, once the internet's let in, and everyone once
+  /// it's listed on trackers too. Showing it to nearby Macs with Bonjour is a switch of its own,
+  /// under these, for all three.
   var hostReach: HostReach {
     get {
       if self.listsOnTrackers {
         return .everyone
       }
-      return self.internet.isOn ? .link : .network
+      return self.internet.isOn ? .community : .network
     }
     set {
       self.internet.isOn = newValue != .network
@@ -62,19 +61,31 @@ struct HostAudiencePage: View {
   /// Whether trackers are being chosen for everyone to find it, which they can if any are.
   @State private var turningOnTrackers = false
 
+  /// What the network address above it is: where people on this network will reach it, or do.
+  private var networkAddressText: String {
+    guard self.host.networkAddress != nil else {
+      return "Connect this Mac to a network to share your server on it."
+    }
+    return self.host.isRunning
+      ? "Your server is accessible on your network at this address."
+      : "Your server will be accessible on your network at this address once started."
+  }
+
   var body: some View {
     let reach = self.host.configuration.hostReach
     Form {
-      Section {
-        // Not shown on the network, it's found by its link there too.
-        let nearby = self.host.configuration.advertisesOnNetwork ? "Macs nearby find it in Hotline." : "Macs nearby join with your link."
-        HostReachChoice(symbol: "wifi", color: .teal, reach: .network, caption: nearby, isChosen: reach == .network) {
+      Section("Who can reach your server") {
+        HostReachChoice(symbol: "house.fill", color: .orange, reach: .network, caption: "Only people on your local network can connect. Great for home or office servers.", isChosen: reach == .network) {
           self.choose(.network)
         }
-        HostReachChoice(symbol: "link", color: .blue, reach: .link, caption: "Friends anywhere join with your link.", isChosen: reach == .link) {
-          self.choose(.link)
+        // Unlisted isn't private: anyone with the address can come in, unless guests can't.
+        let community = self.host.configuration.allowsGuests
+          ? "Anyone with your server's address can join. Great for friends and communities."
+          : "Only people with an account can join. Great for private communities."
+        HostReachChoice(symbol: "person.3.fill", symbolSize: 12, color: .blue, reach: .community, caption: community, isChosen: reach == .community) {
+          self.choose(.community)
         }
-        HostReachChoice(symbol: "globe", color: .green, reach: .everyone, caption: "Listed on trackers, for anyone to find.", isChosen: reach == .everyone) {
+        HostReachChoice(symbol: "globe.americas.fill", symbolSize: 18, color: .green, reach: .everyone, caption: "Listed on Hotline trackers for anyone to find. Great for public communities.", isChosen: reach == .everyone) {
           self.choose(.everyone)
         }
       }
@@ -82,17 +93,46 @@ struct HostAudiencePage: View {
       if reach != .network {
         Section {
           LabeledContent {
-            HostInfoButton(help: "Internet Details") {
-              self.showingInternet = true
+            HStack {
+              if let address = self.host.internetAddress {
+                HostCopyButton(text: address, help: "Copy Address")
+              }
+              HostInfoButton(help: "Internet Details") {
+                self.showingInternet = true
+              }
             }
           } label: {
-            Text("Internet")
+            Label {
+              HostInternetAddress(host: self.host)
+            } icon: {
+              HostServerGlobe(host: self.host)
+            }
             HostInternetSummary(host: self.host)
           }
           HostSwitchRow(title: "Domain name", isOn: self.usesName, help: "Choose a Domain Name") {
             self.choosingName = true
           } subtitle: {
             HostNameSummary(host: self.host)
+          }
+        }
+      } else {
+        Section {
+          LabeledContent {
+            if let address = self.host.networkAddress {
+              HostCopyButton(text: address, help: "Copy Address")
+            }
+          } label: {
+            Label {
+              if let address = self.host.networkAddress {
+                Text(address)
+                  .textSelection(.enabled)
+              } else {
+                Text("Network address")
+              }
+            } icon: {
+              HostServerGlobe(host: self.host)
+            }
+            Text(self.networkAddressText)
           }
         }
       }
@@ -112,8 +152,8 @@ struct HostAudiencePage: View {
 
       Section {
         Toggle(isOn: self.host.binding(\.advertisesOnNetwork)) {
-          Text("Show on local network")
-          Text("Nearby Macs find it with Bonjour.")
+          Text("Make discoverable")
+          Text("Allow people on your network to find your server via Bonjour.")
         }
         Toggle(isOn: self.host.binding(\.allowsGuests)) {
           Text("Allow guests")
@@ -181,9 +221,24 @@ struct HostAudiencePage: View {
   }
 }
 
-/// One choice of who can join, with its icon, what it means, and a check while it's chosen.
+/// Your server's globe, as people see it in their Servers list beside its name: Hotline's own, with
+/// the lock while it takes secure connections.
+private struct HostServerGlobe: View {
+  let host: ServerHost
+
+  var body: some View {
+    ServerIcon(isSecure: self.host.takesSecureConnections)
+      .frame(width: 16, height: 16)
+  }
+}
+
+/// One choice of who can join, with its icon, what it means, and a check in the icon's color while
+/// it's chosen.
 private struct HostReachChoice: View {
   let symbol: String
+  /// How big its symbol's drawn: smaller for a wide one, and bigger for a round one, which looks
+  /// smaller than a square one as wide, so each looks as big in its circle as the others.
+  var symbolSize: CGFloat = 15
   let color: Color
   let reach: HostReach
   let caption: String
@@ -194,7 +249,7 @@ private struct HostReachChoice: View {
     Button(action: self.choose) {
       HStack(spacing: 12) {
         Image(systemName: self.symbol)
-          .font(.system(size: 15, weight: .semibold))
+          .font(.system(size: self.symbolSize, weight: .semibold))
           .foregroundStyle(.white)
           .frame(width: 32, height: 32)
           .background(Circle().fill(self.color.gradient))
@@ -208,7 +263,8 @@ private struct HostReachChoice: View {
         Spacer(minLength: 0)
         Image(systemName: self.isChosen ? "checkmark.circle.fill" : "circle")
           .font(.title3)
-          .foregroundStyle(self.isChosen ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
+          // In the color of its icon, which ties the check to the choice it's for.
+          .foregroundStyle(self.isChosen ? AnyShapeStyle(self.color.gradient) : AnyShapeStyle(.tertiary))
           .accessibilityHidden(true)
       }
       .padding(.vertical, 3)
@@ -475,39 +531,11 @@ enum HostBannerInterval {
   }
 }
 
-// MARK: - On This Mac
-
-/// How your server fits in on this Mac: keeping it awake, and being in the menu bar. Opening at
-/// login is Hotline's own, in General.
-struct HostOnThisMacPage: View {
-  let host: ServerHost
-
-  var body: some View {
-    Form {
-      Section {
-        Toggle("Keep this Mac awake while it's on", isOn: Binding {
-          self.host.keepsMacAwake
-        } set: { keeps in
-          self.host.keepMacAwake(keeps)
-        })
-        Toggle("Show in menu bar", isOn: Binding {
-          self.host.showsMenuBarItem
-        } set: { shows in
-          self.host.showMenuBarItem(shows)
-        })
-      } footer: {
-        HostFootnote("Your server comes back on with Hotline, if it was on when Hotline quit. To open Hotline at login, turn that on in General.")
-      }
-    }
-    .formStyle(.grouped)
-    .navigationTitle("On This Mac")
-  }
-}
-
 // MARK: - Advanced
 
-/// What's set once and left alone: older apps, the ports, how long activity's kept, the server's
-/// certificate, and backing it up, to keep a copy, or to move it to another Mac.
+/// What's set once and left alone: how people connect (classic Hotline, the server's certificate and
+/// the ports), how long activity's kept, and backing it up, to keep a copy, or to move it to another
+/// Mac.
 struct HostAdvancedPage: View {
   let host: ServerHost
 
@@ -516,10 +544,12 @@ struct HostAdvancedPage: View {
 
   var body: some View {
     Form {
+      // How people connect: classic Hotline without encryption, and everyone else securely, which
+      // the certificate's for.
       Section {
         Toggle(isOn: self.host.binding(\.allowsOlderApps)) {
-          Text("Allow older Hotline apps")
-          Text(self.host.canChangeListening ? "They can't connect securely." : "Turn off your server to change this.")
+          Text("Allow classic Hotline users")
+          Text(self.host.canChangeListening ? "Classic Hotline connections are not secure and all chat, news, and files are sent to them in plain text." : "Turn off your server to change this.")
         }
         .disabled(!self.host.canChangeListening)
         LabeledContent {
@@ -585,7 +615,7 @@ struct HostAdvancedPage: View {
           }
         } label: {
           Text("Server folder")
-          Text("Time Machine backs it up with your Mac.")
+          Text("Its settings, accounts, banners and activity.")
         }
         LabeledContent {
           HStack {

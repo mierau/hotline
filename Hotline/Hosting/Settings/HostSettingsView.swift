@@ -5,7 +5,8 @@ import SwiftUI
 /// with one big button to turn it on or off, and while it's on, who's here and the link to bring
 /// more. The first time, before it's ever been on, that's a welcome instead. Under it are the parts
 /// of setting it up, a row each, saying how they're set, which open as pages of their own, as
-/// System Settings' do. They're there whether it's on or off, so anything can be set up first.
+/// System Settings' do. They're there whether it's on or off, so anything can be set up first. Last
+/// are this Mac's own switches for it: staying awake, and the menu bar.
 struct HostSettingsView: View {
   /// Your server, or another, as a test has it.
   let host: ServerHost
@@ -27,8 +28,6 @@ struct HostSettingsView: View {
             HostAudiencePage(host: self.host)
           case .appearance:
             HostAppearancePage(host: self.host)
-          case .onThisMac:
-            HostOnThisMacPage(host: self.host)
           case .advanced:
             HostAdvancedPage(host: self.host)
           }
@@ -37,7 +36,7 @@ struct HostSettingsView: View {
   }
 }
 
-/// Your server, then a row for each part of setting it up.
+/// Your server, then a row for each part of setting it up, then how it fits in on this Mac.
 private struct HostSettingsHome: View {
   let host: ServerHost
 
@@ -52,7 +51,7 @@ private struct HostSettingsHome: View {
           HostSetupRow(symbol: "person.2.fill", color: .blue, title: "Audience", summary: self.audienceSummary, warns: self.internetProblem != nil)
         }
         NavigationLink(value: HostSettingsPage.appearance) {
-          HostSetupRow(symbol: "photo.fill", color: .orange, title: "Appearance", summary: self.appearanceSummary)
+          HostSetupRow(symbol: "photo.fill", color: .orange, title: "Appearance", summary: "Change the look of your server")
         }
         // The same accounts window as for other servers, so a sheet, not a page.
         Button {
@@ -61,12 +60,25 @@ private struct HostSettingsHome: View {
           HostSetupRow(symbol: "person.crop.circle.fill", color: .purple, title: "Accounts", summary: self.accountsSummary, showsChevron: true)
         }
         .buttonStyle(.plain)
-        NavigationLink(value: HostSettingsPage.onThisMac) {
-          HostSetupRow(symbol: "laptopcomputer", color: .gray, title: "On This Mac", summary: self.onThisMacSummary)
-        }
         NavigationLink(value: HostSettingsPage.advanced) {
-          HostSetupRow(symbol: "gearshape.fill", color: .gray, title: "Advanced", summary: "Older apps, ports, activity and backups")
+          HostSetupRow(symbol: "gearshape.fill", color: .gray, title: "Advanced", summary: "Backup, ports, classic users and activity")
         }
+      }
+
+      // This Mac's preferences, not the server's, so they aren't in its folder or its export.
+      Section {
+        Toggle("Keep this Mac awake while it's on", isOn: Binding {
+          self.host.keepsMacAwake
+        } set: { keeps in
+          self.host.keepMacAwake(keeps)
+        })
+        Toggle("Show in menu bar", isOn: Binding {
+          self.host.showsMenuBarItem
+        } set: { shows in
+          self.host.showMenuBarItem(shows)
+        })
+      } footer: {
+        HostFootnote("Your server comes back on with Hotline, if it was on when Hotline quit. To open Hotline at login, turn that on in General.")
       }
     }
     .formStyle(.grouped)
@@ -97,21 +109,18 @@ private struct HostSettingsHome: View {
     return self.host.configuration.hostReach.name
   }
 
-  private var appearanceSummary: String {
-    let description = self.host.configuration.description.trimmingCharacters(in: .whitespacesAndNewlines)
-    return description.isEmpty ? "Add a description, banner and agreement" : description
-  }
-
+  /// How many accounts there are, once they've been counted, and whether guests can come in.
   private var accountsSummary: String {
-    let guests = self.host.configuration.allowsGuests ? "guests welcome" : "no guests"
+    let guests = self.host.configuration.allowsGuests ? "guests enabled" : "guests disabled"
     guard let count = self.host.accountCount else {
       return HostActivityText.capitalized(guests)
     }
-    return (count == 1 ? "1 account" : "\(count) accounts") + " · " + guests
-  }
-
-  private var onThisMacSummary: String {
-    (self.host.keepsMacAwake ? "Stays awake" : "Can sleep") + " · " + (self.host.showsMenuBarItem ? "in menu bar" : "not in menu bar")
+    let accounts = switch count {
+    case 0: "No accounts"
+    case 1: "1 account"
+    default: "\(count) accounts"
+    }
+    return accounts + ", " + guests
   }
 }
 
@@ -205,18 +214,10 @@ private struct HostServerCard: View {
   var body: some View {
     VStack(spacing: 14) {
       HostHeroPicture(host: self.host, isOn: self.host.state != .stopped)
-      VStack(spacing: 4) {
-        Text(self.host.configuration.name)
-          .font(.title2.weight(.semibold))
-          .multilineTextAlignment(.center)
-        let description = self.host.configuration.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !description.isEmpty {
-          Text(description)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
+      // Its name alone, as its description is in the Appearance row below.
+      Text(self.host.configuration.name)
+        .font(.title2.weight(.semibold))
+        .multilineTextAlignment(.center)
       HostPowerButton(host: self.host)
       HostStatusLine(host: self.host)
       if self.host.isRunning, !self.host.people.isEmpty {
@@ -516,11 +517,7 @@ private struct HostInviteRow: View {
 
   var body: some View {
     VStack(spacing: 10) {
-      Text(self.link)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .truncationMode(.middle)
-        .textSelection(.enabled)
+      HostLinkButton(link: self.link, others: self.otherLinks)
       if let note = self.note {
         Text(note)
           .font(.callout)
@@ -537,7 +534,6 @@ private struct HostInviteRow: View {
           .buttonStyle(.borderedProminent)
           .help("Send your link with Messages, Mail or AirDrop")
         }
-        self.copyButton
         Button("Connect") {
           Task {
             if let server = await self.host.adminServer() {
@@ -554,35 +550,17 @@ private struct HostInviteRow: View {
     .padding(.vertical, 6)
   }
 
-  /// Copying the link, with the others in its menu: the one for this network, while the link's for
-  /// anywhere, and the one older apps open.
-  @ViewBuilder
-  private var copyButton: some View {
-    let local = self.host.linksFromAnywhere ? self.host.localLink : nil
-    let older = self.host.linkForOlderApps
-    if local != nil || older != nil {
-      Menu {
-        if let local {
-          Button("Copy Link for This Network") {
-            ServerHost.copy(local)
-          }
-        }
-        if let older {
-          Button("Copy Link for Older Apps") {
-            ServerHost.copy(older)
-          }
-        }
-      } label: {
-        Text("Copy Link")
-      } primaryAction: {
-        ServerHost.copy(self.link)
-      }
-      .help("Copy the link people connect with")
-    } else {
-      Button("Copy Link") {
-        ServerHost.copy(self.link)
-      }
+  /// The other links there are, for the link's menu: the one for this network, while the link's
+  /// for anywhere, and the one older apps open.
+  private var otherLinks: [(title: String, link: String)] {
+    var links: [(title: String, link: String)] = []
+    if self.host.linksFromAnywhere, let local = self.host.localLink {
+      links.append(("Copy Link for This Network", local))
     }
+    if let older = self.host.linkForOlderApps {
+      links.append(("Copy Link for Classic Hotline", older))
+    }
+    return links
   }
 
   /// Said when people anywhere are wanted, but the router hasn't let them in, so the link's only
@@ -592,6 +570,48 @@ private struct HostInviteRow: View {
       return nil
     }
     return "For now, this link only works on your network."
+  }
+}
+
+/// The link people connect with, which copies it when it's clicked, as the icon beside it says, and
+/// says so with a checkmark. The other links it has are in its menu.
+private struct HostLinkButton: View {
+  let link: String
+  let others: [(title: String, link: String)]
+
+  @Environment(\.hostDrawsGlass) private var drawsGlass
+  /// When it was last copied, which the checkmark is shown for a moment from.
+  @State private var copiedAt: Date?
+
+  var body: some View {
+    Button(action: self.copy) {
+      HStack(spacing: 8) {
+        Text(self.link)
+          .lineLimit(1)
+          .truncationMode(.middle)
+        HostCopyIcon(copied: self.copiedAt != nil, resting: .secondary)
+      }
+    }
+    .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
+    .help("Copy Link")
+    .accessibilityLabel("Copy link, \(self.link)")
+    .contextMenu {
+      Button("Copy Link", action: self.copy)
+      ForEach(self.others, id: \.title) { other in
+        Button(other.title) {
+          ServerHost.copy(other.link)
+        }
+      }
+    }
+    .modifier(HostCopiedMoment(copiedAt: self.$copiedAt))
+  }
+
+  private func copy() {
+    ServerHost.copy(self.link)
+    AccessibilityNotification.Announcement("Link copied").post()
+    withAnimation {
+      self.copiedAt = .now
+    }
   }
 }
 
@@ -725,6 +745,68 @@ struct HostInfoButton: View {
     .buttonStyle(.borderless)
     .help(self.help)
     .accessibilityLabel(self.help)
+  }
+}
+
+/// Copies `text`, as its icon says, at a row's trailing edge, as an ⓘ is, and says so with a
+/// checkmark for a moment, as the link does.
+struct HostCopyButton: View {
+  let text: String
+  /// What it copies, as its tooltip says.
+  let help: String
+
+  /// When it was last copied, which the checkmark is shown for a moment from.
+  @State private var copiedAt: Date?
+
+  var body: some View {
+    Button {
+      ServerHost.copy(self.text)
+      AccessibilityNotification.Announcement("Copied").post()
+      withAnimation {
+        self.copiedAt = .now
+      }
+    } label: {
+      HostCopyIcon(copied: self.copiedAt != nil)
+    }
+    .buttonStyle(.borderless)
+    .help(self.help)
+    .accessibilityLabel(self.help)
+    .modifier(HostCopiedMoment(copiedAt: self.$copiedAt))
+  }
+}
+
+/// The copy icon, which is a green checkmark while something's just been copied, and otherwise in
+/// `resting`, the color of whatever it's on, unless that's said.
+private struct HostCopyIcon: View {
+  let copied: Bool
+  var resting: HierarchicalShapeStyle = .primary
+
+  var body: some View {
+    Image(systemName: self.copied ? "checkmark" : "doc.on.doc")
+      .foregroundStyle(self.copied ? AnyShapeStyle(.green) : AnyShapeStyle(self.resting))
+      .contentTransition(.symbolEffect(.replace))
+  }
+}
+
+/// Clears when something was copied a moment after it was, which its checkmark is shown for.
+/// Each copy starts the moment again, as it cancels the one before.
+private struct HostCopiedMoment: ViewModifier {
+  @Binding var copiedAt: Date?
+
+  func body(content: Content) -> some View {
+    content.task(id: self.copiedAt) {
+      guard self.copiedAt != nil else {
+        return
+      }
+      do {
+        try await Task.sleep(for: .seconds(1.5))
+      } catch {
+        return
+      }
+      withAnimation {
+        self.copiedAt = nil
+      }
+    }
   }
 }
 
