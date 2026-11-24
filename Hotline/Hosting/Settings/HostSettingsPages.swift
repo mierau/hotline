@@ -347,9 +347,21 @@ struct HostAppearancePage: View {
         }
       }
       Section {
-        HostSwitchRow(title: "Agreement", isOn: self.showsAgreement, help: "Edit the Agreement", symbol: "square.and.pencil") {
-          self.editingAgreement = true
-        } subtitle: {
+        // Edited while it's on. Turning it on with none written opens the editor too.
+        LabeledContent {
+          HStack(spacing: 10) {
+            if configuration.showsAgreement {
+              Button("Edit…") {
+                self.editingAgreement = true
+              }
+              .help("Edit the Agreement")
+            }
+            Toggle("Agreement", isOn: self.showsAgreement)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+        } label: {
+          Text("Agreement")
           // An agreement's first line kept to one, and what it's for, when there isn't one, whole.
           Text(self.agreementSummary)
             .lineLimit(self.hasAgreement ? 1 : nil)
