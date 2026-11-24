@@ -5,10 +5,10 @@ extension HotlineServer {
   // MARK: - Who's Here
 
   func listUsers(_ request: HotlineTransaction, from id: Int) {
-    let users = self.activeSessions().map(\.user)
+    let users = self.activeSessions()
     self.reply(to: request, in: id) { reply, encoding in
       for user in users {
-        reply.setFieldData(type: .userNameWithInfo, val: Data(user.encoded(textEncoding: encoding)))
+        reply.setFieldData(type: .userNameWithInfo, val: user.record(for: encoding))
       }
     }
   }
@@ -41,11 +41,11 @@ extension HotlineServer {
       lines.append("Idle")
     }
     if let response = target.automaticResponse, target.options.contains(.automaticResponse), !response.isEmpty {
-      lines.append("Away: \(response)")
+      lines.append("Away: \(response.text)")
     }
     let text = lines.joined(separator: "\r")
     self.reply(to: request, in: id) { reply, encoding in
-      reply.setFieldText(type: .userName, val: target.name, encoding: encoding)
+      reply.setFieldData(type: .userName, val: Data(target.spokenName.bytes(for: encoding)))
       reply.setFieldText(type: .data, val: HotlineServerText.lineBreaks(text, for: encoding), encoding: encoding)
     }
   }
@@ -56,9 +56,9 @@ extension HotlineServer {
       return
     }
     let before = (session.name, session.iconID, session.flags)
-    if session.access.contains(.canUseAnyName),
-       let name = HotlineServerText.read(request.getField(type: .userName), limit: 1_024).map({ HotlineServerText.name($0) }), !name.isEmpty {
-      session.name = name
+    if session.access.contains(.canUseAnyName), let given = self.givenName(request.getField(type: .userName), from: id) {
+      session.name = given.name
+      session.sentName = given.sent
     }
     if let icon = request.getField(type: .userIconID)?.getUInt16() {
       session.iconID = icon
@@ -67,7 +67,7 @@ extension HotlineServer {
       session.options = HotlineUserOptions(rawValue: UInt16(truncatingIfNeeded: options))
     }
     if let response = request.getField(type: .automaticResponse) {
-      session.automaticResponse = HotlineServerText.read(response, limit: HotlineServerText.responseLimit.bytes * 2).map(Self.automaticResponse)
+      session.automaticResponse = self.said(response, limit: HotlineServerText.responseLimit.bytes * 2, from: id).map(Self.automaticResponse)
     }
     self.sessions[id] = session
     if before.0 != session.name, session.stage == .active {
@@ -80,9 +80,9 @@ extension HotlineServer {
 
   /// An automatic response as it's kept: tidied, and not too long, as it goes to everyone who
   /// sends a message.
-  static func automaticResponse(_ text: String) -> String {
+  static func automaticResponse(_ said: HotlineServerText.Said) -> HotlineServerText.Said {
     let limit = HotlineServerText.responseLimit
-    return HotlineServerText.fitting(HotlineServerText.text(text, limit: limit.bytes * 2), characters: limit.characters, bytes: limit.bytes)
+    return HotlineServerText.fitting(HotlineServerText.text(said, limit: limit.bytes * 2), characters: limit.characters, bytes: limit.bytes)
   }
 
   // MARK: - Messages
@@ -114,16 +114,16 @@ extension HotlineServer {
       self.noteSlowedDown(session)
       return
     }
-    let text = HotlineServerText.text(HotlineServerText.read(request.getField(type: .data), limit: limit) ?? "", limit: limit)
-    let quoting = HotlineServerText.read(request.getField(type: .quotingMessage), limit: limit).map { HotlineServerText.text($0, limit: limit) }
+    let text = HotlineServerText.text(self.said(request.getField(type: .data), limit: limit, from: id) ?? HotlineServerText.Said(""), limit: limit)
+    let quoting = self.said(request.getField(type: .quotingMessage), limit: limit, from: id).map { HotlineServerText.text($0, limit: limit) }
 
     var message = self.newTransaction(.serverMessage)
     message.setFieldUInt16(type: .userID, val: session.userID)
-    message.setFieldText(type: .userName, val: session.name, encoding: target.textEncoding)
-    message.setFieldText(type: .data, val: HotlineServerText.lineBreaks(text, for: target.textEncoding), encoding: target.textEncoding)
+    message.setFieldData(type: .userName, val: Data(session.spokenName.bytes(for: target.textEncoding)))
+    message.setFieldData(type: .data, val: Data(text.bytes(for: target.textEncoding)))
     message.setFieldUInt16(type: .options, val: 1)
     if let quoting, !quoting.isEmpty {
-      message.setFieldText(type: .quotingMessage, val: HotlineServerText.lineBreaks(quoting, for: target.textEncoding), encoding: target.textEncoding)
+      message.setFieldData(type: .quotingMessage, val: Data(quoting.bytes(for: target.textEncoding)))
     }
     self.send(message, to: target)
     self.reply(to: request, in: id)
@@ -138,8 +138,8 @@ extension HotlineServer {
     if target.options.contains(.automaticResponse), let response = target.automaticResponse, !response.isEmpty {
       var away = self.newTransaction(.serverMessage)
       away.setFieldUInt16(type: .userID, val: target.userID)
-      away.setFieldText(type: .userName, val: target.name, encoding: session.textEncoding)
-      away.setFieldText(type: .data, val: HotlineServerText.lineBreaks(response, for: session.textEncoding), encoding: session.textEncoding)
+      away.setFieldData(type: .userName, val: Data(target.spokenName.bytes(for: session.textEncoding)))
+      away.setFieldData(type: .data, val: Data(response.bytes(for: session.textEncoding)))
       away.setFieldUInt16(type: .options, val: 4)
       self.send(away, to: session)
     }
@@ -165,15 +165,15 @@ extension HotlineServer {
       self.noteSlowedDown(session)
       return
     }
-    let text = HotlineServerText.text(HotlineServerText.read(request.getField(type: .data), limit: limit) ?? "", limit: limit)
-    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    let text = HotlineServerText.text(self.said(request.getField(type: .data), limit: limit, from: id) ?? HotlineServerText.Said(""), limit: limit)
+    guard !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return
     }
     for recipient in self.activeSessions() {
       self.tell(recipient.connection.id, text)
     }
     self.reply(to: request, in: id)
-    self.activity.note(self.entry(.broadcast, about: session, detail: HotlineServerText.kept(text)))
+    self.activity.note(self.entry(.broadcast, about: session, detail: HotlineServerText.kept(text.text)))
   }
 
   // MARK: - Disconnecting

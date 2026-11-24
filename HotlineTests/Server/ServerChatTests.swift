@@ -52,6 +52,123 @@ struct ServerChatTests {
     await classic.close()
   }
 
+  @Test func classicClientsGetWhatOthersWroteAsTheyWroteIt() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    // Japanese, French and Russian Macs, which the server can't all read, or tell apart.
+    let speakers = [
+      (name: written("はなこ", .shiftJIS), saying: written("こんにちは、元気？", .shiftJIS)),
+      // Short enough to make Shift-JIS too, "très" can't show the server what he writes.
+      (name: written("Éméric", .macOSRoman), saying: written("très", .macOSRoman)),
+      (name: written("Иван", macCyrillic), saying: written("Привет, как дела?", macCyrillic)),
+    ]
+    var clients: [RawClient] = []
+    for speaker in speakers {
+      clients.append(try await RawClient.classic(to: local.port, named: speaker.name))
+    }
+    defer { Task { for client in clients { await client.close() } } }
+
+    // Each gets every line as the very bytes it was written in, with its name in front, as
+    // classic servers pass it on, right-aligned in 13 bytes.
+    for (speaker, client) in zip(speakers, clients) {
+      try await client.chat(speaker.saying)
+      let padding = [UInt8](repeating: 0x20, count: 13 - speaker.name.count)
+      let line: [UInt8] = [0x0D] + padding + speaker.name + Array(":  ".utf8) + speaker.saying
+      for listener in clients {
+        #expect(try await listener.nextChatLine() == line)
+      }
+    }
+  }
+
+  @Test func japaneseMacsAndModernClientsReadEachOther() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    // Hiragana all through her name says she writes Japanese.
+    let hanako = try await RawClient.classic(to: local.port, named: written("はなこ", .shiftJIS))
+    let zoe = try await RawClient.connect(to: local.port)
+    _ = try await zoe.handshake()
+    _ = try await zoe.logIn(version: 123, nameBytes: Array("Zoë".utf8))
+    defer { Task { await hanako.close(); await zoe.close() } }
+
+    // A modern client's Japanese reaches her in Shift-JIS, which has no "ë".
+    try await zoe.chat(Array("こんにちは".utf8))
+    #expect(try await hanako.nextChatLine() == Array("\r          Zo?:  ".utf8) + written("こんにちは", .shiftJIS))
+    #expect(try await zoe.nextChatLine() == Array("\r          Zoë:  こんにちは".utf8))
+
+    // And hers reaches modern clients in UTF-8, as does her name, however short what she says.
+    try await hanako.chat(written("了解", .shiftJIS))
+    #expect(try await zoe.nextChatLine() == Array("\r\(String(repeating: " ", count: 10))はなこ:  了解".utf8))
+    let own: [UInt8] = [0x0D] + [UInt8](repeating: 0x20, count: 7) + written("はなこ:  了解", .shiftJIS)
+    #expect(try await hanako.nextChatLine() == own)
+    let list = try await zoe.request(await zoe.transaction(.getUserNameList))
+    let names = list.fields.filter { $0.type == .userNameWithInfo }.compactMap { HotlineUser(from: $0.data)?.name }
+    #expect(names.contains("はなこ"))
+  }
+
+  @Test func classicClientsAreListedAndMessagedAsTheyWrote() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    // No hiragana in his name, so it's not sure that he writes Japanese, which doesn't matter.
+    let taroName = written("山田", .shiftJIS)
+    let hanako = try await RawClient.classic(to: local.port, named: written("はなこ", .shiftJIS))
+    let taro = try await RawClient.classic(to: local.port, named: taroName)
+    defer { Task { await hanako.close(); await taro.close() } }
+
+    // Listed as they wrote their names: an ID, an icon, flags, and the name's length, then it.
+    let list = try await taro.request(await taro.transaction(.getUserNameList))
+    let records = list.fields.filter { $0.type == .userNameWithInfo }.map(\.data)
+    #expect(records.contains { Array($0.dropFirst(8)) == taroName })
+    let hanakoRecord = try #require(records.first { Array($0.dropFirst(8)) == written("はなこ", .shiftJIS) })
+    let hanakoID = UInt16(hanakoRecord[0]) << 8 | UInt16(hanakoRecord[1])
+
+    // Messaged as written, from who wrote it.
+    var message = await taro.transaction(.sendInstantMessage)
+    message.setFieldUInt16(type: .userID, val: hanakoID)
+    message.fields.append(RawClient.field(.data, written("元気？", .shiftJIS)))
+    _ = try await taro.request(message)
+    let received = try await hanako.receive { $0.type == .serverMessage }
+    #expect(received.getField(type: .data)?.data == written("元気？", .shiftJIS))
+    #expect(received.getField(type: .userName)?.data == taroName)
+  }
+
+  @Test func namesAreReadAgainOnceItsClearHowSomeoneWrites() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    // A French name reads as French from the start.
+    let emeric = try await RawClient.classic(to: local.port, named: written("Éméric", .macOSRoman))
+    // A kanji on its own, though, reads as well as Mac OS Roman, "èt", as Japanese, "春".
+    let haru = try await RawClient.classic(to: local.port, named: written("春", .shiftJIS))
+    defer { Task { await emeric.close(); await haru.close() } }
+    #expect(await local.server.people().contains { $0.name == "Éméric" })
+    #expect(await local.server.people().contains { $0.name == "èt" })
+
+    // Hiragana all through what she says shows she writes Japanese, so from then on it's all read
+    // as Japanese, and everyone's shown the name she gave.
+    try await haru.chat(written("こんにちは、元気？", .shiftJIS))
+    let renamed = await ada.events.first { if case .userChanged(let user) = $0, user.name == "春" { user } else { nil } }
+    #expect(renamed != nil)
+    let heard = await ada.events.first { if case .chatMessage(let text) = $0, text.hasSuffix("元気？") { text } else { nil } }
+    #expect(heard == "\r\(String(repeating: " ", count: 12))春:  こんにちは、元気？")
+    #expect(await local.server.people().contains { $0.name == "春" })
+  }
+
+  @Test func classicBytesThatMakeUTF8AreTidiedAsUTF8Is() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let one = try await RawClient.classic(to: local.port, named: Array("One".utf8))
+    let two = try await RawClient.classic(to: local.port, named: Array("Two".utf8))
+    defer { Task { await one.close(); await two.close() } }
+    try await one.chat(written("Un café, merci", .macOSRoman))
+    _ = try await two.nextChatLine()
+
+    // A modern client taken for a classic one would read these as UTF-8, and the override would
+    // turn the rest of the line around, so it's left out, as it is from UTF-8 text.
+    try await one.chat(Array("abc\u{202E}def".utf8))
+    #expect(try await two.nextChatLine() == Array("\r          One:  abcdef".utf8))
+  }
+
   @Test func chatKeepsToAPace() async throws {
     let local = try await LocalServer.start {
       // Two short lines' worth, and no more.
@@ -126,3 +243,11 @@ struct ServerChatTests {
     #expect(await ada.events.first { if case .privateChatUserLeft(chatID, let id) = $0 { id } else { nil } } == beaID)
   }
 }
+
+/// Text as a client that writes `encoding` sends it.
+private func written(_ text: String, _ encoding: String.Encoding) -> [UInt8] {
+  Array(text.data(using: encoding)!)
+}
+
+/// Russian, as classic Macs wrote it.
+private let macCyrillic = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.macCyrillic.rawValue)))

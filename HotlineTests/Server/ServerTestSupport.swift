@@ -159,17 +159,47 @@ actor RawClient {
     return reply.read(UInt32.self, at: 4, endian: .big) ?? .max
   }
 
-  /// Logs in as a classic client of `version` does, with its name in Mac OS Roman.
-  func logIn(version: UInt32 = 190, name: String? = nil, icon: UInt16 = 128, login: String = "", password: String = "") async throws -> HotlineTransaction {
+  /// Logs in as a classic client of `version` does, with its name in Mac OS Roman, or as
+  /// `nameBytes` has it.
+  func logIn(version: UInt32 = 190, name: String? = nil, nameBytes: [UInt8]? = nil, icon: UInt16 = 128, login: String = "", password: String = "") async throws -> HotlineTransaction {
     var request = self.transaction(.login)
     request.fields.append(HotlineServerText.obfuscatedField(.userLogin, login, encoding: .macOSRoman))
     request.fields.append(HotlineServerText.obfuscatedField(.userPassword, password, encoding: .macOSRoman))
     request.setFieldUInt16(type: .userIconID, val: icon)
-    if let name {
+    if let nameBytes {
+      request.fields.append(Self.field(.userName, nameBytes))
+    } else if let name {
       request.setFieldText(type: .userName, val: name, encoding: .macOSRoman)
     }
     request.setFieldUInt32(type: .versionNumber, val: version)
     return try await self.request(request)
+  }
+
+  /// A classic client that's come in and agreed, named as `name` has it, in whatever it writes.
+  static func classic(to port: UInt16, named name: [UInt8]) async throws -> RawClient {
+    let client = try await RawClient.connect(to: port)
+    _ = try await client.handshake()
+    _ = try await client.logIn(version: 190, nameBytes: name)
+    var agreed = await client.transaction(.agreed)
+    agreed.fields.append(Self.field(.userName, name))
+    _ = try await client.request(agreed)
+    return client
+  }
+
+  /// Says something in the chat, in exactly these bytes.
+  func chat(_ bytes: [UInt8]) async throws {
+    var chat = self.transaction(.sendChat)
+    chat.fields.append(Self.field(.data, bytes))
+    try await self.send(chat)
+  }
+
+  /// The text of the next chat line to come, as the bytes it came in.
+  func nextChatLine() async throws -> [UInt8] {
+    try await self.receive { $0.type == .chatMessage }.getField(type: .data)?.data ?? []
+  }
+
+  static func field(_ type: HotlineTransactionFieldType, _ bytes: [UInt8]) -> HotlineTransactionField {
+    HotlineTransactionField(type: type, dataSize: UInt16(bytes.count), data: bytes)
   }
 
   func transaction(_ type: HotlineTransactionType) -> HotlineTransaction {

@@ -79,7 +79,7 @@ extension HotlineServer {
     guard let hash = await self.hashForAccount(password, replying: request, in: id) else {
       return
     }
-    let name = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
+    let name = HotlineServerText.name(self.said(request.getField(type: .userName), limit: 1_024, from: id)?.text ?? "")
     let account = HotlineServerAccount(login: login, name: name.isEmpty ? login : name, access: access, password: hash)
     guard !Self.needsPassword(account) else {
       self.replyError(to: request, in: id, AccountFailure.needsPassword.localizedDescription)
@@ -130,7 +130,7 @@ extension HotlineServer {
 
     var account = existing
     account.login = newLogin
-    let name = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
+    let name = HotlineServerText.name(self.said(request.getField(type: .userName), limit: 1_024, from: id)?.text ?? "")
     account.name = name.isEmpty ? existing.name : name
     if let access = request.getField(type: .userAccess)?.getUInt64() {
       account.access = Self.access(access)

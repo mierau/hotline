@@ -36,17 +36,21 @@ extension HotlineServer {
       self.noteSlowedDown(session)
       return
     }
-    guard let text = HotlineServerText.read(field, limit: limit) else {
+    guard let text = self.said(field, limit: limit, from: id) else {
       return
     }
-    let said = HotlineServerText.chatLine(from: session.name, saying: text, emote: emote, limit: limit)
+    let said = HotlineServerText.chatLine(from: session.spokenName, saying: text, emote: emote, limit: limit)
     guard !said.isEmpty else {
       return
     }
 
+    // Written once for each way people read it.
+    var written: [HotlineTextEncoding: Data] = [:]
     for recipient in recipients {
+      let bytes = written[recipient.textEncoding] ?? Data(said.bytes(for: recipient.textEncoding))
+      written[recipient.textEncoding] = bytes
       var line = self.newTransaction(.chatMessage)
-      line.setFieldText(type: .data, val: HotlineServerText.lineBreaks(said, for: recipient.textEncoding), encoding: recipient.textEncoding)
+      line.setFieldData(type: .data, val: bytes)
       if chatID != 0 {
         line.setFieldUInt32(type: .chatID, val: chatID)
       }
@@ -58,7 +62,7 @@ extension HotlineServer {
       self.statistics.count(\.chatMessages)
     }
     if chatID == 0, self.configuration.recordsChat {
-      self.activity.note(self.entry(emote ? .emote : .chat, about: session, detail: HotlineServerText.kept(text)))
+      self.activity.note(self.entry(emote ? .emote : .chat, about: session, detail: HotlineServerText.kept(text.text)))
     }
   }
 
@@ -98,7 +102,7 @@ extension HotlineServer {
       reply.setFieldUInt16(type: .userID, val: session.userID)
       reply.setFieldUInt16(type: .userIconID, val: session.iconID)
       reply.setFieldUInt16(type: .userFlags, val: session.flags)
-      reply.setFieldText(type: .userName, val: session.name, encoding: encoding)
+      reply.setFieldData(type: .userName, val: Data(session.spokenName.bytes(for: encoding)))
     }
   }
 
@@ -139,9 +143,9 @@ extension HotlineServer {
     var invitation = self.newTransaction(.inviteToChat)
     invitation.setFieldUInt32(type: .chatID, val: chatID)
     invitation.setFieldUInt16(type: .userID, val: inviter.userID)
-    invitation.setFieldText(type: .userName, val: inviter.name, encoding: invitee.textEncoding)
+    invitation.setFieldData(type: .userName, val: Data(inviter.spokenName.bytes(for: invitee.textEncoding)))
     if let subject = self.chats[chatID]?.subject, !subject.isEmpty {
-      invitation.setFieldText(type: .chatSubject, val: subject, encoding: invitee.textEncoding)
+      invitation.setFieldData(type: .chatSubject, val: Data(subject.bytes(for: invitee.textEncoding)))
     }
     self.send(invitation, to: invitee)
     // How many, never to whom.
@@ -182,7 +186,7 @@ extension HotlineServer {
         joined.setFieldUInt16(type: .userID, val: session.userID)
         joined.setFieldUInt16(type: .userIconID, val: session.iconID)
         joined.setFieldUInt16(type: .userFlags, val: session.flags)
-        joined.setFieldText(type: .userName, val: session.name, encoding: member.textEncoding)
+        joined.setFieldData(type: .userName, val: Data(session.spokenName.bytes(for: member.textEncoding)))
         self.send(joined, to: member)
       }
       chat.members.append(session.userID)
@@ -191,9 +195,9 @@ extension HotlineServer {
 
     let members = chat.members.compactMap(self.session(forUser:))
     self.reply(to: request, in: id) { reply, encoding in
-      reply.setFieldText(type: .chatSubject, val: chat.subject, encoding: encoding)
+      reply.setFieldData(type: .chatSubject, val: Data(chat.subject.bytes(for: encoding)))
       for member in members {
-        reply.setFieldData(type: .userNameWithInfo, val: Data(member.user.encoded(textEncoding: encoding)))
+        reply.setFieldData(type: .userNameWithInfo, val: member.record(for: encoding))
       }
     }
   }
@@ -213,11 +217,11 @@ extension HotlineServer {
       return
     }
     let limit = HotlineServerText.subjectLimit
-    let subject = HotlineServerText.name(HotlineServerText.read(request.getField(type: .chatSubject), limit: limit.bytes * 4) ?? "", limit: limit)
+    let subject = HotlineServerText.name(self.said(request.getField(type: .chatSubject), limit: limit.bytes * 4, from: id) ?? HotlineServerText.Said(""), limit: limit)
     guard subject != chat.subject else {
       return
     }
-    guard self.takeText(subject.utf8.count, from: id) else {
+    guard self.takeText(subject.text.utf8.count, from: id) else {
       self.tellSparingly(id, "Slow down: you're changing the subject faster than this server allows.")
       self.noteSlowedDown(session)
       return
@@ -226,7 +230,7 @@ extension HotlineServer {
     for member in chat.members.compactMap(self.session(forUser:)) {
       var notice = self.newTransaction(.notifyChatSubject)
       notice.setFieldUInt32(type: .chatID, val: chatID)
-      notice.setFieldText(type: .chatSubject, val: subject, encoding: member.textEncoding)
+      notice.setFieldData(type: .chatSubject, val: Data(subject.bytes(for: member.textEncoding)))
       self.send(notice, to: member)
     }
   }

@@ -95,18 +95,58 @@ extension HotlineServer {
     }
   }
 
-  /// Learns from the text someone sends whether they write UTF-8 or Mac OS Roman, once it shows.
+  /// Learns from the text someone sends how they write, as it shows: UTF-8, or as a classic
+  /// client, and then, once it's sure, whether that's Japanese. Once it is, their name and
+  /// automatic response are read again, as they may have been read wrong before, and everyone's
+  /// shown their name as it should be.
   private func noteHowTheyWrite(_ transaction: HotlineTransaction, from id: Int) {
-    guard self.sessions[id]?.encodingIsKnown == false else {
+    guard var session = self.sessions[id], session.encodingShown != .sure else {
       return
     }
     let textFields: [HotlineTransactionFieldType] = [.data, .userName, .chatSubject, .quotingMessage, .automaticResponse]
-    for field in transaction.fields where textFields.contains(field.type) {
-      if let encoding = HotlineTextEncoding.evidence(in: field.data) {
-        self.sessions[id]?.textEncoding = encoding
-        self.sessions[id]?.encodingIsKnown = true
-        return
+    fields: for field in transaction.fields where textFields.contains(field.type) {
+      switch HotlineTextEncoding.evidence(in: field.data) {
+      case nil:
+        continue
+      case .utf8:
+        // A classic client's text passes for UTF-8 now and then, as "Ã©" does in Mac OS Roman,
+        // but never the other way around.
+        guard session.encodingShown == .nothing else {
+          continue
+        }
+        session.textEncoding = .utf8
+      case .japanese:
+        session.textEncoding = .shiftJIS
+      case .notJapanese:
+        session.textEncoding = .macOSRoman
+      case .classic:
+        session.textEncoding = .macOSRoman
+        session.encodingShown = .classic
+        continue
       }
+      session.encodingShown = .sure
+      break fields
+    }
+    guard session.encodingShown == .sure else {
+      self.sessions[id] = session
+      return
+    }
+    let before = session.name
+    if session.textEncoding.isClassic {
+      if let sent = session.sentName {
+        let name = HotlineServerText.name(HotlineServerText.decode(sent, in: session.textEncoding, isSure: true))
+        if !name.isEmpty {
+          session.name = name
+        }
+      }
+      if let response = session.automaticResponse, let original = response.original {
+        let text = HotlineServerText.decode(original, in: session.textEncoding, isSure: true)
+        session.automaticResponse = HotlineServerText.Said(text: text, original: original, in: session.textEncoding)
+      }
+    }
+    self.sessions[id] = session
+    if session.name != before {
+      self.announceChangeSoon(of: id)
     }
   }
 
@@ -224,24 +264,25 @@ extension HotlineServer {
     }
 
     let access = account?.access ?? (isGuest ? .guest : [])
-    let given = HotlineServerText.name(HotlineServerText.read(request.getField(type: .userName), limit: 1_024) ?? "")
+    let given = access.contains(.canUseAnyName) ? self.givenName(request.getField(type: .userName), from: id) : nil
     let fallback = HotlineServerText.name(account?.name ?? "").isEmpty ? "Guest" : HotlineServerText.name(account?.name ?? "")
-    let name = access.contains(.canUseAnyName) && !given.isEmpty ? given : fallback
 
     guard var session = self.sessions[id] else {
       return
     }
     session.userID = self.allocateUserID()
-    session.name = name
+    session.name = given?.name ?? fallback
+    session.sentName = given?.sent
     session.iconID = request.getField(type: .userIconID)?.getUInt16() ?? session.iconID
     session.login = account?.login ?? Self.guestLogin
     session.access = access
     session.isHost = isHost
     session.clientVersion = version
-    if !session.encodingIsKnown {
+    if session.encodingShown == .nothing {
       // Classic clients from 1.5 on write Mac OS Roman. This one, which says it's 1.2.3, and
-      // most others since write UTF-8.
-      session.textEncoding = version >= 150 ? .macOSRoman : .utf8
+      // most others since write UTF-8, as does anyone on a secure connection, which classic
+      // clients can't make, whatever version they say they are.
+      session.textEncoding = version >= 150 && !session.connection.isEncrypted ? .macOSRoman : .utf8
     }
     session.stage = version >= 150 ? .agreeing : .loggingIn
     self.sessions[id] = session
@@ -282,9 +323,9 @@ extension HotlineServer {
       return
     }
     let before = (session.name, session.iconID, session.flags)
-    if session.access.contains(.canUseAnyName),
-       let name = HotlineServerText.read(request.getField(type: .userName), limit: 1_024).map({ HotlineServerText.name($0) }), !name.isEmpty {
-      session.name = name
+    if session.access.contains(.canUseAnyName), let given = self.givenName(request.getField(type: .userName), from: id) {
+      session.name = given.name
+      session.sentName = given.sent
     }
     if let icon = request.getField(type: .userIconID)?.getUInt16() {
       session.iconID = icon
@@ -292,7 +333,7 @@ extension HotlineServer {
     if let options = request.getField(type: .options)?.getInteger() {
       session.options = HotlineUserOptions(rawValue: UInt16(truncatingIfNeeded: options))
     }
-    session.automaticResponse = HotlineServerText.read(request.getField(type: .automaticResponse), limit: HotlineServerText.responseLimit.bytes * 2).map(Self.automaticResponse)
+    session.automaticResponse = self.said(request.getField(type: .automaticResponse), limit: HotlineServerText.responseLimit.bytes * 2, from: id).map(Self.automaticResponse)
     self.sessions[id] = session
     self.reply(to: request, in: id)
 

@@ -121,6 +121,26 @@ struct StringEncodingTests {
     #expect(data.readString(at: 0, length: data.count) == "Hello日本")
   }
 
+  @Test(arguments: [
+    "très", "École", "Éméric", "Éric", "Hélène", "être", "Noël", "Hôtel", "crème brûlée", "café…",
+    "für", "über", "Grüße", "schön", "Köln", "año", "señor", "Núñez", "Íñigo", "ação", "AÇÃO", "não",
+    "Åsa", "Björk",
+  ])
+  func readStringShortLatinTextWithAccentsIsntJapanese(_ text: String) {
+    // Short Mac OS Roman text with accents makes Shift-JIS too: "très" makes "tr峻".
+    let data = text.data(using: .macOSRoman)!
+    #expect(data.readString(at: 0, length: data.count) == text)
+  }
+
+  @Test(arguments: [
+    "山田", "池田", "吉田", "渡辺", "東京", "日本語", "了解", "草", "笑", "テスト", "タロウ", "ファイル",
+    "PCゲーム", "Hello日本", "ok 了解", "Hotlineのファイル", "こんにちは", "了解しました",
+  ])
+  func readStringJapaneseStaysJapanese(_ text: String) {
+    let data = text.data(using: .shiftJIS)!
+    #expect(data.readString(at: 0, length: data.count) == text)
+  }
+
   @Test func readStringShiftJISNotTriggeredByMacRoman() {
     // Mac OS Roman ™ (0xAA) should NOT be decoded as Shift-JIS half-width
     // katakana ｪ — the CJK character check prevents this false positive.

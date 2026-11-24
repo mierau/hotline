@@ -692,6 +692,36 @@ public actor HotlineServer {
     self.send(notice, to: session)
   }
 
+  /// Tells someone what someone else said, as a message from the server, as they said it.
+  func tell(_ id: Int, _ said: HotlineServerText.Said) {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    var notice = self.newTransaction(.serverMessage)
+    notice.setFieldData(type: .data, val: Data(said.bytes(for: session.textEncoding)))
+    self.send(notice, to: session)
+  }
+
+  /// What someone wrote in a field, read as they write, no further than `limit` bytes.
+  func said(_ field: HotlineTransactionField?, limit: Int, from id: Int) -> HotlineServerText.Said? {
+    let session = self.sessions[id]
+    return HotlineServerText.said(field, limit: limit, in: session?.textEncoding ?? .utf8, isSure: session?.encodingShown == .sure)
+  }
+
+  /// The name someone gave in a field, read and tidied as they write, with the bytes they gave it
+  /// in, or nil for none.
+  func givenName(_ field: HotlineTransactionField?, from id: Int) -> (name: String, sent: [UInt8])? {
+    guard let said = self.said(field, limit: 1_024, from: id) else {
+      return nil
+    }
+    let name = HotlineServerText.name(said.text)
+    guard !name.isEmpty else {
+      return nil
+    }
+    let encoding = self.sessions[id]?.encodingShown == .sure ? said.originalEncoding : .macOSRoman
+    return (name, HotlineServerText.classicName(Array(field?.data.prefix(1_024) ?? []), in: encoding))
+  }
+
   /// Whether someone can say something to others now that costs `bytes`, as `textBurst` and
   /// `textPerSecond` allow, taking it if so. Anything counts as at least 128 bytes, and nothing as
   /// more than a whole burst, so whatever fits in a message can be sent.
@@ -858,7 +888,7 @@ public actor HotlineServer {
     change.setFieldUInt16(type: .userID, val: session.userID)
     change.setFieldUInt16(type: .userIconID, val: session.iconID)
     change.setFieldUInt16(type: .userFlags, val: session.flags)
-    change.setFieldText(type: .userName, val: session.name, encoding: recipient.textEncoding)
+    change.setFieldData(type: .userName, val: Data(session.spokenName.bytes(for: recipient.textEncoding)))
     return change
   }
 
@@ -1007,7 +1037,10 @@ extension HotlineServer {
     var name: String = ""
     var iconID: UInt16 = 0
     var options: HotlineUserOptions = []
-    var automaticResponse: String?
+    var automaticResponse: HotlineServerText.Said?
+    /// Their name as they sent it, tidied, to pass on to other classic clients as they wrote it,
+    /// and to read again once how they write is sure. Nil for a name the server gave them.
+    var sentName: [UInt8]?
     /// The account they logged in with, or nil for a guest without one.
     var login: String?
     /// Whether they're this Mac's own Hotline, in with a login the server handed it, who can do
@@ -1016,8 +1049,8 @@ extension HotlineServer {
     var access: HotlineUserAccessOptions = []
     var clientVersion: Int = 0
     var textEncoding: HotlineTextEncoding = .utf8
-    /// Whether what they've sent has shown how they write, which then doesn't change.
-    var encodingIsKnown = false
+    /// What their text has shown of how they write, which, once it's sure, doesn't change.
+    var encodingShown = EncodingShown.nothing
     var connectedAt = Date.now
     var lastActivity = ContinuousClock.now
     var isIdle = false
@@ -1050,6 +1083,23 @@ extension HotlineServer {
       HotlineUser(id: self.userID, iconID: self.iconID, status: self.flags, name: self.name)
     }
 
+    /// Their name, to pass on: to other classic clients as they wrote it, if they're one.
+    var spokenName: HotlineServerText.Said {
+      HotlineServerText.Said(text: self.name, original: self.textEncoding.isClassic ? self.sentName : nil, in: self.textEncoding)
+    }
+
+    /// Who they are as servers list people, for someone who reads `encoding`.
+    func record(for encoding: HotlineTextEncoding) -> Data {
+      var data: [UInt8] = []
+      data.append(self.userID, endian: .big)
+      data.append(self.iconID, endian: .big)
+      data.append(self.flags, endian: .big)
+      let name = self.spokenName.bytes(for: encoding, limit: HotlineTransactionField.maximumDataSize - 8)
+      data.append(UInt16(name.count), endian: .big)
+      data.append(contentsOf: name)
+      return Data(data)
+    }
+
     /// How they're named in the log.
     var displayName: String {
       self.name.isEmpty ? self.connection.address : self.name
@@ -1074,7 +1124,16 @@ extension HotlineServer {
   struct PrivateChat: Sendable {
     var members: [UInt16] = []
     var invited: Set<UInt16> = []
-    var subject: String = ""
+    var subject = HotlineServerText.Said("")
+  }
+
+  /// What someone's text has shown of how they write: nothing yet, so it's guessed from their
+  /// client's version; that they're a classic client, though not which encoding they write; or
+  /// how they write, for sure.
+  enum EncodingShown: Sendable {
+    case nothing
+    case classic
+    case sure
   }
 }
 

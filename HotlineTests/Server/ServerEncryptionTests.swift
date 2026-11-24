@@ -82,6 +82,27 @@ struct ServerEncryptionTests {
   // MARK: -
 
   /// A fresh identity in a folder of its own, labeled for this test alone, and gone afterwards.
+  @Test func everyoneOnASecureConnectionIsWrittenUTF8() async throws {
+    try await withIdentity { _, _, identity in
+      let local = try await LocalServer.start(identity: identity)
+      defer { Task { await local.stop() } }
+      // Classic clients can't make secure connections, so one that says it's 1.9 isn't one.
+      let tls = ServerTrust.inspection(address: "127.0.0.1", handshake: ServerTrust.Handshake())
+      let modern = RawClient(socket: try await NetSocket.connect(host: "127.0.0.1", port: local.configuration.encryption.port, tls: tls))
+      _ = try await modern.handshake()
+      _ = try await modern.logIn(version: 190, name: "Modern")
+      var agreed = await modern.transaction(.agreed)
+      agreed.setFieldText(type: .userName, val: "Modern", encoding: .utf8)
+      _ = try await modern.request(agreed)
+      defer { Task { await modern.close() } }
+
+      let ada = try await local.connect(name: "Ada")
+      defer { Task { await ada.disconnect() } }
+      try await ada.client.sendChat("こんにちは 🎉")
+      #expect(try await modern.nextChatLine() == Array("\r          Ada:  こんにちは 🎉".utf8))
+    }
+  }
+
   private func withIdentity(_ body: (URL, String, HotlineServerTLSIdentity) async throws -> Void) async throws {
     let folder = FileManager.default.temporaryDirectory.appending(component: "Identity-\(UUID())")
     let label = "Hotline Server Test \(UUID())"

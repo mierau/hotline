@@ -29,43 +29,219 @@ struct HotlinePorts {
   }
 }
 
-/// How text goes over the wire: UTF-8, as this client and newer servers write it, or Mac OS Roman,
-/// as classic clients and servers did.
-public enum HotlineTextEncoding: Sendable, Equatable {
+/// How text goes over the wire: UTF-8, as this client and newer servers write it, or as classic
+/// clients and servers did, in Mac OS Roman, or in Shift-JIS on Japanese Macs.
+public enum HotlineTextEncoding: Sendable, Hashable {
   case utf8
   case macOSRoman
+  /// Japanese, as classic Japanese clients write it.
+  case shiftJIS
+
+  /// Whether classic clients write it, which don't read UTF-8.
+  var isClassic: Bool {
+    self != .utf8
+  }
 
   /// The bytes for `text`, cut short at a whole character to fit in `limit` bytes. Mac OS Roman
-  /// writes characters it doesn't have as "?".
+  /// and Shift-JIS write characters they don't have as "?".
   func bytes(_ text: String, limit: Int = Int.max) -> [UInt8] {
+    let bytes: [UInt8] = switch self {
+    case .utf8:
+      Array(text.utf8)
+    case .macOSRoman:
+      Array(text.data(using: .macOSRoman, allowLossyConversion: true) ?? Data())
+    case .shiftJIS:
+      Array(text.data(using: .shiftJIS, allowLossyConversion: true) ?? Data())
+    }
+    return Array(bytes.prefix(self.end(of: bytes, limit: limit)))
+  }
+
+  /// How much of `bytes`, written in this encoding, fits in `limit` bytes without cutting a
+  /// character in half, which would make the whole field read as another encoding.
+  func end(of bytes: [UInt8], limit: Int) -> Int {
+    guard bytes.count > limit else {
+      return bytes.count
+    }
+    let limit = max(0, limit)
     switch self {
     case .utf8:
-      let bytes = Array(text.utf8)
-      guard bytes.count > limit else {
-        return bytes
-      }
-      // Don't cut a character in half, which would make the whole field read as Mac OS Roman. A
-      // continuation byte just past the cut means it's inside one, so cut before that one starts.
+      // A continuation byte just past the cut means it's inside one, so cut before that one
+      // starts, which is no more than three bytes back. Further back, it isn't UTF-8 anyway, as
+      // a classic client's text that's only read as UTF-8 first can be.
       var end = limit
-      while end > 0, bytes[end] & 0b1100_0000 == 0b1000_0000 {
+      while end > 0, limit - end < 3, bytes[end] & 0b1100_0000 == 0b1000_0000 {
         end -= 1
       }
-      return Array(bytes[..<end])
+      return end
     case .macOSRoman:
-      let bytes = text.data(using: .macOSRoman, allowLossyConversion: true) ?? Data()
-      return Array(bytes.prefix(limit))
+      return limit
+    case .shiftJIS:
+      // Where characters start can only be told from the beginning.
+      var end = 0
+      while end < limit {
+        let width = Self.isShiftJISLead(bytes[end]) ? 2 : 1
+        guard end + width <= limit else {
+          break
+        }
+        end += width
+      }
+      return end
     }
   }
 
-  /// What text someone sent says about how they write: UTF-8 when it has bytes beyond ASCII that
-  /// are valid UTF-8, Mac OS Roman when they aren't, or nil when it's all ASCII, which reads the
-  /// same either way.
-  static func evidence(in bytes: [UInt8]) -> HotlineTextEncoding? {
+  /// Whether a byte starts a character of two bytes in Shift-JIS.
+  static func isShiftJISLead(_ byte: UInt8) -> Bool {
+    (0x81...0x9F).contains(byte) || (0xE0...0xFC).contains(byte)
+  }
+
+  /// Whether a byte can be the second of a character of two bytes in Shift-JIS.
+  static func isShiftJISTrail(_ byte: UInt8) -> Bool {
+    (0x40...0x7E).contains(byte) || (0x80...0xFC).contains(byte)
+  }
+
+  /// What text someone sent shows of how they write.
+  enum Evidence: Equatable {
+    /// UTF-8, as modern clients write.
+    case utf8
+    /// Japanese, in Shift-JIS.
+    case japanese
+    /// A classic client's, and not Japanese: Mac OS Roman, most likely, or another of the
+    /// encodings classic Macs had, which can't be told apart from it.
+    case notJapanese
+    /// A classic client's, Japanese or not, as short text often can't say.
+    case classic
+  }
+
+  /// What text someone sent shows of how they write, or nil when it's all ASCII, which reads the
+  /// same in every encoding.
+  ///
+  /// Text with bytes beyond ASCII that are valid UTF-8 is UTF-8. Anything else is a classic
+  /// client's. It's Japanese when it's sure to be, as text with hiragana all through it is, and
+  /// not when it can't be, as Shift-JIS follows every byte that starts a character of two with
+  /// one that ends it. Short Mac OS Roman text can pass for Japanese otherwise, as "très" does for
+  /// "tr峻", so anything less is left unsaid.
+  static func evidence(in bytes: [UInt8]) -> Evidence? {
     guard bytes.contains(where: { $0 >= 0x80 }) else {
       return nil
     }
-    return String(validating: bytes, as: UTF8.self) != nil ? .utf8 : .macOSRoman
+    if String(validating: bytes, as: UTF8.self) != nil {
+      return .utf8
+    }
+    var characters = 0
+    var hiragana = 0
+    var index = 0
+    while index < bytes.count {
+      let byte = bytes[index]
+      characters += 1
+      guard Self.isShiftJISLead(byte) else {
+        index += 1
+        continue
+      }
+      // Cut off at its end, as a field that was too long can be, it says nothing.
+      guard index + 1 < bytes.count else {
+        break
+      }
+      let trail = bytes[index + 1]
+      guard Self.isShiftJISTrail(trail) else {
+        return .notJapanese
+      }
+      if byte == 0x82, (0x9F...0xF1).contains(trail) {
+        hiragana += 1
+      }
+      index += 2
+    }
+    // Japanese is a quarter hiragana or more, where Mac OS Roman makes one only of a "Ç" before
+    // a symbol or an accented capital, as in "AÇÃO".
+    return hiragana >= 2 && hiragana * 4 >= characters ? .japanese : .classic
   }
+
+  // MARK: - Guessing
+
+  /// Whether `bytes`, which make `text` in Shift-JIS, are Japanese, as clients guess for text
+  /// they can't be sure of: a quarter or more of it Japanese, and either with hiragana all through
+  /// it, as `evidence(in:)` has it, or not reading in Mac OS Roman as a Latin-alphabet language
+  /// does. Short Mac OS Roman text with accents often makes Shift-JIS: "très" makes "tr峻", "für"
+  /// "f殲", and "École" "ツole". What's left that can't be told apart is a kanji on its own, as
+  /// "春" reads "èt".
+  static func isJapanese(_ text: String, from bytes: [UInt8]) -> Bool {
+    let scalars = text.unicodeScalars
+    let japanese = scalars.count { (0x3000...0x9FFF).contains($0.value) }
+    guard japanese > 0, japanese * 4 >= scalars.count else {
+      return false
+    }
+    if Self.evidence(in: bytes) == .japanese {
+      return true
+    }
+    guard let roman = String(bytes: bytes, encoding: .macOSRoman) else {
+      return true
+    }
+    return !Self.readsAsLatin(roman)
+  }
+
+  /// Whether text reads as a Latin-alphabet language typed on a classic Mac does, like French,
+  /// German, Spanish or Portuguese. Its accented letters are in words with plain ones, which are
+  /// lowercase, capitalized or in capitals; come one at a time, but for pairs those languages
+  /// have, like "üß" and "çã"; and are followed by a letter, a space or what ends a word, and
+  /// only by letters the languages put there. Shift-JIS read as Mac OS Roman almost never does:
+  /// "山田" reads "éRìc", "東京" "ìåãû", and "テスト" "ÉeÉXÉg".
+  static func readsAsLatin(_ text: String) -> Bool {
+    for character in text where !(character.isLetter || character.isNumber || character.isWhitespace || character.isASCII || Self.latinSymbols.contains(character)) {
+      return false
+    }
+    for (character, next) in zip(text, text.dropFirst()) where character.isLetter && !character.isASCII {
+      guard next.isLetter || next.isNumber || next.isWhitespace || Self.wordEnds.contains(next) else {
+        return false
+      }
+    }
+    for word in text.split(whereSeparator: { !$0.isLetter }) where word.contains(where: { !$0.isASCII }) {
+      guard word.contains(where: \.isASCII) else {
+        return false
+      }
+      let lowercase = word.allSatisfy(\.isLowercase)
+      let capitals = word.allSatisfy(\.isUppercase)
+      let capitalized = word.first?.isUppercase == true && word.dropFirst().allSatisfy(\.isLowercase)
+      guard lowercase || capitals || capitalized else {
+        return false
+      }
+      let letters = Array(word.lowercased())
+      for (letter, next) in zip(letters, letters.dropFirst()) {
+        if !letter.isASCII, !next.isASCII, !Self.accentedPairs.contains(String([letter, next])) {
+          return false
+        }
+        if let followers = Self.followers[letter], !followers.contains(next) {
+          return false
+        }
+      }
+      // An accented letter, then a plain one, over and over, is how Shift-JIS reads, a
+      // character at a time, and no word of these languages.
+      if letters.count >= 4, letters.count.isMultiple(of: 2), letters.indices.allSatisfy({ $0.isMultiple(of: 2) != letters[$0].isASCII }) {
+        return false
+      }
+    }
+    return true
+  }
+
+  /// Symbols Mac OS Roman text has in Latin-alphabet languages: dashes, quotation marks, an
+  /// ellipsis, and the like.
+  private static let latinSymbols: Set<Character> = ["…", "–", "—", "“", "”", "‘", "’", "«", "»", "•", "©", "®", "™", "€", "£", "¢", "°", "·", "¿", "¡", "\u{00A0}", "§", "¶"]
+
+  /// What can follow an accented letter that isn't a letter, a number or a space: what ends a word.
+  private static let wordEnds: Set<Character> = [".", ",", ";", ":", "!", "?", ")", "\"", "'", "-", "/", "…", "–", "—", "”", "’", "»", "·"]
+
+  /// The accented letters that come together in these languages: German's "üß", "äß" and "öß",
+  /// Portuguese's "çã" and "çõ", French's "éé", and Spanish's accented vowels beside "ñ".
+  private static let accentedPairs: Set<String> = ["üß", "äß", "öß", "çã", "çõ", "éé", "áñ", "éñ", "íñ", "óñ", "úñ", "ñá", "ñé", "ñí", "ñó", "ñú"]
+
+  /// The only letters that follow some accented ones: none after a grave accent on i, o or u,
+  /// which end Italian words; vowels after "ñ"; "o", "e" or "s" after Portuguese's "ã", "e" or
+  /// "s" after "õ"; and "a", "o" or "u" after "ç".
+  private static let followers: [Character: Set<Character>] = [
+    "ì": [], "ò": [], "ù": [],
+    "ñ": ["a", "e", "i", "o", "u", "á", "é", "í", "ó", "ú"],
+    "ã": ["o", "e", "s"],
+    "õ": ["e", "s"],
+    "ç": ["a", "o", "u", "ã", "õ", "á", "ó", "ú"],
+  ]
 }
 
 public enum HotlineUserDisconnectOptions: UInt16 {
