@@ -305,7 +305,7 @@ struct HostAppearancePage: View {
           ForEach(configuration.banners) { banner in
             HostBannerRow(host: self.host, banner: banner)
           }
-          // Said as a sentence: "Change in order every 5 minutes".
+          // Said as a sentence, centered under the banners: "Change in order every 5 minutes".
           if configuration.banners.count > 1 {
             HStack(spacing: 6) {
               Text("Change")
@@ -330,12 +330,13 @@ struct HostAppearancePage: View {
               }
               .labelsHidden()
               .fixedSize()
-              Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity)
           }
           HStack {
-            // As small as the rows' descriptions, with "468 × 60" kept together when it wraps.
-            Text("Banner image dimensions are 468\u{00A0}×\u{00A0}60")
+            // As small as the rows' descriptions, with "468 × 60" kept together, and "GIF images",
+            // so it doesn't wrap with a word alone.
+            Text("Banners are 468\u{00A0}×\u{00A0}60 pictures or animated GIF\u{00A0}images.")
               .font(.subheadline)
               .foregroundStyle(.secondary)
             Spacer()
@@ -570,9 +571,12 @@ struct HostAdvancedPage: View {
         Text("Connections")
       }
 
+      // The classic port's used even while classic Hotline isn't let in: Macs nearby find the server
+      // there with Bonjour, whose record points Hotline at the secure port, and classic Hotline is
+      // turned away there.
       Section {
-        TextField("Port", value: self.portBinding(\.port), format: .number.grouping(.never))
         TextField("Secure port", value: self.portBinding(\.encryption.port), format: .number.grouping(.never))
+        TextField("Classic port", value: self.portBinding(\.port), format: .number.grouping(.never))
       } header: {
         Text("Ports")
       } footer: {
