@@ -105,18 +105,10 @@ struct HostFilesPage: View {
     }
   }
 
-  /// Sharing on and off. On, with no folder to share, it asks for one first, and stays off if
-  /// none's chosen.
+  /// Sharing on and off. On with no folder chosen yet, the folder's row says what it's for, with
+  /// the way to choose one, rather than asking at once.
   private var sharing: Binding<Bool> {
-    Binding {
-      self.host.configuration.files.isOn
-    } set: { isOn in
-      if isOn, self.host.sharedFolder == nil {
-        self.chooseFolder()
-      } else {
-        self.host.update { $0.files.isOn = isOn }
-      }
-    }
+    self.host.binding(\.files.isOn)
   }
 
   private var transfersSummary: String {
@@ -172,7 +164,7 @@ struct HostFilesPage: View {
 }
 
 /// The folder that's shared: its icon, name and where it is, or that it can't be found, with ways
-/// to show it, and to choose another.
+/// to show it, and to choose another. Before one's chosen, it says what it's for.
 private struct HostSharedFolderRow: View {
   let host: ServerHost
   let choose: () -> Void
@@ -189,7 +181,7 @@ private struct HostSharedFolderRow: View {
             NSWorkspace.shared.activateFileViewerSelecting([folder])
           }
         }
-        Button(self.host.sharedFolderName == nil ? "Choose…" : "Change…", action: self.choose)
+        Button(self.host.sharedFolderName == nil ? "Choose Folder…" : "Change…", action: self.choose)
       }
     } label: {
       HStack(spacing: 8) {
@@ -205,7 +197,12 @@ private struct HostSharedFolderRow: View {
               .foregroundStyle(.secondary)
               .lineLimit(1)
               .truncationMode(.middle)
-          } else if self.host.sharedFolderName != nil, !self.host.isOpeningSharedFolder {
+          } else if self.host.sharedFolderName == nil {
+            Text("Only what's in the folder you choose is shared. Nothing else on your Mac is.")
+              .font(.callout)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          } else if !self.host.isOpeningSharedFolder {
             Text("Can't be found")
               .font(.callout)
               .foregroundStyle(.orange)
