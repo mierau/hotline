@@ -52,6 +52,20 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     /// Downloads or uploads that were refused, of one thing for one reason, counted, as
     /// `refusedTransfer` says: which way, what was asked for, and what they were told.
     case transferRefused
+    /// A post to the message board, as `detail`.
+    case boardPost
+    /// A post the host took off the board, by who posted it, and what it said, in `detail`'s parts,
+    /// or every post, as many as `count`.
+    case boardPostDeleted
+    case boardCleared
+    /// An article posted to the news, or deleted from it: its topic's path, and its title, in
+    /// `detail`'s parts, and for a delete, "replies" when its replies went too.
+    case articlePosted
+    case articleDeleted
+    /// A news category or topic made, or deleted with everything in it: its path, and "category"
+    /// or "topic", in `detail`'s parts.
+    case newsItemMade
+    case newsItemDeleted
     /// Something shared that someone moved to the Trash, renamed or moved, as its path, then for a
     /// rename or move the path it has now, in `detail`'s `parts`, or a folder they made.
     case fileDeleted

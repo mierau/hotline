@@ -158,6 +158,42 @@ enum HostActivityText {
         subtitle: self.joined(refused.reason.hasSuffix(".") ? String(refused.reason.dropLast()) : refused.reason, self.span(entry))
       )
 
+    case .boardPost:
+      return HostActivityLine(symbol: "note.text", title: entry.detail ?? "", subtitle: everyone ? "\(subject), on the message board" : "On the message board", isQuote: true)
+    case .boardPostDeleted:
+      let parts = entry.parts
+      let whose = parts.first.map { $0.isEmpty ? "a post" : "\($0)’s post" } ?? "a post"
+      let line = "Deleted \(whose) from the message board"
+      let said = parts.count > 1 ? self.firstLine(of: parts[1]) : nil
+      return HostActivityLine(symbol: "trash", title: everyone ? "You \(self.lowercasedFirst(line))" : line, subtitle: said.map { "“\($0)”" })
+    case .boardCleared:
+      let line = "Cleared the message board"
+      let posts = count == 1 ? "1 post taken off" : "\(count.formatted()) posts taken off"
+      return HostActivityLine(symbol: "trash", title: everyone ? "You \(self.lowercasedFirst(line))" : line, subtitle: posts)
+
+    case .articlePosted, .articleDeleted:
+      let parts = entry.parts
+      let title = parts.count > 1 ? parts[1] : ""
+      let line = entry.kind == .articlePosted ? "Posted “\(title)” to News" : "Deleted the article “\(title)”"
+      let replies = entry.kind == .articleDeleted && parts.count > 2 && parts[2] == "replies" ? "with its replies" : nil
+      return HostActivityLine(
+        symbol: entry.kind == .articlePosted ? "newspaper" : "trash",
+        title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
+        subtitle: self.joined(self.newsPlace(parts.first ?? ""), replies)
+      )
+    case .newsItemMade, .newsItemDeleted:
+      let parts = entry.parts
+      let path = parts.first ?? ""
+      let what = parts.count > 1 && parts[1] == "category" ? "category" : "topic"
+      let name = path.split(separator: "/").last.map(String.init) ?? path
+      let line = entry.kind == .newsItemMade ? "Made the \(what) “\(name)”" : "Deleted the \(what) “\(name)”"
+      let inside = path.split(separator: "/").dropLast().joined(separator: "/")
+      return HostActivityLine(
+        symbol: entry.kind == .newsItemMade ? (what == "category" ? "folder.badge.plus" : "newspaper") : "trash",
+        title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
+        subtitle: self.joined(inside.isEmpty ? "In News" : "In “\(inside)”", entry.kind == .newsItemDeleted ? "with everything in it" : nil)
+      )
+
     case .fileDeleted, .fileRenamed, .fileMoved, .folderMade:
       let parts = entry.parts
       let from = parts.first ?? ""
@@ -229,6 +265,16 @@ enum HostActivityText {
       (.plain, "Ended when your server turned off")
     }
     return (symbol, tone, title, false, outcome, amount)
+  }
+
+  /// Where an article is in the news, by its topic's path.
+  private static func newsPlace(_ path: String) -> String {
+    path.isEmpty ? "In News" : "In “\(path)”"
+  }
+
+  /// The first line of what someone wrote with something in it, as a glimpse of it.
+  private static func firstLine(of text: String) -> String {
+    text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? text
   }
 
   /// The name of what a path from the shared folder leads to.

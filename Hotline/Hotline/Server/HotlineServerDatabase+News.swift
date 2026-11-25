@@ -1,0 +1,396 @@
+#if os(macOS)
+import Foundation
+
+/// News: bundles and categories, a row each under their parent, 0 at the top, and categories'
+/// articles, numbered in each, from 1, and never numbered the same again.
+extension HotlineServerDatabase {
+  /// What's in a bundle, or at the top of the news for 0, sorted by name, with how much is in each.
+  public func newsItems(in parent: Int64) throws -> [HotlineServerNewsItem] {
+    try self.rows("\(Self.newsItemSelect) WHERE n.parent = ?1 ORDER BY n.name COLLATE NOCASE, n.id", [.integer(parent)]) { row in
+      Self.newsItem(from: row)
+    }.compactMap { $0 }
+  }
+
+  public func newsItem(id: Int64) throws -> HotlineServerNewsItem? {
+    try self.rows("\(Self.newsItemSelect) WHERE n.id = ?1", [.integer(id)]) { row in
+      Self.newsItem(from: row)
+    }.first ?? nil
+  }
+
+  /// How many bundles and categories there are, in all, and how many articles.
+  public func newsCounts() throws -> (bundles: Int, categories: Int, articles: Int) {
+    try self.rows("SELECT (SELECT COUNT(*) FROM news_items WHERE kind = 2), (SELECT COUNT(*) FROM news_items WHERE kind = 3), (SELECT COUNT(*) FROM news_articles)") { row in
+      (row.int(0), row.int(1), row.int(2))
+    }.first ?? (0, 0, 0)
+  }
+
+  /// Makes a bundle or category in `parent`, a bundle, or the top for 0. Throws `newsItemExists`
+  /// when something there has that name, in any case, `noSuchNewsItem` when `parent` has gone, and
+  /// `newsFull` when it, or the news, holds as much as a server keeps, all as it's made, so nothing
+  /// done meanwhile can get past them.
+  func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, at date: Date = .now) throws -> HotlineServerNewsItem {
+    var item: HotlineServerNewsItem?
+    try self.transaction {
+      if parent != 0 {
+        guard try self.rows("SELECT kind FROM news_items WHERE id = ?1", [.integer(parent)], { $0.int64(0) }).first == HotlineServerNewsItem.Kind.bundle.rawValue else {
+          throw Failure.noSuchNewsItem
+        }
+      }
+      let inParent = try self.rows("SELECT COUNT(*) FROM news_items WHERE parent = ?1", [.integer(parent)]) { $0.int(0) }.first ?? 0
+      guard inParent < HotlineServer.newsItemsPerBundle, try self.countNewsItems() < HotlineServer.newsItemsLimit else {
+        throw Failure.newsFull
+      }
+      item = try self.writeNewsItem(kind, named: name, in: parent, at: date)
+    }
+    guard let item else {
+      throw Failure.noSuchNewsItem
+    }
+    return item
+  }
+
+  /// Writes a bundle or category, in a transaction already going.
+  private func writeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, at date: Date) throws -> HotlineServerNewsItem {
+    var random = SystemRandomNumberGenerator()
+    let guid = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &random) })
+    do {
+      try self.run(
+        "INSERT INTO news_items (parent, kind, name, name_key, guid, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [.integer(parent), .integer(kind.rawValue), .text(name), .text(Self.newsKey(for: name)), .blob(guid), .double(date.timeIntervalSince1970)]
+      )
+    } catch Failure.sqlite(let code, _) where code & 0xFF == 19 {
+      // SQLITE_CONSTRAINT: the name's taken.
+      throw Failure.newsItemExists
+    }
+    let id = try self.rows("SELECT last_insert_rowid()") { $0.int64(0) }.first ?? 0
+    return HotlineServerNewsItem(id: id, parent: parent, kind: kind, name: name, count: 0, guid: guid, posts: 1, deletes: 1)
+  }
+
+  /// Deletes a bundle or category, with everything in it.
+  public func deleteNewsItem(id: Int64) throws {
+    try self.run(
+      "DELETE FROM news_items WHERE id IN (WITH RECURSIVE inside(id) AS (SELECT ?1 UNION SELECT n.id FROM news_items n JOIN inside ON n.parent = inside.id) SELECT id FROM inside)",
+      [.integer(id)]
+    )
+  }
+
+  /// How many bundles and categories there are, in all.
+  func countNewsItems() throws -> Int {
+    try self.rows("SELECT COUNT(*) FROM news_items") { $0.int(0) }.first ?? 0
+  }
+
+  // MARK: - Articles
+
+  /// A category's articles, without what they say, by number.
+  func newsArticles(in category: Int64) throws -> [HotlineServerNewsArticle] {
+    try self.rows(
+      "SELECT number, parent, title, title_original, original_encoding, poster, login, address, posted, flags, size FROM news_articles WHERE topic = ?1 ORDER BY number",
+      [.integer(category)]
+    ) { row in
+      HotlineServerNewsArticle(
+        number: row.int64(0), parent: row.int64(1),
+        title: HotlineServerTextEncodingCode.said(row.text(2) ?? "", original: row.blob(3), code: row.optionalInt64(4)),
+        poster: row.text(5) ?? "", login: row.text(6), address: row.text(7),
+        posted: Date(timeIntervalSince1970: row.double(8)), flags: row.int64(9), body: nil, size: row.int(10)
+      )
+    }
+  }
+
+  /// An article, with what it says.
+  func newsArticle(in category: Int64, number: Int64) throws -> HotlineServerNewsArticle? {
+    try self.rows(
+      "SELECT number, parent, title, title_original, original_encoding, poster, login, address, posted, flags, body, body_original, size FROM news_articles WHERE topic = ?1 AND number = ?2",
+      [.integer(category), .integer(number)]
+    ) { row in
+      let code = row.optionalInt64(4)
+      return HotlineServerNewsArticle(
+        number: row.int64(0), parent: row.int64(1),
+        title: HotlineServerTextEncodingCode.said(row.text(2) ?? "", original: row.blob(3), code: code),
+        poster: row.text(5) ?? "", login: row.text(6), address: row.text(7),
+        posted: Date(timeIntervalSince1970: row.double(8)), flags: row.int64(9),
+        body: HotlineServerTextEncodingCode.said(row.text(10) ?? "", original: row.blob(11), code: code), size: row.int(12)
+      )
+    }.first
+  }
+
+  /// Where an article is among the rest: the replies before and after it to what it replies to,
+  /// or the threads before and after it, and its first reply, each 0 for none, each found on its
+  /// own, without reading the rest.
+  func newsLinks(in category: Int64, number: Int64, parent: Int64) throws -> (previous: Int64, next: Int64, firstReply: Int64) {
+    let values: [Value] = [.integer(category), .integer(parent), .integer(number)]
+    let previous = try self.rows("SELECT MAX(number) FROM news_articles WHERE topic = ?1 AND parent = ?2 AND number < ?3", values) { $0.optionalInt64(0) }.first ?? nil
+    let next = try self.rows("SELECT MIN(number) FROM news_articles WHERE topic = ?1 AND parent = ?2 AND number > ?3", values) { $0.optionalInt64(0) }.first ?? nil
+    let firstReply = try self.rows("SELECT MIN(number) FROM news_articles WHERE topic = ?1 AND parent = ?2", [.integer(category), .integer(number)]) { $0.optionalInt64(0) }.first ?? nil
+    return (previous ?? 0, next ?? 0, firstReply ?? 0)
+  }
+
+  /// Posts an article to a category, replying to `parent`, or to none for 0, or an article
+  /// that isn't there, giving back its number. Throws `noSuchNewsItem` when the category's gone,
+  /// and `newsFull` when it holds as many as a server keeps, both as it's posted.
+  func postNewsArticle(in category: Int64, replyingTo parent: Int64, title: HotlineServerText.Said, poster: String, login: String?, address: String?, flags: Int64, body: HotlineServerText.Said, at date: Date = .now) throws -> Int64 {
+    var number: Int64 = 0
+    try self.transaction {
+      number = try self.writeNewsArticle(in: category, replyingTo: parent, title: title, poster: poster, login: login, address: address, flags: flags, body: body, at: date)
+    }
+    return number
+  }
+
+  /// Writes an article, in a transaction already going.
+  func writeNewsArticle(in category: Int64, replyingTo parent: Int64, title: HotlineServerText.Said, poster: String, login: String?, address: String?, flags: Int64, body: HotlineServerText.Said, at date: Date) throws -> Int64 {
+    guard let number = try self.rows("SELECT next_article FROM news_items WHERE id = ?1 AND kind = 3", [.integer(category)], { $0.int64(0) }).first else {
+      throw Failure.noSuchNewsItem
+    }
+    // Numbers clients can tell apart, and no more articles than a category keeps.
+    guard number <= Int64(UInt32.max), try self.countNewsArticles(in: category) < HotlineServer.newsArticlesPerCategory else {
+      throw Failure.newsFull
+    }
+    let replyingTo = try self.rows("SELECT 1 FROM news_articles WHERE topic = ?1 AND number = ?2", [.integer(category), .integer(parent)]) { $0.int(0) }.isEmpty ? 0 : parent
+    try self.insertNewsArticle(in: category, number: number, parent: replyingTo, title: title, poster: poster, login: login, address: address, posted: date, flags: flags, body: body)
+    try self.run("UPDATE news_items SET next_article = next_article + 1, posts = posts + 1 WHERE id = ?1", [.integer(category)])
+    return number
+  }
+
+  /// Puts an article in, as numbered, with how long it is, to list without reading what it says.
+  private func insertNewsArticle(in category: Int64, number: Int64, parent: Int64, title: HotlineServerText.Said, poster: String, login: String?, address: String?, posted: Date, flags: Int64, body: HotlineServerText.Said) throws {
+    // A classic client wrote both in one encoding, which is kept once.
+    let code = HotlineServerTextEncodingCode.code(for: body) ?? HotlineServerTextEncodingCode.code(for: title)
+    let size = body.original?.count ?? body.text.utf8.count
+    try self.run(
+      "INSERT OR IGNORE INTO news_articles (topic, number, parent, title, title_original, poster, login, address, posted, flags, size, body, body_original, original_encoding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+      [
+        .integer(category), .integer(number), .integer(parent), .text(title.text), title.original.map { .blob(Data($0)) } ?? .null,
+        .text(poster), login.map(Value.text) ?? .null, address.map(Value.text) ?? .null, .double(posted.timeIntervalSince1970), .integer(flags),
+        .integer(Int64(size)), .text(body.text), body.original.map { .blob(Data($0)) } ?? .null, code.map(Value.integer) ?? .null,
+      ]
+    )
+  }
+
+  /// Deletes an article: with its replies, and theirs, or, without, its first reply takes its
+  /// place, and the rest of its replies become that one's, as 1.9 does. Gives back whether it
+  /// was there.
+  func deleteNewsArticle(in category: Int64, number: Int64, withReplies: Bool) throws -> Bool {
+    var deleted = false
+    try self.transaction {
+      guard let parent = try self.rows("SELECT parent FROM news_articles WHERE topic = ?1 AND number = ?2", [.integer(category), .integer(number)], { $0.int64(0) }).first else {
+        return
+      }
+      deleted = true
+      if withReplies {
+        try self.run(
+          "DELETE FROM news_articles WHERE topic = ?1 AND number IN (WITH RECURSIVE thread(number) AS (SELECT ?2 UNION SELECT a.number FROM news_articles a JOIN thread ON a.parent = thread.number WHERE a.topic = ?1) SELECT number FROM thread)",
+          [.integer(category), .integer(number)]
+        )
+      } else {
+        try self.run("DELETE FROM news_articles WHERE topic = ?1 AND number = ?2", [.integer(category), .integer(number)])
+        let replies = try self.rows("SELECT number FROM news_articles WHERE topic = ?1 AND parent = ?2 ORDER BY number", [.integer(category), .integer(number)]) { $0.int64(0) }
+        if let first = replies.first {
+          try self.run("UPDATE news_articles SET parent = ?3 WHERE topic = ?1 AND number = ?2", [.integer(category), .integer(first), .integer(parent)])
+          try self.run("UPDATE news_articles SET parent = ?3 WHERE topic = ?1 AND parent = ?2 AND number != ?3", [.integer(category), .integer(number), .integer(first)])
+        }
+      }
+      try self.run("UPDATE news_items SET deletes = deletes + 1 WHERE id = ?1", [.integer(category)])
+    }
+    return deleted
+  }
+
+  /// How many articles a category has.
+  func countNewsArticles(in category: Int64) throws -> Int {
+    try self.rows("SELECT COUNT(*) FROM news_articles WHERE topic = ?1", [.integer(category)]) { $0.int(0) }.first ?? 0
+  }
+
+  // MARK: -
+
+  /// What names are told apart by, in one bundle: the same however they're typed, in any case.
+  static func newsKey(for name: String) -> String {
+    HotlineServerAccount.key(for: name)
+  }
+
+  private static let newsItemSelect = """
+    SELECT n.id, n.parent, n.kind, n.name, n.guid, n.posts, n.deletes,
+      CASE n.kind WHEN 2 THEN (SELECT COUNT(*) FROM news_items c WHERE c.parent = n.id) ELSE (SELECT COUNT(*) FROM news_articles a WHERE a.topic = n.id) END
+    FROM news_items n
+    """
+
+  private static func newsItem(from row: Row) -> HotlineServerNewsItem? {
+    guard let kind = HotlineServerNewsItem.Kind(rawValue: row.int64(2)) else {
+      return nil
+    }
+    return HotlineServerNewsItem(
+      id: row.int64(0), parent: row.int64(1), kind: kind, name: row.text(3) ?? "", count: row.int(7),
+      guid: row.blob(4) ?? Data(count: 16), posts: row.int64(5), deletes: row.int64(6)
+    )
+  }
+}
+
+// MARK: - From Elsewhere
+
+extension HotlineServerDatabase {
+  /// A bundle or category read from another server's database, by the number it had there.
+  struct NewsItemCopy: Sendable {
+    let id: Int64
+    let parent: Int64
+    let kind: HotlineServerNewsItem.Kind
+    let name: String
+    let guid: Data
+    let posts: Int64
+    let deletes: Int64
+    let nextArticle: Int64
+  }
+
+  /// An article read from another server's database, in the category it had there.
+  struct NewsArticleCopy: Sendable {
+    let category: Int64
+    let article: HotlineServerNewsArticle
+  }
+
+  /// The most of what articles say that's read from another server, in all, in bytes.
+  static let newsCopyBudget = 256 * 1024 * 1024
+
+  /// News from another server's database, as a server would have kept it: bundles and categories
+  /// that are in bundles, no deeper, fewer and with names no longer than a server keeps, one of a
+  /// name in each, and their categories' articles, tidied, numbered as they were, each replying
+  /// only to an earlier one there. Anything there twice, as no server would have it, isn't kept.
+  static func untrustedNews(from db: OpaquePointer, tables: Set<String>) throws -> (items: [NewsItemCopy], articles: [NewsArticleCopy]) {
+    guard tables.contains("news_items") else {
+      return ([], [])
+    }
+    let read = try Self.select("SELECT id, parent, kind, name, guid, posts, deletes, next_article FROM news_items ORDER BY id LIMIT \(HotlineServer.newsItemsLimit * 2)", on: db) { row -> NewsItemCopy? in
+      guard let kind = HotlineServerNewsItem.Kind(rawValue: row.int64(2)), row.int64(0) > 0 else {
+        return nil
+      }
+      let name = HotlineServerText.name(row.text(3) ?? "", limit: (characters: HotlineServer.newsNameLimit, bytes: HotlineServerNewsWire.stringLimit))
+      guard !name.isEmpty else {
+        return nil
+      }
+      let guid = row.blob(4).flatMap { $0.count == 16 ? $0 : nil } ?? Data((0..<16).map { _ in UInt8.random(in: .min ... .max) })
+      return NewsItemCopy(
+        id: row.int64(0), parent: row.int64(1), kind: kind, name: name, guid: guid,
+        posts: max(1, min(row.int64(5), Int64(UInt32.max))), deletes: max(1, min(row.int64(6), Int64(UInt32.max))),
+        nextArticle: max(1, min(row.int64(7), Int64(UInt32.max)))
+      )
+    }.compactMap { $0 }
+    let seen = Dictionary(read.map { ($0.id, 1) }, uniquingKeysWith: +)
+    let rows = read.filter { seen[$0.id] == 1 }
+
+    // Only what hangs from the top, through bundles, no deeper than a server goes, one of a name in
+    // each, as many in each as a server keeps.
+    let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+    var kept: [NewsItemCopy] = []
+    var depth: [Int64: Int] = [0: 0]
+    var names: Set<String> = []
+    var counts: [Int64: Int] = [:]
+    var changed = true
+    while changed {
+      changed = false
+      for item in rows where depth[item.id] == nil {
+        guard let parentDepth = depth[item.parent],
+              item.parent == 0 || byID[item.parent]?.kind == .bundle,
+              parentDepth + 1 <= HotlineServer.newsDepthLimit,
+              counts[item.parent, default: 0] < HotlineServer.newsItemsPerBundle,
+              names.insert("\(item.parent)/\(Self.newsKey(for: item.name))").inserted else {
+          continue
+        }
+        kept.append(item)
+        depth[item.id] = parentDepth + 1
+        counts[item.parent, default: 0] += 1
+        changed = true
+      }
+    }
+
+    var articles: [NewsArticleCopy] = []
+    guard tables.contains("news_articles") else {
+      return (kept, [])
+    }
+    var budget = Self.newsCopyBudget
+    for category in kept where category.kind == .category {
+      let rows = try Self.select(
+        "SELECT number, parent, title, title_original, original_encoding, poster, login, address, posted, flags, body, body_original FROM news_articles WHERE topic = ?1 AND number BETWEEN 1 AND 4294967295 ORDER BY number LIMIT \(HotlineServer.newsArticlesPerCategory)",
+        on: db, values: [.integer(category.id)]
+      ) { row in
+        Self.untrustedArticle(from: row)
+      }
+      var numbers = Set<Int64>()
+      for article in rows.compactMap({ $0 }) where numbers.insert(article.number).inserted {
+        budget -= (article.body?.original?.count ?? article.body?.text.utf8.count ?? 0) + article.title.text.utf8.count
+        guard budget >= 0 else {
+          return (kept, articles)
+        }
+        // A reply only to an earlier article there, as a server would have numbered it.
+        let parent = article.parent < article.number && numbers.contains(article.parent) ? article.parent : 0
+        articles.append(NewsArticleCopy(category: category.id, article: HotlineServerNewsArticle(
+          number: article.number, parent: parent, title: article.title, poster: article.poster, login: article.login,
+          address: article.address, posted: article.posted, flags: article.flags, body: article.body, size: 0
+        )))
+      }
+    }
+    return (kept, articles)
+  }
+
+  /// An article as a server would have kept it, from a row of one that came from elsewhere, or
+  /// nil for one no server could have. What it says is read again from a classic client's bytes,
+  /// when there are some, so what classic clients are sent is what the host is shown.
+  private static func untrustedArticle(from row: Row) -> HotlineServerNewsArticle? {
+    let posted = row.double(8)
+    guard posted.isFinite, posted > 0, posted < 7_258_118_400 else {
+      return nil
+    }
+    let encoding: HotlineTextEncoding = row.optionalInt64(4) == 2 ? .shiftJIS : .macOSRoman
+    func said(text: String?, original: Data?, limit: Int) -> HotlineServerText.Said {
+      if let original {
+        let bytes = Array(original.prefix(limit))
+        return HotlineServerText.Said(text: HotlineServerText.decode(bytes, in: encoding, isSure: true), original: bytes, in: encoding)
+      }
+      return HotlineServerText.Said(String((text ?? "").prefix(limit)))
+    }
+    let title = HotlineServerText.fitting(
+      HotlineServerText.name(said(text: row.text(2), original: row.blob(3), limit: 1_024), limit: (characters: 255, bytes: 1_024)),
+      characters: 255, bytes: HotlineServerNewsWire.stringLimit
+    )
+    let body = HotlineServerText.text(said(text: row.text(10), original: row.blob(11), limit: HotlineServer.newsArticleLimit), limit: HotlineServer.newsArticleLimit)
+    guard !body.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return nil
+    }
+    return HotlineServerNewsArticle(
+      number: row.int64(0), parent: max(0, row.int64(1)), title: title,
+      poster: HotlineServerText.name(row.text(5) ?? ""), login: row.text(6).map { HotlineServerText.name($0) },
+      address: row.text(7).map { HotlineServerText.name($0) }, posted: Date(timeIntervalSince1970: posted),
+      flags: row.int64(9) & 0xFFFF_FFFF, body: body, size: 0
+    )
+  }
+
+  /// Puts news from another server in place of this one's, in a transaction already going: its
+  /// bundles and categories, numbered anew, with their articles, numbered as they were, so what
+  /// people have read is still read.
+  func writeNews(_ items: [NewsItemCopy], _ articles: [NewsArticleCopy]) throws {
+    guard !items.isEmpty else {
+      return
+    }
+    try self.run("DELETE FROM news_items")
+    let highest = articles.reduce(into: [Int64: Int64]()) { highest, copy in
+      highest[copy.category] = max(highest[copy.category] ?? 0, copy.article.number)
+    }
+    var ids: [Int64: Int64] = [0: 0]
+    // Parents before what's in them, as they were kept.
+    for item in items {
+      guard let parent = ids[item.parent] else {
+        continue
+      }
+      let made = try self.writeNewsItem(item.kind, named: item.name, in: parent, at: .now)
+      ids[item.id] = made.id
+      try self.run(
+        "UPDATE news_items SET guid = ?2, posts = ?3, deletes = ?4, next_article = ?5 WHERE id = ?1",
+        [.integer(made.id), .blob(item.guid), .integer(item.posts), .integer(item.deletes), .integer(max(item.nextArticle, (highest[item.id] ?? 0) + 1))]
+      )
+    }
+    for copy in articles {
+      guard let category = ids[copy.category], let body = copy.article.body else {
+        continue
+      }
+      let article = copy.article
+      try self.insertNewsArticle(
+        in: category, number: article.number, parent: article.parent, title: article.title, poster: article.poster,
+        login: article.login, address: article.address, posted: article.posted, flags: article.flags, body: body
+      )
+    }
+  }
+}
+#endif

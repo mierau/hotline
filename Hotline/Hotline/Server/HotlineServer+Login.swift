@@ -26,8 +26,12 @@ extension HotlineServer {
       switch transaction.type {
       case .agreed:
         await self.agree(transaction, from: id)
-      case .connectionKeepAlive, .getUserNameList, .getFileNameList, .getNewsCategoryNameList, .getMessageBoard:
+      case .connectionKeepAlive, .getUserNameList:
         await self.handleActive(transaction, from: id)
+      case .getFileNameList, .getNewsCategoryNameList, .getMessageBoard:
+        // Answered, as clients wait for them, but with nothing in them until they've agreed, so
+        // what's shared can't be read by someone who never shows up as on.
+        self.reply(to: transaction, in: id)
       default:
         self.replyError(to: transaction, in: id, "Agree to the agreement first.")
       }
@@ -106,12 +110,25 @@ extension HotlineServer {
     case .uploadFolder:
       await self.uploadFolder(transaction, from: id)
     case .getNewsCategoryNameList:
-      // News comes later. An empty list now keeps clients from waiting for one.
-      self.reply(to: transaction, in: id)
+      await self.listNews(transaction, from: id)
+    case .getNewsArticleNameList:
+      await self.listArticles(transaction, from: id)
+    case .getNewsArticleData:
+      await self.readArticle(transaction, from: id)
+    case .postNewsArticle:
+      await self.postArticle(transaction, from: id)
+    case .deleteNewsArticle:
+      await self.deleteArticle(transaction, from: id)
+    case .newNewsFolder:
+      await self.makeNewsItem(.bundle, transaction, from: id)
+    case .newNewsCategory:
+      await self.makeNewsItem(.category, transaction, from: id)
+    case .deleteNewsItem:
+      await self.deleteNewsItem(transaction, from: id)
     case .getMessageBoard:
-      self.reply(to: transaction, in: id) { reply, encoding in
-        reply.setFieldText(type: .data, val: "", encoding: encoding)
-      }
+      await self.messageBoard(transaction, from: id)
+    case .oldPostNews:
+      await self.postToBoard(transaction, from: id)
     case .downloadBanner:
       self.offerBanner(transaction, from: id)
     default:

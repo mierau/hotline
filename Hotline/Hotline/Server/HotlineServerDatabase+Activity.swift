@@ -152,7 +152,8 @@ extension HotlineServerDatabase {
   /// anything else, however much of it there is.
   public func pruneActivity(before date: Date, keepingChat chat: Int, keepingOther other: Int) throws {
     try self.run("DELETE FROM activity WHERE started < ?1 AND NOT (kind = 'visit' AND ended IS NULL)", [.double(date.timeIntervalSince1970)])
-    let chatKinds = "('chat', 'emote')"
+    // Posts too, as what anyone can say, so a flood of them can't push out the rest.
+    let chatKinds = "('chat', 'emote', 'boardPost', 'articlePosted')"
     try self.run("""
       DELETE FROM activity WHERE kind IN \(chatKinds) AND id <= (
         SELECT id FROM activity WHERE kind IN \(chatKinds) ORDER BY id DESC LIMIT 1 OFFSET ?1)

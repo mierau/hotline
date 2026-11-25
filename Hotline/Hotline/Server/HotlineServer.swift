@@ -56,6 +56,8 @@ public actor HotlineServer {
   /// Why transfers being ended are ending, as the host cancelled them, or they got stuck, by
   /// transfer connection, for their activity, once their connections close.
   var transferEndings: [Int: TransferEnding] = [:]
+  /// What each person has posted lately, to the board and the news, however they're connected.
+  var posting: [String: Posting] = [:]
   /// How fast downloads and uploads can go, in all, and for each person, by connection.
   let downloadsRate: HotlineServerRate
   let uploadsRate: HotlineServerRate

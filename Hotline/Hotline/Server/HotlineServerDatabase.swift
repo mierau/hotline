@@ -2,8 +2,8 @@
 import Foundation
 import SQLite3
 
-/// Everything a server keeps that grows: accounts, bans, its activity, what's happened on it, and
-/// its statistics, how busy it's been.
+/// Everything a server keeps that grows: accounts, bans, its activity, what's happened on it, its
+/// statistics, how busy it's been, and its message board and news.
 /// One SQLite file, written ahead (WAL), and moved forward a version at a time with
 /// `user_version`.
 public actor HotlineServerDatabase {
@@ -21,10 +21,16 @@ public actor HotlineServerDatabase {
     case noSuchAccount(String)
     /// It was moved on to a version a newer Hotline made, which this one doesn't know.
     case newerVersion(Int32)
+    /// There's already something in the news by that name, there.
+    case newsItemExists
+    /// There's no such bundle or category in the news.
+    case noSuchNewsItem
+    /// The news has as much as a server keeps, there or in all.
+    case newsFull
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 1
+  static let currentVersion: Int32 = 2
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -193,6 +199,10 @@ public actor HotlineServerDatabase {
       for (hour, counts) in contents.statistics {
         try self.add(counts, to: hour)
       }
+      for post in contents.boardPosts.prefix(Self.boardPostsKept).reversed() {
+        _ = try self.writeBoardPost(name: post.name, login: post.login, address: post.address, said: post.said, at: post.posted)
+      }
+      try self.writeNews(contents.newsItems, contents.newsArticles)
     }
     if let last = contents.activity.map(\.id).max() {
       self.activity.advance(past: last)
@@ -229,8 +239,8 @@ public actor HotlineServerDatabase {
     guard let db = self.db else {
       return
     }
-    let path = url.path(percentEncoded: false).replacingOccurrences(of: "'", with: "''")
-    try Self.execute("VACUUM INTO '\(path)'", on: db)
+    _ = db
+    try self.run("VACUUM INTO ?1", [.text(url.path(percentEncoded: false))])
   }
 
   // MARK: - Statements
@@ -305,6 +315,10 @@ public actor HotlineServerDatabase {
   }
 
   private func bind(_ values: [Value], to statement: OpaquePointer) throws {
+    try Self.bind(values, to: statement, in: self.db)
+  }
+
+  private static func bind(_ values: [Value], to statement: OpaquePointer, in db: OpaquePointer?) throws {
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     for (index, value) in values.enumerated() {
       let position = Int32(index + 1)
@@ -325,7 +339,7 @@ public actor HotlineServerDatabase {
         }
       }
       guard result == SQLITE_OK else {
-        throw self.failure()
+        throw Failure.sqlite(code: sqlite3_errcode(db), message: db.map { String(cString: sqlite3_errmsg($0)) } ?? "")
       }
     }
   }
@@ -454,6 +468,56 @@ public actor HotlineServerDatabase {
       bytes_received INTEGER NOT NULL DEFAULT 0
     );
     """,
+    // The message board, a post to a row, and news: folders of topics, a row each, under their
+    // parent, 0 at the top, and topics' articles, numbered in each, with how long each is. Text a
+    // classic client wrote keeps its bytes too, with their encoding. Ids are never used again, so
+    // one found before a change can't name something else after it. A new server's news starts
+    // with one topic.
+    """
+    CREATE TABLE board_posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      posted REAL NOT NULL,
+      name TEXT NOT NULL,
+      login TEXT,
+      address TEXT,
+      text TEXT NOT NULL,
+      original BLOB,
+      original_encoding INTEGER
+    );
+    CREATE TABLE news_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      parent INTEGER NOT NULL,
+      kind INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      name_key TEXT NOT NULL,
+      guid BLOB NOT NULL,
+      posts INTEGER NOT NULL DEFAULT 1,
+      deletes INTEGER NOT NULL DEFAULT 1,
+      next_article INTEGER NOT NULL DEFAULT 1,
+      created REAL NOT NULL,
+      UNIQUE (parent, name_key)
+    );
+    CREATE TABLE news_articles (
+      topic INTEGER NOT NULL REFERENCES news_items(id) ON DELETE CASCADE,
+      number INTEGER NOT NULL,
+      parent INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      title_original BLOB,
+      poster TEXT NOT NULL,
+      login TEXT,
+      address TEXT,
+      posted REAL NOT NULL,
+      flags INTEGER NOT NULL DEFAULT 0,
+      size INTEGER NOT NULL,
+      body TEXT NOT NULL,
+      body_original BLOB,
+      original_encoding INTEGER,
+      PRIMARY KEY (topic, number)
+    );
+    CREATE INDEX news_articles_by_parent ON news_articles(topic, parent);
+    INSERT INTO news_items (parent, kind, name, name_key, guid, created)
+      VALUES (0, 3, 'General', 'general', randomblob(16), (julianday('now') - 2440587.5) * 86400.0);
+    """,
   ]
 }
 
@@ -467,6 +531,11 @@ extension HotlineServerDatabase {
     public var activity: [HotlineServerActivity] = []
     /// How busy it was, by the hour, as hours since 1970.
     public var statistics: [Int64: HotlineServerStatistics] = [:]
+    /// The message board's posts, the newest first.
+    public var boardPosts: [HotlineServerBoardPost] = []
+    /// News: bundles and categories, parents first, and their articles.
+    var newsItems: [NewsItemCopy] = []
+    var newsArticles: [NewsArticleCopy] = []
   }
 
   /// Reads a database that came from somewhere else, as an imported server's, trusting nothing
@@ -500,8 +569,11 @@ extension HotlineServerDatabase {
       guard version <= Int(Self.currentVersion) else {
         throw Failure.sqlite(code: SQLITE_CANTOPEN, message: "That server was made by a newer Hotline.")
       }
-      // Plain tables only: a virtual one runs code of its own over what it holds.
-      let tables = Set(try Self.select("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE TABLE%'", on: db, { $0.text(0) }).compactMap { $0 })
+      // Plain tables only: a virtual one runs code of its own over what it holds, and one with
+      // hidden or generated columns can make far more than the file holds.
+      let tables = Set(try Self.select("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE TABLE%'", on: db, { $0.text(0) }).compactMap { $0 }.filter { name in
+        (try? Self.select("SELECT COUNT(*) FROM pragma_table_xinfo(?1) WHERE hidden != 0", on: db, values: [.text(name)]) { $0.int(0) }.first) == 0
+      })
 
       var contents = Contents()
       var keys = Set<String>()
@@ -542,8 +614,33 @@ extension HotlineServerDatabase {
         }
         contents.statistics = Dictionary(rows, uniquingKeysWith: +)
       }
+      if tables.contains("board_posts") {
+        contents.boardPosts = try Self.select("SELECT id, posted, name, login, address, text, original, original_encoding FROM board_posts ORDER BY id DESC LIMIT \(Self.boardPostsKept)", on: db) { row in
+          Self.untrustedBoardPost(from: row)
+        }.compactMap { $0 }
+      }
+      (contents.newsItems, contents.newsArticles) = try Self.untrustedNews(from: db, tables: tables)
       return contents
     }
+  }
+
+  /// A post as a server would have kept it, from a row of one that came from elsewhere, tidied
+  /// as it would have been when posted, or nil for one no server could have.
+  private static func untrustedBoardPost(from row: Row) -> HotlineServerBoardPost? {
+    guard let posted = Self.date(row.double(1)) else {
+      return nil
+    }
+    let original = row.blob(6).map { Array($0.prefix(HotlineServer.boardPostLimit)) }
+    let code = row.optionalInt64(7).map { $0 == 2 ? Int64(2) : Int64(1) }
+    var said = HotlineServerTextEncodingCode.said(String((row.text(5) ?? "").prefix(HotlineServer.boardPostLimit)), original: original.map { Data($0) }, code: original == nil ? nil : code)
+    said = HotlineServerText.text(said, limit: HotlineServer.boardPostLimit)
+    guard !said.text.isEmpty else {
+      return nil
+    }
+    return HotlineServerBoardPost(
+      id: 0, posted: posted, name: HotlineServerText.name(row.text(2) ?? ""),
+      login: row.text(3).map { HotlineServerText.name($0) }, address: row.text(4).map { HotlineServerText.name($0) }, said: said
+    )
   }
 
   /// An account as a server would have made it, from a row of one that came from elsewhere, or
@@ -606,13 +703,14 @@ extension HotlineServerDatabase {
     seconds.isFinite && abs(seconds) < 1e11 ? Date(timeIntervalSince1970: seconds) : nil
   }
 
-  static func select<T>(_ sql: String, on db: OpaquePointer, _ read: (Row) -> T) throws -> [T] {
+  static func select<T>(_ sql: String, on db: OpaquePointer, values: [Value] = [], _ read: (Row) -> T) throws -> [T] {
     var statement: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
       sqlite3_finalize(statement)
       throw Failure.sqlite(code: sqlite3_errcode(db), message: "That isn't a server's database.")
     }
     defer { sqlite3_finalize(statement) }
+    try Self.bind(values, to: statement, in: db)
     var results: [T] = []
     while true {
       switch sqlite3_step(statement) {

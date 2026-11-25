@@ -1218,6 +1218,17 @@ public final class HotlineServerShare: Sendable {
 
   /// What a client could mean by `bytes`: the name in UTF-8, if it is, as it writes, and in Mac OS
   /// Roman, which every byte is.
+  /// Which of `names` `part` names, as a client would have it from a list: the same name, in
+  /// UTF-8 or as it writes, or, failing that, in lossy Mac OS Roman, as clients send what they
+  /// can't spell that way, with "?" for it. For news, as files are matched by `match(_:in:)`.
+  static func match(_ part: [UInt8], among names: [String], encoding: HotlineTextEncoding) -> Int? {
+    let readings = Self.readings(of: part, encoding: encoding)
+    if let exact = names.firstIndex(where: { readings.contains($0) }) {
+      return exact
+    }
+    return names.firstIndex { encoding.bytes($0) == part || HotlineTextEncoding.macOSRoman.bytes($0) == part }
+  }
+
   static func readings(of bytes: [UInt8], encoding: HotlineTextEncoding) -> [String] {
     var readings: [String] = []
     if let utf8 = String(validating: bytes, as: UTF8.self) {
