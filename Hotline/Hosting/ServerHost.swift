@@ -52,6 +52,9 @@ final class ServerHost {
   private(set) var accountsVersion = 0
   /// How many accounts there are, once they've been counted.
   private(set) var accountCount: Int?
+  /// How many posts the board has, and topics and articles the news has, once they've been
+  /// counted, which `countNews()` does.
+  var newsCounts: NewsCounts?
   /// Goes up whenever activity's written, so whatever shows it looks again.
   private(set) var activityVersion = 0
   /// Who the Activity window should show, when something asked it to show someone.

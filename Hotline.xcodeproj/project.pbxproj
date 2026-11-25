@@ -130,6 +130,8 @@
 		DA4335E330B69D6A000179F6 /* HotlineServerNews.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335E230B69D6A000179F6 /* HotlineServerNews.swift */; };
 		DA4335E530B69D96000179F6 /* HotlineServerDatabase+News.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335E430B69D96000179F6 /* HotlineServerDatabase+News.swift */; };
 		DA4335E730B69DC5000179F6 /* HotlineServer+News.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335E630B69DC5000179F6 /* HotlineServer+News.swift */; };
+		DA4335EB30B69F59000179F6 /* ServerHost+News.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335EA30B69F59000179F6 /* ServerHost+News.swift */; };
+		DA4335ED30B69F66000179F6 /* HostNewsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335EC30B69F66000179F6 /* HostNewsPage.swift */; };
 		DA4B8F3A2EA6FB3C00CBFD53 /* iOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */; platformFilter = ios; };
 		DA4F2BF82B16A17200D8ADDC /* HotlineProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */; };
 		DA4F2C012B1A558E00D8ADDC /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2C002B1A558E00D8ADDC /* ChatView.swift */; platformFilter = ios; };
@@ -379,6 +381,8 @@
 		DA4335E230B69D6A000179F6 /* HotlineServerNews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineServerNews.swift; sourceTree = "<group>"; };
 		DA4335E430B69D96000179F6 /* HotlineServerDatabase+News.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HotlineServerDatabase+News.swift"; sourceTree = "<group>"; };
 		DA4335E630B69DC5000179F6 /* HotlineServer+News.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HotlineServer+News.swift"; sourceTree = "<group>"; };
+		DA4335EA30B69F59000179F6 /* ServerHost+News.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ServerHost+News.swift"; sourceTree = "<group>"; };
+		DA4335EC30B69F66000179F6 /* HostNewsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostNewsPage.swift; sourceTree = "<group>"; };
 		DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iOSApp.swift; sourceTree = "<group>"; };
 		DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineProtocol.swift; sourceTree = "<group>"; };
 		DA4F2C002B1A558E00D8ADDC /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
@@ -574,6 +578,7 @@
 				DA4331C830B2A874000179F6 /* ServerHost+Banners.swift */,
 				DA43338D30B506B9000179F6 /* HostServerRow.swift */,
 				DA4335C630B63FC8000179F6 /* ServerHost+Files.swift */,
+				DA4335EA30B69F59000179F6 /* ServerHost+News.swift */,
 			);
 			path = Hosting;
 			sourceTree = "<group>";
@@ -613,6 +618,7 @@
 				DA4331DA30B2A87E000179F6 /* HostSettingsView.swift */,
 				DA4335C830B63FE6000179F6 /* HostFilesPage.swift */,
 				DA4335CA30B63FF8000179F6 /* HostTransfersSheet.swift */,
+				DA4335EC30B69F66000179F6 /* HostNewsPage.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -1198,6 +1204,7 @@
 				DA32CD4B2B29318E0053B98B /* FileInfo.swift in Sources */,
 				DAF5BC6C2EC2727700551E4D /* ConnectView.swift in Sources */,
 				DA4331D330B2A87B000179F6 /* HostMenuBar.swift in Sources */,
+				DA4335ED30B69F66000179F6 /* HostNewsPage.swift in Sources */,
 				7D7AFEB7DF73D88A4C75F882 /* ServerSuggestions.swift in Sources */,
 				9618C46F9D5DFA8A622BE24D /* ServerTheme.swift in Sources */,
 				DA20BBE12BF5237600B94E7C /* Bookmark.swift in Sources */,
@@ -1300,6 +1307,7 @@
 				DA0D698D2B1E7CF700C71DF5 /* UsersView.swift in Sources */,
 				DA4335C530B63E33000179F6 /* HotlineServer+FolderTransfers.swift in Sources */,
 				DA4331DD30B2A881000179F6 /* HotlineServer.swift in Sources */,
+				DA4335EB30B69F59000179F6 /* ServerHost+News.swift in Sources */,
 				DAE735052B3218D8000C56F6 /* NewsView.swift in Sources */,
 				DA5268A52EB0743000DCB941 /* FileItemView.swift in Sources */,
 				DAA98C3F2F479C20002C6334 /* FilesGridView.swift in Sources */,

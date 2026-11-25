@@ -31,6 +31,8 @@ struct HostSettingsView: View {
             HostAppearancePage(host: self.host)
           case .files:
             HostFilesPage(host: self.host)
+          case .news:
+            HostNewsPage(host: self.host)
           case .advanced:
             HostAdvancedPage(host: self.host)
           }
@@ -69,6 +71,10 @@ private struct HostSettingsHome: View {
         NavigationLink(value: HostSettingsPage.files) {
           HostSetupRow(symbol: "folder.fill", color: .blue, title: "Files", summary: self.host.filesSummary, warns: self.host.filesProblem != nil)
         }
+        // In a color of its own, as Audience's can be orange, blue or green.
+        NavigationLink(value: HostSettingsPage.news) {
+          HostSetupRow(symbol: "newspaper.fill", color: .purple, title: "News", summary: self.host.newsSummary)
+        }
         // The same accounts window as for other servers, so a sheet, not a page. In Hotline's red,
         // as admins' names are.
         Button {
@@ -104,6 +110,9 @@ private struct HostSettingsHome: View {
     .formStyle(.grouped)
     .task(id: self.host.accountsVersion) {
       await self.host.countAccounts()
+    }
+    .task(id: self.host.activityVersion) {
+      await self.host.countNews()
     }
     .sheet(isPresented: self.$managingAccounts) {
       AccountManagerView()
