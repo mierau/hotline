@@ -90,9 +90,9 @@ struct TrackerView: View {
     }
   }
   
-  /// The servers Bonjour's found, but your own, which is at the top of the list.
+  /// The servers Bonjour's found, your own too, while it's discoverable, as Macs nearby find it.
   private var bonjourServers: [BonjourState.BonjourServer] {
-    AppState.shared.bonjourState.discoveredServers.filter { !ServerHost.shared.isThisServer(address: $0.address, port: $0.port) }
+    AppState.shared.bonjourState.discoveredServers
   }
 
   var bonjourRowView: some View {
@@ -205,7 +205,7 @@ struct TrackerView: View {
         // By name, so a server found again, on another interface or at a new address, is the
         // same row.
         ForEach(self.bonjourServers) { record in
-          BonjourServerRow(server: record)
+          BonjourServerRow(server: record, isThisMac: ServerHost.shared.isThisServer(address: record.address, port: record.port))
             .tag(TrackerSelection.bonjourServer(record))
             .padding(.leading, 16 + 8 + 10)
         }

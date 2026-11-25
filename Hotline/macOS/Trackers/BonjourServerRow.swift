@@ -4,6 +4,9 @@ struct BonjourServerRow: View {
   @Environment(\.openWindow) private var openWindow
   
   let server: BonjourState.BonjourServer
+  /// Whether it's the server this Mac hosts, which is tagged, as its card at the top of the list
+  /// is the same server.
+  var isThisMac = false
 
   /// Whether its TXT record says the port it takes TLS on, or it's been connected to over TLS.
   private var isSecure: Bool {
@@ -26,6 +29,15 @@ struct BonjourServerRow: View {
           .truncationMode(.tail)
       }
       Spacer(minLength: 0)
+      if self.isThisMac {
+        Text("This Mac")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 1)
+          .background(Capsule().fill(.quaternary))
+          .fixedSize()
+      }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
