@@ -11,11 +11,11 @@ extension HotlineServer {
   /// in it now is what's sent, as the reply says how many things that is, and a file that's gone by
   /// the time it's sent goes empty. An empty folder has nothing to fetch.
   func downloadFolder(_ request: HotlineTransaction, from id: Int) async {
-    guard let session = self.sessions[id], let (share, name, path) = self.target(of: request, from: id) else {
+    guard let session = self.sessions[id], let (share, name, path) = self.transferTarget(of: request, from: id, isFolder: true) else {
       return
     }
     if let refusal = self.folderOfferRefusal(for: id) ?? self.offerRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: true, saying: refusal)
       return
     }
     let asker = self.asker(session)
@@ -28,10 +28,10 @@ extension HotlineServer {
     case .success(let found):
       folder = found
     case .failure(.tooBig):
-      self.replyError(to: request, in: id, "That folder has too much in it to download at once.")
+      self.refuseTransfer(request, from: id, isFolder: true, saying: "That folder has too much in it to download at once.")
       return
     case .failure(let failure):
-      self.replyError(to: request, in: id, Self.saying(failure))
+      self.refuseTransfer(request, from: id, isFolder: true, saying: Self.saying(failure))
       return
     }
     if folder.items.isEmpty {
@@ -42,7 +42,7 @@ extension HotlineServer {
       return
     }
     if let refusal = self.folderOfferRefusal(for: id, items: folder.items.count) ?? self.offerRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: true, saying: refusal)
       return
     }
     let download = FolderDownload(name: name, path: path, shownPath: folder.shownPath, items: folder.items, size: Int64(folder.size))
@@ -85,12 +85,12 @@ extension HotlineServer {
       return
     }
     guard let share = self.files else {
-      self.replyError(to: request, in: id, Self.notSharing)
+      self.refuseTransfer(request, from: id, isFolder: true, saying: Self.notSharing)
       return
     }
     guard let field = request.getField(type: .fileName), !field.data.isEmpty, field.data.count <= 1_024,
           let path = HotlineServerShare.Path(field: request.getField(type: .filePath)) else {
-      self.replyError(to: request, in: id, Self.saying(.badName))
+      self.refuseTransfer(request, from: id, isFolder: true, saying: Self.saying(.badName))
       return
     }
     let name = self.text(Array(field.data), from: session)
@@ -98,11 +98,11 @@ extension HotlineServer {
     let count = max(0, request.getField(type: .folderItemCount)?.getInteger() ?? 0)
     let size = Int64(request.getField(type: .transferSize)?.getInteger() ?? 0)
     guard count <= HotlineServerShare.maxFolderItems else {
-      self.replyError(to: request, in: id, "That folder has too much in it to upload at once.")
+      self.refuseTransfer(request, from: id, isFolder: true, saying: "That folder has too much in it to upload at once.")
       return
     }
     if let refusal = self.uploadRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: true, saying: refusal)
       return
     }
     let asker = self.asker(session)
@@ -124,7 +124,7 @@ extension HotlineServer {
     case .success(let found):
       incoming = found
     case .failure(let failure):
-      self.replyError(to: request, in: id, Self.saying(failure))
+      self.refuseTransfer(request, from: id, isFolder: true, saying: Self.saying(failure))
       return
     }
     if count == 0 {
@@ -133,11 +133,11 @@ extension HotlineServer {
       return
     }
     if self.isUploading(to: incoming.key) {
-      self.replyError(to: request, in: id, "That folder is already being uploaded.")
+      self.refuseTransfer(request, from: id, isFolder: true, saying: "That folder is already being uploaded.")
       return
     }
     if let refusal = self.uploadRefusal(for: id) ?? self.offerRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: true, saying: refusal)
       return
     }
     let upload = FolderUpload(name: name, path: path, merging: merging, count: count, shownPath: incoming.shownPath, key: incoming.key, size: size)

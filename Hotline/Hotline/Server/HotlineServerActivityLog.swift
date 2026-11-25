@@ -28,8 +28,8 @@ final class HotlineServerActivityLog: Sendable {
     var nextID: Int64
     /// Entries to write, new and changed, by id.
     var waiting: [Int64: HotlineServerActivity] = [:]
-    /// Visits going on, by id.
-    var visits: [Int64: HotlineServerActivity] = [:]
+    /// What's going on, visits and transfers, by id.
+    var ongoing: [Int64: HotlineServerActivity] = [:]
     var runs: [Run: Counting] = [:]
     /// How many runs of each kind are being counted.
     var runsOfKind: [HotlineServerActivity.Kind: Int] = [:]
@@ -68,28 +68,53 @@ final class HotlineServerActivityLog: Sendable {
     }
   }
 
-  /// Notes someone came in, and gives back their visit's id, to end it with when they leave.
-  func beginVisit(_ visit: HotlineServerActivity) -> Int64 {
+  /// Notes something that goes on for a while, like a visit or a download, and gives back its id,
+  /// to change it with as it goes, and end it with.
+  func begin(_ entry: HotlineServerActivity) -> Int64 {
     self.state.withLock { state in
       let id = state.nextID
       state.nextID += 1
-      let visit = visit.with(id: id)
-      state.visits[id] = visit
-      // A visit's always written, however much is waiting, as it's who was on.
-      state.waiting[id] = visit
+      let entry = entry.with(id: id)
+      state.ongoing[id] = entry
+      // Always written, however much is waiting, as it's who was on, and what they did.
+      state.waiting[id] = entry
       return id
     }
   }
 
-  /// Notes someone left.
-  func endVisit(_ id: Int64, at date: Date = .now) {
+  /// Changes something that's still going on.
+  func change(_ id: Int64, _ change: (inout HotlineServerActivity) -> Void) {
     self.state.withLock { state in
-      guard var visit = state.visits.removeValue(forKey: id) else {
+      guard var entry = state.ongoing[id] else {
         return
       }
-      visit.ended = date
-      state.waiting[id] = visit
+      change(&entry)
+      state.ongoing[id] = entry
+      state.waiting[id] = entry
     }
+  }
+
+  /// Notes something going on ended, as `change` says how, unless it's ended already, as a
+  /// download that finished has by the time its connection closes.
+  func end(_ id: Int64, at date: Date = .now, _ change: (inout HotlineServerActivity) -> Void = { _ in }) {
+    self.state.withLock { state in
+      guard var entry = state.ongoing.removeValue(forKey: id) else {
+        return
+      }
+      entry.ended = date
+      change(&entry)
+      state.waiting[id] = entry
+    }
+  }
+
+  /// Notes someone came in, and gives back their visit's id, to end it with when they leave.
+  func beginVisit(_ visit: HotlineServerActivity) -> Int64 {
+    self.begin(visit)
+  }
+
+  /// Notes someone left.
+  func endVisit(_ id: Int64, at date: Date = .now) {
+    self.end(id, at: date)
   }
 
   /// Counts something that keeps happening: into the run of it going on, if the last was less

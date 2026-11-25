@@ -53,6 +53,9 @@ public actor HotlineServer {
   var parked: [UInt32: CheckedContinuation<Bool, Never>] = [:]
   /// Downloads and uploads going, by transfer connection.
   var running: [Int: Running] = [:]
+  /// Why transfers being ended are ending, as the host cancelled them, or they got stuck, by
+  /// transfer connection, for their activity, once their connections close.
+  var transferEndings: [Int: TransferEnding] = [:]
   /// How fast downloads and uploads can go, in all, and for each person, by connection.
   let downloadsRate: HotlineServerRate
   let uploadsRate: HotlineServerRate
@@ -155,8 +158,8 @@ public actor HotlineServer {
     }
     try await self.prepareAccounts()
     try await self.loadBans()
-    // Visits a run before never ended, as when Hotline quit without stopping it.
-    try await self.database.endUnfinishedVisits()
+    // Visits and transfers a run before never ended, as when Hotline quit without stopping it.
+    try await self.database.endUnfinished()
     // Whatever a run before left counted, nothing's open yet.
     self.gate.reset()
     try await self.listen()

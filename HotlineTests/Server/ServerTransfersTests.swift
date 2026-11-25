@@ -35,7 +35,7 @@ struct ServerTransfersTests {
     await local.server.writeActivity()
     #expect(try await local.database.statistics(since: .distantPast).downloads == 1)
     let activity = try await local.database.activity(of: nil, limit: 100)
-    #expect(activity.contains { $0.kind == .downloaded && $0.parts == ["Archive.sit", String(body.count + 9)] })
+    #expect(activity.contains { $0.kind == .downloaded && $0.transfer == HotlineServerActivity.Transfer(path: "Archive.sit", done: Int64(body.count + 9), size: Int64(body.count + 9), status: .finished) })
     #expect(await local.server.offers.isEmpty)
   }
 
@@ -167,7 +167,7 @@ struct ServerTransfersTests {
     await local.server.writeActivity()
     #expect(try await local.database.statistics(since: .distantPast).uploads == 1)
     let activity = try await local.database.activity(of: nil, limit: 100)
-    #expect(activity.contains { $0.kind == .uploaded && $0.parts == ["Uploads/Notes.txt", String(body.count + 6)] })
+    #expect(activity.contains { $0.kind == .uploaded && $0.transfer?.path == "Uploads/Notes.txt" && $0.transfer?.done == Int64(body.count + 6) && $0.transfer?.status == .finished })
   }
 
   @Test func uploadsGoOnlyWhereTheyreAllowedAndNeverOverAnything() async throws {
@@ -565,7 +565,7 @@ struct ServerTransfersTests {
     #expect(try await local.database.statistics(since: .distantPast).downloads == 3)
     let activity = try await local.database.activity(of: nil, limit: 100)
     #expect(activity.count { $0.kind == .downloaded } == 1)
-    #expect(activity.contains { $0.kind == .downloaded && $0.parts.first == "Stuff" })
+    #expect(activity.contains { $0.kind == .downloaded && $0.transfer?.path == "Stuff" && $0.transfer?.isFolder == true })
   }
 
   @Test func aDropBoxCantBeDownloadedAsAFolderByThoseWhoCantSeeIn() async throws {
@@ -613,7 +613,7 @@ struct ServerTransfersTests {
     await local.server.writeActivity()
     #expect(try await local.database.statistics(since: .distantPast).uploads == 3)
     let activity = try await local.database.activity(of: nil, limit: 100)
-    #expect(activity.contains { $0.kind == .uploaded && $0.parts.first == "Uploads/Album" })
+    #expect(activity.contains { $0.kind == .uploaded && $0.transfer?.path == "Uploads/Album" && $0.transfer?.isFolder == true })
   }
 
   @Test func aFolderUploadAddsToOneThatsThereOnlyWhenAskedAndPicksUpWhatsPartlyThere() async throws {
@@ -673,6 +673,163 @@ struct ServerTransfersTests {
 
   /// A server sharing `shared`, with changes allowed, if asked, and anything else as `configure`
   /// has it.
+  // MARK: - In the Activity
+
+  @Test func aTransferIsOneEntryFromWhenItsAskedForToHowItEnded() async throws {
+    let shared = try SharedFolder()
+    try shared.file("Big.bin", data: Self.bytes(2_000_000))
+    try shared.file("Small.txt", data: Self.bytes(1_000))
+    let local = try await Self.serve(shared) { $0.files.downloads.bytesPerSecondPerPerson = 100_000 }
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+
+    // Noted as soon as it's asked for.
+    let offered = try #require(try await ada.client.downloadFile(name: "Big.bin", path: []))
+    var entry = try #require(try await Self.entry(for: "Big.bin", on: local))
+    #expect(entry.kind == .downloaded)
+    #expect(entry.name == "Ada")
+    #expect(entry.ended == nil)
+    #expect(entry.transfer?.status == .asked)
+    #expect(entry.transfer?.size == 2_000_000)
+
+    // Then going, and once the host cancels it, ended, by them, with how much went.
+    let socket = try await Self.transfer(offered.referenceNumber, on: local)
+    let going = try #require(await eventually { await local.server.transfers().first { $0.done > 0 } })
+    entry = try #require(try await Self.entry(for: "Big.bin", on: local))
+    #expect(entry.transfer?.status == .going)
+    await local.server.cancelTransfer(going.id)
+    _ = await Self.readAll(socket)
+    await Self.settled(local)
+    entry = try #require(try await Self.entry(for: "Big.bin", on: local))
+    #expect(entry.ended != nil)
+    #expect(entry.transfer?.status == .cancelled)
+    #expect(entry.actor == HotlineServerVisitor.host)
+    #expect((entry.transfer?.done ?? 0) > 0)
+    #expect((entry.transfer?.done ?? 0) < Int64(offered.transferSize))
+
+    // One whose connection closes partway stopped, as they cancelled it, or lost their way here.
+    let again = try #require(try await ada.client.downloadFile(name: "Big.bin", path: []))
+    let closing = try await Self.transfer(again.referenceNumber, on: local)
+    _ = try await closing.read(upTo: 1_000)
+    await closing.close()
+    await Self.settled(local)
+    entry = try #require(try await Self.entry(for: "Big.bin", on: local))
+    #expect(entry.transfer?.status == .stopped)
+    #expect(entry.actor == nil)
+
+    // And one that finishes, finished, with all of it.
+    let small = try #require(try await ada.client.downloadFile(name: "Small.txt", path: []))
+    let here = try SharedFolder()
+    _ = try await Self.download(small, from: local, to: here.folder.appending(component: "Small.txt"))
+    await Self.settled(local)
+    entry = try #require(try await Self.entry(for: "Small.txt", on: local))
+    #expect(entry.transfer?.status == .finished)
+    #expect(entry.transfer?.done == 1_000)
+    #expect(entry.transfer?.size == 1_000)
+    #expect(try await local.database.activity(of: nil, limit: 100).count { $0.transfer?.path == "Small.txt" } == 1)
+  }
+
+  @Test func transfersThatNeverGoSayWhyTheyEnded() async throws {
+    let shared = try SharedFolder()
+    for name in ["One.txt", "Two.txt", "Three.txt", "Four.txt"] {
+      try shared.file(name, data: Self.bytes(5_000))
+    }
+    let local = try await Self.serve(shared) { $0.files.downloads.atOncePerPerson = 1 }
+    let ada = try await local.connect(name: "Ada")
+    let bea = try await local.connect(name: "Bea")
+
+    // Ada's first is her turn, and never picked up; her second waits in line, and she takes it
+    // back. Bea asks for one and leaves.
+    _ = try await ada.client.downloadFile(name: "One.txt", path: [])
+    let second = try #require(try await ada.client.downloadFile(name: "Two.txt", path: []))
+    #expect(second.waitingCount == 1)
+    await ada.client.killDownload(reference: second.referenceNumber)
+    _ = try await bea.client.downloadFile(name: "Three.txt", path: [])
+    await bea.disconnect()
+    #expect(await eventually { try? await Self.entry(for: "Three.txt", on: local)?.transfer?.status == .left ? true : nil } == true)
+    await local.server.dropExpiredOffers(now: .now + .seconds(600))
+    #expect(try await Self.entry(for: "One.txt", on: local)?.transfer?.status == .expired)
+    #expect(try await Self.entry(for: "Two.txt", on: local)?.transfer?.status == .withdrawn)
+
+    // And one still waiting as the server stops ends with it.
+    _ = try await ada.client.downloadFile(name: "Four.txt", path: [])
+    await local.stop()
+    let entry = try await local.database.activity(of: nil, limit: 100).first { $0.transfer?.path == "Four.txt" }
+    #expect(entry?.transfer?.status == .serverStopped)
+    #expect(entry?.ended != nil)
+  }
+
+  @Test func refusedTransfersAreNotedWithWhyAndCountedWhenTheyKeepComing() async throws {
+    let shared = try SharedFolder()
+    let local = try await Self.serve(shared)
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+
+    var told: String?
+    for _ in 0..<3 {
+      do {
+        _ = try await ada.client.downloadFile(name: "Secret.txt", path: ["Private"])
+      } catch HotlineClientError.serverError(_, let message) {
+        told = message
+      }
+    }
+    await #expect(throws: HotlineClientError.self) {
+      _ = try await ada.client.uploadFile(name: "Notes.txt", path: [], size: 10)
+    }
+    await local.server.writeActivity()
+    let refused = try await local.database.activity(of: nil, limit: 100).filter { $0.kind == .transferRefused }
+    let download = try #require(refused.first { $0.refusedTransfer?.isUpload == false })
+    #expect(download.refusedTransfer?.path == "Private/Secret.txt")
+    #expect(download.refusedTransfer?.reason == told)
+    #expect(download.count == 3)
+    #expect(download.name == "Ada")
+    #expect(refused.contains { $0.refusedTransfer?.isUpload == true && $0.refusedTransfer?.path == "Notes.txt" })
+  }
+
+  @Test func theActivitySaysHowEachTransferWent() {
+    let ada = HotlineServerVisitor.account("ada")
+    func line(_ transfer: HotlineServerActivity.Transfer, kind: HotlineServerActivity.Kind = .downloaded, ended: Bool = true, actor: HotlineServerVisitor.ID? = nil, shownFor shown: HotlineServerVisitor.ID? = ada) -> HostActivityLine {
+      let entry = HotlineServerActivity(kind: kind, visitor: ada, ended: ended ? .now : nil, name: "Ada", login: "ada", detail: transfer.detail, actor: actor)
+      return HostActivityText.line(for: entry, shownFor: shown)
+    }
+    let mb = Int64(1_000_000)
+
+    let asked = line(HotlineServerActivity.Transfer(path: "Music/Song.mp3", size: 4 * mb), ended: false)
+    #expect(asked.title == "Asked to download “Song.mp3”")
+    #expect(asked.subtitle == "In “Music” · 4 MB")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", size: 4 * mb, status: .going), ended: false).title == "Downloading “Song.mp3”")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", size: 4 * mb, status: .going), ended: false, shownFor: nil).title == "Ada is downloading “Song.mp3”")
+
+    let finished = line(HotlineServerActivity.Transfer(path: "Song.mp3", done: 4 * mb, size: 4 * mb, status: .finished))
+    #expect(finished.title == "Downloaded “Song.mp3”")
+    #expect(finished.subtitle == "In the shared folder · 4 MB")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", done: 4 * mb, size: 4 * mb, status: .finished), shownFor: nil).title == "Ada downloaded “Song.mp3”")
+
+    let cancelled = line(HotlineServerActivity.Transfer(path: "Song.mp3", done: mb, size: 4 * mb, status: .cancelled), actor: HotlineServerVisitor.host)
+    #expect(cancelled.title == "Started downloading “Song.mp3”")
+    #expect(cancelled.subtitle == "Cancelled by you · In the shared folder · 1 MB of 4 MB")
+    #expect(line(HotlineServerActivity.Transfer(path: "Uploads/Album", size: 4 * mb, status: .withdrawn, isFolder: true), kind: .uploaded).title == "Asked to upload the folder “Album”")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", done: mb, size: 4 * mb, status: .stopped)).subtitle == "Stopped before it finished · In the shared folder · 1 MB of 4 MB")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", size: 4 * mb, status: .expired)).subtitle == "Not picked up in time · In the shared folder")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", done: mb, size: 4 * mb, status: .going)).subtitle == "Ended when your server turned off · In the shared folder · 1 MB of 4 MB")
+    #expect(line(HotlineServerActivity.Transfer(path: "Cover.jpg", done: 9_000, size: 9_000, status: .finished, isPreview: true)).title == "Previewed “Cover.jpg”")
+
+    let refused = HotlineServerActivity.RefusedTransfer(isUpload: false, path: "Private/Secret.txt", isFolder: false, reason: "That file or folder can't be found.")
+    let entry = HotlineServerActivity(kind: .transferRefused, visitor: ada, started: .now.addingTimeInterval(-30), ended: .now, name: "Ada", detail: refused.detail, count: 3)
+    let refusal = HostActivityText.line(for: entry, shownFor: nil)
+    #expect(refusal.title == "Ada couldn't download “Secret.txt” 3 times")
+    #expect(refusal.subtitle == "That file or folder can't be found · In under a minute")
+  }
+
+  /// The latest entry in the activity for a download or upload of `path`, once what's waiting is
+  /// written.
+  static func entry(for path: String, on local: LocalServer) async throws -> HotlineServerActivity? {
+    await local.server.writeActivity()
+    return try await local.database.activity(of: nil, limit: 200).first { $0.transfer?.path == path }
+  }
+
   static func serve(_ shared: SharedFolder, changes: Bool = false, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
     let local = try await LocalServer.start {
       $0.files.isOn = true

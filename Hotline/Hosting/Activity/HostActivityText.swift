@@ -130,15 +130,32 @@ enum HostActivityText {
       return HostActivityLine(symbol: symbol, title: title)
 
     case .downloaded, .uploaded:
-      let parts = entry.parts
-      let path = parts.first ?? ""
-      let size = parts.count > 1 ? Int64(parts[1]).map { $0.formatted(.byteCount(style: .file)) } : nil
-      let did = entry.kind == .downloaded ? "Downloaded" : "Uploaded"
-      let line = "\(did) “\(self.itemName(path))”"
+      let transfer = entry.transfer ?? HotlineServerActivity.Transfer(path: "", size: 0, status: .finished)
+      let line = self.transferLine(transfer, isUpload: entry.kind == .uploaded, ended: entry.ended != nil, byYou: entry.actor == HotlineServerVisitor.host)
+      // "Downloading" on its own, and "Ada is downloading" for everyone.
+      let doing = line.isGoing ? "is " : ""
       return HostActivityLine(
-        symbol: entry.kind == .downloaded ? "arrow.down.circle" : "arrow.up.circle",
+        symbol: line.symbol,
+        tone: line.tone,
+        title: everyone ? "\(subject) \(doing)\(self.lowercasedFirst(line.title))" : line.title,
+        subtitle: self.joined(line.outcome, self.itemFolder(transfer.path), line.amount)
+      )
+
+    case .transferRefused:
+      guard let refused = entry.refusedTransfer else {
+        let refused = "Refused \(count.formatted()) downloads and uploads"
+        return HostActivityLine(symbol: "nosign", tone: .warning, title: refused, subtitle: self.joined("From many places", self.span(entry)))
+      }
+      let name = self.itemName(refused.path)
+      let what = name.isEmpty ? "something" : refused.isFolder ? "the folder “\(name)”" : "“\(name)”"
+      let tried = count == 1 ? "" : " \(count.formatted()) times"
+      let line = "Couldn't \(refused.isUpload ? "upload" : "download") \(what)\(tried)"
+      return HostActivityLine(
+        symbol: "nosign",
+        tone: .warning,
         title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
-        subtitle: self.joined(self.itemFolder(path), size)
+        // What they were told, without its last full stop, as it's one part of a line of them.
+        subtitle: self.joined(refused.reason.hasSuffix(".") ? String(refused.reason.dropLast()) : refused.reason, self.span(entry))
       )
 
     case .fileDeleted, .fileRenamed, .fileMoved, .folderMade:
@@ -161,6 +178,57 @@ enum HostActivityText {
         subtitle: entry.kind == .fileMoved ? nil : self.itemFolder(from)
       )
     }
+  }
+
+  /// A download or upload, as its line says it: what they did, as far as it went, as its title,
+  /// and how it ended, unless it finished, and how much went, for under it.
+  private static func transferLine(_ transfer: HotlineServerActivity.Transfer, isUpload: Bool, ended: Bool, byYou: Bool) -> (symbol: String, tone: HostActivityLine.Tone, title: String, isGoing: Bool, outcome: String?, amount: String?) {
+    let name = self.itemName(transfer.path)
+    let what = transfer.isFolder ? "the folder “\(name)”" : "“\(name)”"
+    let symbol = transfer.isPreview ? "eye" : isUpload ? "arrow.up.circle" : "arrow.down.circle"
+    // As a verb: download, upload or preview, and how it's said as it goes, and once it's done.
+    let (verb, going, done) = transfer.isPreview ? ("preview", "Previewing", "Previewed")
+      : isUpload ? ("upload", "Uploading", "Uploaded")
+      : ("download", "Downloading", "Downloaded")
+    let size = transfer.size.formatted(.byteCount(style: .file))
+    let sofar = "\(transfer.done.formatted(.byteCount(style: .file))) of \(size)"
+
+    // Still going on.
+    if !ended, transfer.status.isOngoing {
+      let isGoing = transfer.status == .going
+      return (symbol, .plain, isGoing ? "\(going) \(what)" : "Asked to \(verb) \(what)", isGoing, nil, transfer.size > 0 ? size : nil)
+    }
+    if transfer.status == .finished {
+      return (symbol, .plain, "\(done) \(what)", false, nil, transfer.done.formatted(.byteCount(style: .file)))
+    }
+    // Ended before it finished: as far as it got, and how.
+    let started = transfer.done > 0
+    let title = started ? "Started \(self.lowercasedFirst(going)) \(what)" : "Asked to \(verb) \(what)"
+    let amount = started ? sofar : nil
+    let (tone, outcome): (HostActivityLine.Tone, String) = switch transfer.status {
+    case .stopped:
+      (.plain, started ? "Stopped before it finished" : "Stopped before it started")
+    case .cancelled:
+      (.plain, byYou ? "Cancelled by you" : "Cancelled")
+    case .withdrawn:
+      (.plain, "Cancelled before it started")
+    case .left:
+      (.plain, started ? "Left before it finished" : "Left before it started")
+    case .expired:
+      (.plain, "Not picked up in time")
+    case .timedOut:
+      (.warning, "Timed out")
+    case .noRoom:
+      (.warning, "Ran out of disk space")
+    case .failed:
+      (.warning, "Couldn't be finished")
+    case .unshared:
+      (.plain, "Ended when file sharing changed")
+    case .serverStopped, .asked, .going, .finished:
+      // Still going on as the server stopped, however it did.
+      (.plain, "Ended when your server turned off")
+    }
+    return (symbol, tone, title, false, outcome, amount)
   }
 
   /// The name of what a path from the shared folder leads to.

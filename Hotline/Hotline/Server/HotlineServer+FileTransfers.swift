@@ -11,7 +11,7 @@ extension HotlineServer {
   /// place. With resume data, each fork picks up where it says. A preview is only its data, as it
   /// is, and an empty one is nothing at all, with no transfer.
   func downloadFile(_ request: HotlineTransaction, from id: Int) async {
-    guard let session = self.sessions[id], let (share, name, path) = self.target(of: request, from: id) else {
+    guard let session = self.sessions[id], let (share, name, path) = self.transferTarget(of: request, from: id, isFolder: false) else {
       return
     }
     let isPreview = request.getField(type: .fileTransferOptions)?.getInteger() == 2
@@ -26,7 +26,7 @@ extension HotlineServer {
     case .success(let found):
       outgoing = found
     case .failure(let failure):
-      self.replyError(to: request, in: id, Self.saying(failure))
+      self.refuseTransfer(request, from: id, isFolder: false, saying: Self.saying(failure))
       return
     }
     let item = outgoing.item
@@ -38,10 +38,11 @@ extension HotlineServer {
       return
     }
     if let refusal = self.offerRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: false, saying: refusal)
       return
     }
-    let download = Download(name: name, path: path, resume: resume, isPreview: isPreview, shownPath: outgoing.shownPath, size: size)
+    let fileSize = Int64(isPreview ? item.dataSize : item.dataSize + item.resourceSize)
+    let download = Download(name: name, path: path, resume: resume, isPreview: isPreview, shownPath: outgoing.shownPath, size: size, fileSize: fileSize)
     guard let reference = self.offer(.download(download), to: id) else {
       return
     }
@@ -64,19 +65,19 @@ extension HotlineServer {
       return
     }
     guard let share = self.files else {
-      self.replyError(to: request, in: id, Self.notSharing)
+      self.refuseTransfer(request, from: id, isFolder: false, saying: Self.notSharing)
       return
     }
     guard let field = request.getField(type: .fileName), !field.data.isEmpty, field.data.count <= 1_024,
           let path = HotlineServerShare.Path(field: request.getField(type: .filePath)) else {
-      self.replyError(to: request, in: id, Self.saying(.badName))
+      self.refuseTransfer(request, from: id, isFolder: false, saying: Self.saying(.badName))
       return
     }
     let name = self.text(Array(field.data), from: session)
     let resuming = request.getField(type: .fileTransferOptions)?.getInteger() == 1
     let size = Int64(request.getField(type: .transferSize)?.getInteger() ?? 0)
     if let refusal = self.uploadRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: false, saying: refusal)
       return
     }
     let asker = self.asker(session)
@@ -95,17 +96,17 @@ extension HotlineServer {
     case .success(let found):
       incoming = found
     case .failure(let failure):
-      self.replyError(to: request, in: id, Self.saying(failure))
+      self.refuseTransfer(request, from: id, isFolder: false, saying: Self.saying(failure))
       return
     }
     // Two uploads never go to one place, so neither's taken for the other. Into a drop box,
     // someone who can't see in is only told the name's taken.
     if self.isUploading(to: incoming.key) {
-      self.replyError(to: request, in: id, Self.saying(incoming.isIntoDropBox && !asker.seesDropBoxes ? .exists : .busy))
+      self.refuseTransfer(request, from: id, isFolder: false, saying: Self.saying(incoming.isIntoDropBox && !asker.seesDropBoxes ? .exists : .busy))
       return
     }
     if let refusal = self.uploadRefusal(for: id) ?? self.offerRefusal(for: id) {
-      self.replyError(to: request, in: id, refusal)
+      self.refuseTransfer(request, from: id, isFolder: false, saying: refusal)
       return
     }
     let upload = Upload(name: name, path: path, resume: incoming.resume, shownPath: incoming.shownPath, key: incoming.key, size: size)
@@ -118,6 +119,49 @@ extension HotlineServer {
         reply.setFieldData(type: .fileResumeData, val: HotlineServerFlattened.resumeData(resume))
       }
     }
+  }
+
+  // MARK: - Refusing
+
+  /// What a download asks for, as `target` finds it, or nil, refusing it, and noting that, when
+  /// nothing's shared, or it doesn't name anything.
+  func transferTarget(of request: HotlineTransaction, from id: Int, isFolder: Bool) -> (HotlineServerShare, [UInt8], HotlineServerShare.Path)? {
+    guard let share = self.files else {
+      self.refuseTransfer(request, from: id, isFolder: isFolder, saying: Self.notSharing)
+      return nil
+    }
+    guard let name = request.getField(type: .fileName)?.data, !name.isEmpty, name.count <= 255,
+          let path = HotlineServerShare.Path(field: request.getField(type: .filePath)) else {
+      self.refuseTransfer(request, from: id, isFolder: isFolder, saying: Self.saying(.notFound))
+      return nil
+    }
+    return (share, Array(name), path)
+  }
+
+  /// Refuses a download or upload someone asked for, telling them why, and notes it in the
+  /// activity: what they asked for, as they wrote it, and what they were told. The same asked for
+  /// again, and refused again, is counted into one entry while it keeps happening.
+  func refuseTransfer(_ request: HotlineTransaction, from id: Int, isFolder: Bool, saying reason: String) {
+    self.replyError(to: request, in: id, reason)
+    guard let session = self.sessions[id] else {
+      return
+    }
+    let isUpload = request.type == .uploadFile || request.type == .uploadFolder
+    let refused = HotlineServerActivity.RefusedTransfer(isUpload: isUpload, path: self.askedFor(in: request, from: session), isFolder: isFolder, reason: reason)
+    let about = self.entry(.transferRefused, about: session)
+    self.activity.count(.transferRefused, visitor: session.visitor, key: refused.detail, lull: HotlineServerActivityLog.lull) { entry in
+      entry.name = about.name
+      entry.login = about.login
+      entry.address = about.address
+    }
+  }
+
+  /// What a request asks for, as a path in the shared folder, read as its sender writes, for the
+  /// activity, whatever's there, and however it's written.
+  private func askedFor(in request: HotlineTransaction, from session: Session) -> String {
+    let folders = HotlineServerShare.Path(field: request.getField(type: .filePath))?.components ?? []
+    let name = request.getField(type: .fileName).map { Array($0.data.prefix(1_024)) }
+    return (folders + (name.map { [$0] } ?? [])).map { self.text($0, from: session) }.joined(separator: "/")
   }
 
   /// Whether an upload's offered or going to `key`, or into it, or to a folder it's in.

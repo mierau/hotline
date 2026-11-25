@@ -45,10 +45,13 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case accountCreated
     case accountChanged
     case accountDeleted
-    /// A file or folder someone downloaded or uploaded, as its path, then how many bytes came or
-    /// went, in `detail`'s `parts`.
+    /// A download or upload, from when it was asked for to when it ended, as `transfer` says:
+    /// what it was, how much of it went, and how it went.
     case downloaded
     case uploaded
+    /// Downloads or uploads that were refused, of one thing for one reason, counted, as
+    /// `refusedTransfer` says: which way, what was asked for, and what they were told.
+    case transferRefused
     /// Something shared that someone moved to the Trash, renamed or moved, as its path, then for a
     /// rename or move the path it has now, in `detail`'s `parts`, or a folder they made.
     case fileDeleted
@@ -56,6 +59,152 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case fileMoved
     case folderMade
   }
+
+  // MARK: - Transfers
+
+  /// A download or upload, as its entry keeps it, in `detail`.
+  public struct Transfer: Sendable, Equatable {
+    /// Where it is in the shared folder.
+    public var path: String
+    /// How much of it went.
+    public var done: Int64
+    /// How much there is of it, as the client was told, or said.
+    public var size: Int64
+    public var status: Status
+    public var isFolder: Bool
+    /// Only a look at a file's data, as a client's Files window takes.
+    public var isPreview: Bool
+
+    public enum Status: String, Sendable {
+      /// Asked for, and offered: waiting its turn, or for whoever asked to connect for it.
+      case asked
+      case going
+      /// All of it went.
+      case finished
+      /// Its connection closed before it was done, as when whoever asked cancels it, or loses
+      /// their connection, which look the same to the server.
+      case stopped
+      /// The server's host cancelled it, as the entry's `actor` says.
+      case cancelled
+      /// Whoever asked took it back before it went.
+      case withdrawn
+      /// Whoever asked left before it was done.
+      case left
+      /// Its turn came, and no one connected for it.
+      case expired
+      /// Nothing went for too long.
+      case timedOut
+      /// There was no more room on the disk for it.
+      case noRoom
+      /// It couldn't be done: the file changed as it went, or what came wasn't a file.
+      case failed
+      /// What's shared changed, or stopped being shared, or uploads were turned off.
+      case unshared
+      /// The server stopped.
+      case serverStopped
+
+      /// Whether it's still going on, asked for or going. One whose entry has ended anyway was
+      /// going when the server stopped without saying how it ended, as when Hotline quit.
+      public var isOngoing: Bool {
+        self == .asked || self == .going
+      }
+    }
+
+    public init(path: String, done: Int64 = 0, size: Int64, status: Status = .asked, isFolder: Bool = false, isPreview: Bool = false) {
+      self.path = path
+      self.done = done
+      self.size = size
+      self.status = status
+      self.isFolder = isFolder
+      self.isPreview = isPreview
+    }
+
+    /// Read from an entry's detail. One from before these were kept, a path and how much went,
+    /// is one that finished.
+    init?(detail: String?) {
+      let parts = (detail ?? "").split(separator: HotlineServerActivity.separator, omittingEmptySubsequences: false).map(String.init)
+      switch parts.count {
+      case 2:
+        let done = Int64(parts[1]) ?? 0
+        self.init(path: parts[0], done: done, size: done, status: .finished)
+      case 5...:
+        let flags = parts[4].split(separator: ",")
+        self.init(
+          path: parts[0], done: Int64(parts[1]) ?? 0, size: Int64(parts[2]) ?? 0,
+          status: Status(rawValue: parts[3]) ?? .stopped,
+          isFolder: flags.contains("folder"), isPreview: flags.contains("preview")
+        )
+      default:
+        return nil
+      }
+    }
+
+    /// As an entry's detail, where the path has all the room the rest doesn't take.
+    var detail: String {
+      let flags = [self.isFolder ? "folder" : nil, self.isPreview ? "preview" : nil].compactMap { $0 }.joined(separator: ",")
+      let rest = [String(self.done), String(self.size), self.status.rawValue, flags]
+      let room = HotlineServerActivity.maxDetailBytes - rest.reduce(rest.count) { $0 + $1.utf8.count }
+      let path = HotlineServerText.fitting(HotlineServerText.text(self.path, limit: room * 2), characters: room, bytes: room)
+      return ([path] + rest).joined(separator: String(HotlineServerActivity.separator))
+    }
+  }
+
+  /// The download or upload an entry's about.
+  public var transfer: Transfer? {
+    guard self.kind == .downloaded || self.kind == .uploaded else {
+      return nil
+    }
+    return Transfer(detail: self.detail)
+  }
+
+  /// Changes the download or upload an entry's about.
+  mutating func changeTransfer(_ change: (inout Transfer) -> Void) {
+    guard var transfer = self.transfer else {
+      return
+    }
+    change(&transfer)
+    self.detail = transfer.detail
+  }
+
+  /// A download or upload that was refused, as its entry keeps it.
+  public struct RefusedTransfer: Sendable, Equatable {
+    public var isUpload: Bool
+    /// What was asked for, as a path in the shared folder, as they wrote it.
+    public var path: String
+    public var isFolder: Bool
+    /// What they were told.
+    public var reason: String
+
+    public init(isUpload: Bool, path: String, isFolder: Bool, reason: String) {
+      self.isUpload = isUpload
+      self.path = path
+      self.isFolder = isFolder
+      self.reason = reason
+    }
+
+    init?(detail: String?) {
+      let parts = (detail ?? "").split(separator: HotlineServerActivity.separator, omittingEmptySubsequences: false).map(String.init)
+      guard parts.count == 4 else {
+        return nil
+      }
+      self.init(isUpload: parts[0] == "upload", path: parts[1], isFolder: parts[2] == "folder", reason: parts[3])
+    }
+
+    /// As an entry's detail, which a run of the same refusals is counted by.
+    var detail: String {
+      HotlineServerActivity.detail(self.isUpload ? "upload" : "download", self.path, self.isFolder ? "folder" : "", self.reason)
+    }
+  }
+
+  /// The refused download or upload an entry's about.
+  public var refusedTransfer: RefusedTransfer? {
+    guard self.kind == .transferRefused else {
+      return nil
+    }
+    return RefusedTransfer(detail: self.detail)
+  }
+
+  // MARK: - Details
 
   /// What separates the parts of `detail` that has more than one, which no name has in it.
   public static let separator: Character = "\u{1F}"

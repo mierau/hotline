@@ -53,10 +53,11 @@ extension HotlineServerDatabase {
     ])
   }
 
-  /// Ends visits that were never ended, as when Hotline quit without stopping the server, as
-  /// of when they started, since when they ended isn't known.
-  func endUnfinishedVisits() throws {
-    try self.run("UPDATE activity SET ended = started WHERE kind = 'visit' AND ended IS NULL")
+  /// Ends visits and transfers that were never ended, as when Hotline quit without stopping the
+  /// server, as of when they started, since when they ended isn't known. A transfer's says it was
+  /// still going, which is shown as ended by the server stopping.
+  func endUnfinished() throws {
+    try self.run("UPDATE activity SET ended = started WHERE kind IN ('visit', 'downloaded', 'uploaded') AND ended IS NULL")
   }
 
   // MARK: - Reading

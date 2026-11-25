@@ -38,6 +38,8 @@ extension HotlineServer {
     var state: State
     /// Which was asked for first, for the line.
     let order: Int
+    /// Its entry in the activity, from when it was asked for until it ends, for all but banners.
+    var activityID: Int64?
 
     /// Whether it waits in line, and counts toward how many downloads go at once.
     var isDownload: Bool {
@@ -95,6 +97,8 @@ extension HotlineServer {
     let shownPath: String
     /// How much the client was told it is.
     let size: Int64
+    /// How big it is, its forks together, or its data, for a look at it, as the activity says.
+    let fileSize: Int64
   }
 
   /// A file to upload, as it was asked for.
@@ -129,6 +133,12 @@ extension HotlineServer {
     let shownPath: String
     let key: String
     let size: Int64
+  }
+
+  /// Why a transfer going is ending, and who ended it, if not whoever it's for.
+  struct TransferEnding: Sendable {
+    let status: HotlineServerActivity.Transfer.Status
+    var actor: HotlineServerVisitor.ID?
   }
 
   /// A transfer going, as the server keeps it, for showing.
@@ -198,7 +208,8 @@ extension HotlineServer {
         return true
       }
       for (reference, _) in banners.sorted(by: { $0.value.order < $1.value.order }).prefix(max(0, banners.count - Self.maxBannerOffers + 1)) {
-        self.dropOffer(reference)
+        // A banner's isn't in the activity, so it's no matter why.
+        self.dropOffer(reference, because: .withdrawn)
       }
       guard self.offers.count < Self.maxOffers else {
         return nil
@@ -217,7 +228,12 @@ extension HotlineServer {
     default: false
     }
     let state: Offer.State = isDownload ? .waiting(place: 0) : .ready(until: .now + Self.readyFor)
-    self.offers[reference] = Offer(kind: kind, owner: owner, person: session.person, address: session.connection.address, state: state, order: self.nextOfferOrder)
+    var offered = Offer(kind: kind, owner: owner, person: session.person, address: session.connection.address, state: state, order: self.nextOfferOrder)
+    // Noted as it's asked for, and kept up to date until it ends, however it does.
+    if let transfer = Self.transfer(of: kind) {
+      offered.activityID = self.activity.begin(self.entry(offered.isUpload ? .uploaded : .downloaded, about: session, detail: transfer.detail))
+    }
+    self.offers[reference] = offered
     self.gate.expect(session.connection.address)
     if isDownload {
       // Whoever asked is told where it is in line by the reply.
@@ -226,9 +242,26 @@ extension HotlineServer {
     return reference
   }
 
+  /// What the activity keeps of a download or upload as it's asked for, or nil for a banner.
+  static func transfer(of kind: Offer.Kind) -> HotlineServerActivity.Transfer? {
+    switch kind {
+    case .banner:
+      nil
+    case .download(let download):
+      HotlineServerActivity.Transfer(path: download.shownPath, size: download.fileSize, isPreview: download.isPreview)
+    case .upload(let upload):
+      HotlineServerActivity.Transfer(path: upload.shownPath, size: upload.size)
+    case .folderDownload(let download):
+      HotlineServerActivity.Transfer(path: download.shownPath, size: download.size, isFolder: true)
+    case .folderUpload(let upload):
+      HotlineServerActivity.Transfer(path: upload.shownPath, size: upload.size, isFolder: true)
+    }
+  }
+
   /// Takes back an offer, ending its transfer if it's going, and letting a connection waiting
-  /// for its turn know it won't come. The line moves on by itself only when `moveLine` is called.
-  func dropOffer(_ reference: UInt32) {
+  /// for its turn know it won't come, and notes in its activity how it ended, and by whom, if not
+  /// whoever it was for. The line moves on by itself only when `moveLine` is called.
+  func dropOffer(_ reference: UInt32, because status: HotlineServerActivity.Transfer.Status, by actor: HotlineServerVisitor.ID? = nil) {
     guard let offer = self.offers.removeValue(forKey: reference) else {
       return
     }
@@ -236,8 +269,29 @@ extension HotlineServer {
     if let parked = self.parked.removeValue(forKey: reference) {
       parked.resume(returning: false)
     }
+    var done: Int64?
     if case .running(let id) = offer.state {
+      done = self.running[id]?.progress.done
       self.endTransfer(id)
+    }
+    self.endActivity(of: offer, because: status, done: done, by: actor)
+  }
+
+  /// Notes how a download or upload ended, and how much of it went, if any did.
+  private func endActivity(of offer: Offer, because status: HotlineServerActivity.Transfer.Status, done: Int64?, by actor: HotlineServerVisitor.ID? = nil) {
+    guard let activityID = offer.activityID else {
+      return
+    }
+    self.activity.end(activityID) { entry in
+      entry.changeTransfer { transfer in
+        transfer.status = status
+        if let done {
+          transfer.done = done
+        }
+      }
+      if let actor {
+        entry.actor = actor
+      }
     }
   }
 
@@ -257,7 +311,7 @@ extension HotlineServer {
   func dropOffers(of owner: Int) {
     let theirs = self.offers.filter { $0.value.owner == owner }.map(\.key)
     for reference in theirs {
-      self.dropOffer(reference)
+      self.dropOffer(reference, because: .left)
     }
     self.forgetUnusedRates()
     if !theirs.isEmpty {
@@ -271,7 +325,15 @@ extension HotlineServer {
       parked.resume(returning: false)
     }
     self.parked.removeAll()
+    for offer in self.offers.values {
+      var done: Int64?
+      if case .running(let id) = offer.state {
+        done = self.running[id]?.progress.done
+      }
+      self.endActivity(of: offer, because: .serverStopped, done: done)
+    }
     self.offers.removeAll()
+    self.transferEndings.removeAll()
     self.personRates.removeAll()
   }
 
@@ -282,7 +344,7 @@ extension HotlineServer {
       return until <= now
     }.map(\.key)
     for reference in expired {
-      self.dropOffer(reference)
+      self.dropOffer(reference, because: .expired)
     }
     if !expired.isEmpty {
       self.moveLine()
@@ -298,7 +360,7 @@ extension HotlineServer {
       return ends(offer.value)
     }.map(\.key)
     for reference in ending {
-      self.dropOffer(reference)
+      self.dropOffer(reference, because: .unshared)
     }
     if !ending.isEmpty {
       self.moveLine()
@@ -390,7 +452,7 @@ extension HotlineServer {
       if case .running = offer.state {
         // Under way, it's ended by hanging up.
       } else {
-        self.dropOffer(reference)
+        self.dropOffer(reference, because: .withdrawn)
         self.moveLine()
       }
     }
@@ -412,6 +474,8 @@ extension HotlineServer {
     // It was counted as on its way when it was let in, and it's here.
     gate.handedOver(address)
     self.transferTasks[id] = HotlineServerWork.task {
+      // Why it couldn't be done, when it was the transfer, not its connection.
+      var failure: HotlineServerActivity.Transfer.Status?
       do {
         let header = try await Self.within(timeout) {
           try await socket.read(16)
@@ -437,13 +501,18 @@ extension HotlineServer {
         case .gone:
           break
         }
+      } catch HotlineServerShareFailure.noRoom {
+        failure = .noRoom
+      } catch is HotlineServerShareFailure {
+        failure = .failed
+      } catch is HotlineServerTransferFailure {
+        failure = .failed
       } catch {
-        // They hung up, or never said which, or took too long, or it couldn't be done, which
-        // ends it any of those ways.
+        // They hung up, or never said which, or took too long, which ends it any of those ways.
       }
       await socket.close()
       gate.closedTransfer(address)
-      await self.transferEnded(id)
+      await self.transferEnded(id, failure: failure)
     }
   }
 
@@ -469,7 +538,7 @@ extension HotlineServer {
       return .unknown
     case .ready(let until):
       guard until > .now else {
-        self.dropOffer(reference)
+        self.dropOffer(reference, because: .expired)
         self.moveLine()
         return .gone
       }
@@ -507,25 +576,30 @@ extension HotlineServer {
       return
     }
     parked.resume(returning: false)
-    self.dropOffer(reference)
+    self.dropOffer(reference, because: .withdrawn)
     self.moveLine()
   }
 
-  /// A transfer connection that's ended. What it was for goes, and the next in line can go.
-  func transferEnded(_ id: Int) {
+  /// A transfer connection that's ended. What it was for goes, noted as ended however it was, as
+  /// it hadn't already finished, and the next in line can go.
+  ///
+  /// - Parameter failure: Why it couldn't be done, when it was the transfer, not its connection.
+  func transferEnded(_ id: Int, failure: HotlineServerActivity.Transfer.Status? = nil) {
     self.transferSockets[id] = nil
     self.transferTasks[id] = nil
-    self.running[id] = nil
+    let ending = self.transferEndings.removeValue(forKey: id)
     if let reference = self.offers.first(where: { $0.value.state == .running(id) })?.key {
-      self.dropOffer(reference)
+      self.dropOffer(reference, because: ending?.status ?? failure ?? .stopped, by: ending?.actor)
       self.moveLine()
     }
+    self.running[id] = nil
     self.forgetUnusedRates()
   }
 
   /// Ends transfers that have been stuck, sending or taking in, for longer than they can be.
   func endStuckTransfers(now: ContinuousClock.Instant = .now) {
     for (id, running) in self.running where running.deadline.hasPassed(at: now) {
+      self.transferEndings[id] = TransferEnding(status: .timedOut)
       self.endTransfer(id)
     }
   }
@@ -545,8 +619,9 @@ extension HotlineServer {
     let deadline: HotlineServerDeadline
     let progress: HotlineServerProgress
     let timeout: Duration
-    /// Their activity, for when it's done, with what's to say about it to come.
-    let entry: HotlineServerActivity
+    /// Its entry in the activity, to note it finished in.
+    let activityID: Int64?
+    let isUpload: Bool
 
     var chunkSize: Int {
       HotlineServerRate.chunkSize(for: self.rates)
@@ -586,8 +661,14 @@ extension HotlineServer {
       deadline: HotlineServerDeadline(),
       progress: HotlineServerProgress(),
       timeout: self.configuration.limits.transferTimeout,
-      entry: self.entry(direction == .upload ? .uploaded : .downloaded, about: session)
+      activityID: offer.activityID,
+      isUpload: direction == .upload
     )
+    if let activityID = offer.activityID {
+      self.activity.change(activityID) { entry in
+        entry.changeTransfer { $0.status = .going }
+      }
+    }
     let transfer = HotlineServerTransfer(
       id: id, direction: direction, path: path, isFolder: offer.isFolder,
       personID: session.userID, personName: session.name, size: size
@@ -629,15 +710,22 @@ extension HotlineServer {
     }
   }
 
-  /// Notes who downloaded or uploaded something in the activity, once it's done, counting it,
+  /// Notes that a download or upload finished, where it is now, and how much went, counting it,
   /// unless it's a folder, whose files are counted as each goes.
   private nonisolated func finished(_ job: Job, path: String, bytes: Int64, counted: Bool = true) {
     if counted {
-      self.statistics.count(job.entry.kind == .uploaded ? \.uploads : \.downloads)
+      self.statistics.count(job.isUpload ? \.uploads : \.downloads)
     }
-    var entry = job.entry
-    entry.detail = HotlineServerActivity.detail(path, String(bytes))
-    self.activity.note(entry)
+    guard let activityID = job.activityID else {
+      return
+    }
+    self.activity.end(activityID) { entry in
+      entry.changeTransfer { transfer in
+        transfer.path = path
+        transfer.done = bytes
+        transfer.status = .finished
+      }
+    }
   }
 
   // MARK: - For the App
@@ -656,6 +744,7 @@ extension HotlineServer {
     guard self.running[id] != nil else {
       return
     }
+    self.transferEndings[id] = TransferEnding(status: .cancelled, actor: HotlineServerVisitor.host)
     self.endTransfer(id)
   }
 
