@@ -51,6 +51,9 @@ struct HostFilesTests {
 
       // As Hotline opens again.
       let again = ServerHost(folder: host.folder, keychainLabel: "unused", affectsThisMac: false)
+      // Opened off the main thread, and not a problem meanwhile.
+      #expect(again.filesProblem == nil)
+      #expect(await eventually { @MainActor in again.sharedFolder.map { _ in true } } == true)
       #expect(again.sharedFolder?.standardizedFileURL == shared.folder.standardizedFileURL)
       #expect(again.configuration.files.isOn)
       again.update { $0.files.allowsChanges = true }
@@ -72,7 +75,7 @@ struct HostFilesTests {
       // Gone altogether, as on a disk that's been disconnected.
       try FileManager.default.moveItem(at: shared.folder, to: moved)
       try FileManager.default.removeItem(at: moved)
-      host.openSharedFolder()
+      await host.openSharedFolder()
       #expect(host.sharedFolder == nil)
       #expect(host.sharedFolderName == "Files")
       #expect(host.filesSummary == "Can't find “Files”")
@@ -91,7 +94,7 @@ struct HostFilesTests {
       try await host.shareFolder(shared.folder)
       let moved = shared.folder.deletingLastPathComponent().appending(component: "Moved Files")
       try FileManager.default.moveItem(at: shared.folder, to: moved)
-      host.openSharedFolder()
+      await host.openSharedFolder()
       #expect(host.sharedFolder?.standardizedFileURL.resolvingSymlinksInPath() == moved.standardizedFileURL.resolvingSymlinksInPath())
       #expect(host.sharedFolderName == "Moved Files")
     }
@@ -107,8 +110,8 @@ struct HostFilesTests {
       try await host.shareFolder(shared.folder)
       #expect(await host.uploadFolders() == [.init(name: "Drop Box", isDropBox: true), .init(name: "Uploads", isDropBox: false)])
 
-      try host.makeUploadFolder(dropBox: false)
-      try host.makeUploadFolder(dropBox: true)
+      try await host.makeUploadFolder(dropBox: false)
+      try await host.makeUploadFolder(dropBox: true)
       #expect(await host.uploadFolders().map(\.name) == ["Drop Box", "Drop Box 2", "Uploads", "Uploads 2"])
     }
   }
@@ -192,6 +195,8 @@ struct HostFilesTests {
       $0.port = UInt16.random(in: 20_000...45_000)
       $0.encryption.port = $0.port + 2
     }
+    // Opened as Hotline opens, off the main thread, before anything's looked at.
+    await host.sharedFolderOpening?.value
     defer {
       HotlineServerIdentity.removeFromKeychain(label: label)
       try? FileManager.default.removeItem(at: folder)

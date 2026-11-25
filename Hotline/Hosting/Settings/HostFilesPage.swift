@@ -160,11 +160,13 @@ struct HostFilesPage: View {
   }
 
   private func makeUploadFolder(dropBox: Bool) {
-    do {
-      try self.host.makeUploadFolder(dropBox: dropBox)
-      self.uploadFoldersVersion += 1
-    } catch {
-      self.refusal = error.localizedDescription
+    Task {
+      do {
+        try await self.host.makeUploadFolder(dropBox: dropBox)
+        self.uploadFoldersVersion += 1
+      } catch {
+        self.refusal = error.localizedDescription
+      }
     }
   }
 }
@@ -174,6 +176,10 @@ struct HostFilesPage: View {
 private struct HostSharedFolderRow: View {
   let host: ServerHost
   let choose: () -> Void
+
+  /// The folder's own icon, looked up once, off the main thread, as a folder on a disk that's
+  /// asleep can take a while to look at.
+  @State private var icon: NSImage?
 
   var body: some View {
     LabeledContent {
@@ -187,7 +193,7 @@ private struct HostSharedFolderRow: View {
       }
     } label: {
       HStack(spacing: 8) {
-        Image(nsImage: self.icon)
+        Image(nsImage: self.icon ?? Self.folderIcon)
           .resizable()
           .frame(width: 32, height: 32)
           .accessibilityHidden(true)
@@ -199,7 +205,7 @@ private struct HostSharedFolderRow: View {
               .foregroundStyle(.secondary)
               .lineLimit(1)
               .truncationMode(.middle)
-          } else if self.host.sharedFolderName != nil {
+          } else if self.host.sharedFolderName != nil, !self.host.isOpeningSharedFolder {
             Text("Can't be found")
               .font(.callout)
               .foregroundStyle(.orange)
@@ -207,14 +213,17 @@ private struct HostSharedFolderRow: View {
         }
       }
     }
+    .task(id: self.host.sharedFolder) {
+      guard let folder = self.host.sharedFolder else {
+        self.icon = nil
+        return
+      }
+      let path = folder.path(percentEncoded: false)
+      self.icon = try? await HotlineServerWork.run { NSWorkspace.shared.icon(forFile: path) }
+    }
   }
 
-  private var icon: NSImage {
-    if let folder = self.host.sharedFolder {
-      return NSWorkspace.shared.icon(forFile: folder.path(percentEncoded: false))
-    }
-    return NSWorkspace.shared.icon(for: .folder)
-  }
+  private static let folderIcon = NSWorkspace.shared.icon(for: .folder)
 }
 
 /// How many downloads or uploads go at once, and how fast, in all and for each person, each a

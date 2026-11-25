@@ -75,6 +75,15 @@ final class ServerHost {
   var transfers: [HotlineServerTransfer] = []
   /// The shared folder, as it's open for Hotline to use, to close when another's chosen.
   @ObservationIgnored var sharedFolderAccess: URL?
+  /// How many openings of the shared folder are asked for and not done.
+  var sharedFolderOpenings = 0
+  /// Whether the shared folder's being opened, which isn't a problem yet, however it turns out.
+  var isOpeningSharedFolder: Bool {
+    self.sharedFolderOpenings > 0
+  }
+  /// Opening the shared folder, the last asked for, which the next waits for, so they're done in
+  /// turn.
+  @ObservationIgnored var sharedFolderOpening: Task<Void, Never>?
 
   /// Whether it's in the menu bar.
   private(set) var showsMenuBarItem: Bool
@@ -112,7 +121,7 @@ final class ServerHost {
     // the start, as Domain name says, rather than once the server's first on. Nothing's asked of
     // the router or the internet while it's off.
     self.updateInternet()
-    self.openSharedFolder()
+    self.startOpeningSharedFolder()
   }
 
   /// A new server's name, after whoever uses this Mac, as "Dustin's Server", to change before it's
@@ -165,7 +174,7 @@ final class ServerHost {
     do {
       let server = try await self.prepare()
       // Looked for again, as one that couldn't be found may be back.
-      self.openSharedFolder()
+      await self.openSharedFolder()
       await self.handSharedFolder(to: server)
       try await server.update(started)
       try await server.update(identity: started.encryption.isEnabled ? try await self.loadSecureIdentity() : nil)
@@ -787,7 +796,7 @@ final class ServerHost {
     HotlineServerIdentity.removeFromKeychain(label: self.keychainLabel)
     self.configuration = (try? self.folder.loadConfiguration()) ?? HotlineServerConfiguration()
     // One brought from elsewhere has no folder chosen here, as its files didn't come with it.
-    self.openSharedFolder()
+    await self.openSharedFolder()
     self.accountsVersion += 1
     self.accountCount = nil
     self.activityVersion += 1

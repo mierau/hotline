@@ -15,7 +15,7 @@ extension ServerHost {
   /// Why files can't be shared while they're meant to be: no folder's chosen, or the one that was
   /// can't be found, as when it's on a disk that isn't connected, with the way to put it right.
   var filesProblem: HostProblem? {
-    guard self.configuration.files.isOn, self.sharedFolder == nil else {
+    guard self.configuration.files.isOn, self.sharedFolder == nil, !self.isOpeningSharedFolder else {
       return nil
     }
     if let refusal = self.sharedFolderRefusal {
@@ -33,7 +33,8 @@ extension ServerHost {
     guard files.isOn else {
       return "Off"
     }
-    guard self.sharedFolder != nil, let name = self.sharedFolderName else {
+    // Taken to be there while it's being opened, as it nearly always is.
+    guard self.sharedFolder != nil || self.isOpeningSharedFolder, let name = self.sharedFolderName else {
       if self.sharedFolderRefusal != nil, let name = self.sharedFolderName {
         return "Can't share “\(name)”"
       }
@@ -50,6 +51,13 @@ extension ServerHost {
   /// apart by what they are, not how their paths are written, as one folder can be reached by
   /// several, like "/Users" and "/System/Volumes/Data/Users".
   func refusal(toShare url: URL) -> String? {
+    Self.refusal(toShare: url, serverFolder: self.folder.url)
+  }
+
+  /// Why `url` can't be shared, for a server kept in `serverFolder`, looked at wherever it's
+  /// called, so off the main thread, as a folder on a disk that's asleep, or a network one
+  /// that's stopped answering, can take a long time to look at.
+  nonisolated static func refusal(toShare url: URL, serverFolder: URL) -> String? {
     var isFolder: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false), isDirectory: &isFolder), isFolder.boolValue,
           let chosen = Self.identity(of: url) else {
@@ -73,19 +81,19 @@ extension ServerHost {
     if url.pathComponents.contains(where: { $0 == ".Trash" || $0 == ".Trashes" }) {
       return "That folder is in the Trash."
     }
-    if let server = Self.identity(of: self.folder.url), above.contains(server) || Self.identities(upFrom: self.folder.url).contains(chosen) {
+    if let server = Self.identity(of: serverFolder), above.contains(server) || Self.identities(upFrom: serverFolder).contains(chosen) {
       return "That folder has your server's own files in it. Choose another."
     }
     return nil
   }
 
   /// What a folder is, its disk and its number there, however its path is written.
-  private struct Identity: Equatable {
+  private struct Identity: Equatable, Sendable {
     let device: Int32
     let inode: UInt64
   }
 
-  private static func identity(of url: URL) -> Identity? {
+  nonisolated private static func identity(of url: URL) -> Identity? {
     var info = stat()
     guard stat(url.path(percentEncoded: false), &info) == 0 else {
       return nil
@@ -94,7 +102,7 @@ extension ServerHost {
   }
 
   /// What each folder is, from `url` up to the top of its disk, `url` included.
-  private static func identities(upFrom url: URL) -> [Identity] {
+  nonisolated private static func identities(upFrom url: URL) -> [Identity] {
     var identities: [Identity] = []
     var current = url.standardizedFileURL
     for _ in 0..<256 {
@@ -113,12 +121,16 @@ extension ServerHost {
   /// Shares files from `url`, once it's been checked that it can be: keeps a bookmark to it, opens
   /// it, hands it to the server, and turns sharing on.
   func shareFolder(_ url: URL) async throws {
-    if let refusal = self.refusal(toShare: url) {
-      throw HostFilesFailure(refusal)
+    let serverFolder = self.folder.url
+    let bookmarkURL = self.sharedFolderBookmarkURL
+    try await HotlineServerWork.run {
+      if let refusal = Self.refusal(toShare: url, serverFolder: serverFolder) {
+        throw HostFilesFailure(refusal)
+      }
+      let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: [.nameKey], relativeTo: nil)
+      try bookmark.write(to: bookmarkURL, options: .atomic)
     }
-    let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: [.nameKey], relativeTo: nil)
-    try bookmark.write(to: self.sharedFolderBookmarkURL, options: .atomic)
-    self.openSharedFolder()
+    await self.openSharedFolder()
     if let server = self.server {
       await self.handSharedFolder(to: server)
     }
@@ -126,39 +138,81 @@ extension ServerHost {
   }
 
   /// Opens the shared folder, as its bookmark has it, closing the one that was open. A bookmark to a
-  /// folder that's been moved is renewed. One that can't be found leaves its name, to say so.
-  func openSharedFolder() {
-    self.sharedFolderAccess?.stopAccessingSecurityScopedResource()
-    self.sharedFolderAccess = nil
-    self.sharedFolder = nil
-    self.sharedFolderRefusal = nil
-    guard let bookmark = try? Data(contentsOf: self.sharedFolderBookmarkURL) else {
-      self.sharedFolderName = nil
-      return
+  /// folder that's been moved is renewed. One that can't be found leaves its name, to say so. It's
+  /// looked for on the server's threads, as a folder on a disk that's asleep, or a network one
+  /// that's stopped answering, can take a long time to look at, and opened in turn with any
+  /// opening already.
+  func openSharedFolder() async {
+    await self.startOpeningSharedFolder().value
+  }
+
+  /// Starts opening the shared folder, after any opening already, saying it's being opened from
+  /// now on, rather than once it starts.
+  @discardableResult
+  func startOpeningSharedFolder() -> Task<Void, Never> {
+    let previous = self.sharedFolderOpening
+    self.sharedFolderOpenings += 1
+    let opening = Task {
+      await previous?.value
+      await self.openSharedFolderInTurn()
+      self.sharedFolderOpenings -= 1
     }
-    self.sharedFolderName = URL.resourceValues(forKeys: [.nameKey], fromBookmarkData: bookmark)?.name
+    self.sharedFolderOpening = opening
+    return opening
+  }
+
+  private func openSharedFolderInTurn() async {
+    let bookmarkURL = self.sharedFolderBookmarkURL
+    let serverFolder = self.folder.url
+    let opened = (try? await HotlineServerWork.run { Self.openFolder(bookmarkedAt: bookmarkURL, serverFolder: serverFolder) }) ?? OpenedFolder()
+    self.sharedFolderAccess?.stopAccessingSecurityScopedResource()
+    self.sharedFolderAccess = opened.access
+    self.sharedFolder = opened.folder
+    self.sharedFolderName = opened.name
+    self.sharedFolderRefusal = opened.refusal
+  }
+
+  /// What came of opening the shared folder.
+  private struct OpenedFolder: Sendable {
+    /// The folder, where it is now, when it can be shared from there.
+    var folder: URL?
+    /// Its name, as it was last seen, when it can't be found now.
+    var name: String?
+    /// Why it can't be shared from where it is now.
+    var refusal: String?
+    /// The folder as it's open for Hotline to use, to close when another's chosen.
+    var access: URL?
+  }
+
+  nonisolated private static func openFolder(bookmarkedAt bookmarkURL: URL, serverFolder: URL) -> OpenedFolder {
+    var opened = OpenedFolder()
+    guard let bookmark = try? Data(contentsOf: bookmarkURL) else {
+      return opened
+    }
+    opened.name = URL.resourceValues(forKeys: [.nameKey], fromBookmarkData: bookmark)?.name
     var isStale = false
     guard let url = try? URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
-      return
+      return opened
     }
     if url.startAccessingSecurityScopedResource() {
-      self.sharedFolderAccess = url
+      opened.access = url
     }
     var isFolder: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false), isDirectory: &isFolder), isFolder.boolValue else {
-      return
+      return opened
     }
-    self.sharedFolderName = url.lastPathComponent
+    opened.name = url.lastPathComponent
     // Checked again wherever it is now, as it may have been moved somewhere it can't be shared
     // from, like the Trash.
-    if let refusal = self.refusal(toShare: url) {
-      self.sharedFolderRefusal = refusal
-      return
+    if let refusal = Self.refusal(toShare: url, serverFolder: serverFolder) {
+      opened.refusal = refusal
+      return opened
     }
-    self.sharedFolder = url
+    opened.folder = url
     if isStale, let renewed = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: [.nameKey], relativeTo: nil) {
-      try? renewed.write(to: self.sharedFolderBookmarkURL, options: .atomic)
+      try? renewed.write(to: bookmarkURL, options: .atomic)
     }
+    return opened
   }
 
   /// Has the server share the folder that's open, or nothing, when none is. One it can't open is
@@ -172,12 +226,13 @@ extension ServerHost {
   }
 
   /// Your home folder, rather than Hotline's own, which it has for a home inside its container.
-  static var homeFolder: String? {
+  /// Looked up once, as it's read off the main thread too.
+  nonisolated static let homeFolder: String? = {
     guard let user = getpwuid(getuid()), let home = user.pointee.pw_dir else {
       return nil
     }
     return String(cString: home)
-  }
+  }()
 
   /// Where something is, with your home folder as "~", as Finder says it.
   static func shownPath(of url: URL) -> String {
@@ -223,18 +278,20 @@ extension ServerHost {
 
   /// Makes a folder at the top of the shared folder for uploads, "Uploads", or a drop box, "Drop
   /// Box", numbered when there's one by that name already.
-  func makeUploadFolder(dropBox: Bool) throws {
+  func makeUploadFolder(dropBox: Bool) async throws {
     guard let folder = self.sharedFolder else {
       throw HostFilesFailure("Choose a folder to share first.")
     }
     let base = dropBox ? "Drop Box" : "Uploads"
-    for number in 1...1_000 {
-      let url = folder.appending(component: number == 1 ? base : "\(base) \(number)", directoryHint: .isDirectory)
-      do {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-        return
-      } catch let error as CocoaError where error.code == .fileWriteFileExists {
-        continue
+    try await HotlineServerWork.run {
+      for number in 1...1_000 {
+        let url = folder.appending(component: number == 1 ? base : "\(base) \(number)", directoryHint: .isDirectory)
+        do {
+          try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+          return
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+          continue
+        }
       }
     }
   }

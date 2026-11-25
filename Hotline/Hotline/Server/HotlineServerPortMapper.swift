@@ -99,7 +99,9 @@ public final class HotlineServerPortMapper: Sendable {
       }
     }
 
-    self.queue.sync {
+    // Asked on the queue the system answers on, without waiting for it, as the system's Bonjour
+    // service can be slow to take it, and this is started from the main thread.
+    self.queue.async {
       var requests: [Request] = []
       for port in self.ports {
         let context = Unmanaged.passRetained(Context(port: port, received: received))
@@ -142,17 +144,16 @@ public final class HotlineServerPortMapper: Sendable {
 
   /// Stops asking, which has the router close what it opened.
   public func stop() {
-    let requests = self.requests.withLock { requests in
-      defer { requests.removeAll() }
-      return requests
-    }
-    guard !requests.isEmpty else {
-      return
-    }
-    // Ended on the queue the system answers on, as it has to be, and only then let go of what it
-    // answered with.
-    self.queue.sync {
-      for request in requests {
+    // Ended on the queue the system answers on, as it has to be, after asking that's still to
+    // start there, and without waiting for it, as this is stopped from the main thread. Only then
+    // is what it answered with let go of.
+    let requests = self.requests
+    self.queue.async {
+      let ended = requests.withLock { requests in
+        defer { requests.removeAll() }
+        return requests
+      }
+      for request in ended {
         if let reference = request.reference {
           DNSServiceRefDeallocate(reference)
         }

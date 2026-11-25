@@ -197,18 +197,26 @@ class BonjourState {
 }
 
 /// One question to Bonjour about where a service is: its host name, like micro.local, and port.
-/// Everything happens on the main queue.
-private final class BonjourResolution {
+/// It's asked, answered and given up on on a queue of its own, never the main thread, as asking
+/// waits on the system's Bonjour service, which can be slow to answer, as when the service is
+/// going away.
+private final class BonjourResolution: @unchecked Sendable {
   typealias Answer = (host: String, port: UInt16)
+
+  /// Where everything about every question happens, one thing at a time, which is what keeps
+  /// each one's state safe.
+  private static let queue = DispatchQueue(label: "Hotline Bonjour Resolution", qos: .userInitiated)
 
   private var reference: DNSServiceRef?
   private var continuation: CheckedContinuation<Answer?, Never>?
 
   /// The service's host name and port, or nil if Bonjour can't say within a few seconds.
-  @MainActor
   static func resolve(name: String, type: String, domain: String, interface: NWInterface?) async -> Answer? {
-    await withCheckedContinuation { continuation in
-      BonjourResolution().start(name: name, type: type, domain: domain, interfaceIndex: UInt32(interface?.index ?? 0), continuation: continuation)
+    let interfaceIndex = UInt32(interface?.index ?? 0)
+    return await withCheckedContinuation { continuation in
+      Self.queue.async {
+        BonjourResolution().start(name: name, type: type, domain: domain, interfaceIndex: interfaceIndex, continuation: continuation)
+      }
     }
   }
 
@@ -238,9 +246,9 @@ private final class BonjourResolution {
       self.finish(nil)
       return
     }
-    DNSServiceSetDispatchQueue(reference, .main)
+    DNSServiceSetDispatchQueue(reference, Self.queue)
 
-    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+    Self.queue.asyncAfter(deadline: .now() + 5) {
       self.finish(nil)
     }
   }
