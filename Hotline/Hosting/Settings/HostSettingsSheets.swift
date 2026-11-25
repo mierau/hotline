@@ -324,14 +324,19 @@ struct HostExportSheet: View {
     }
   }
 
+  /// Asks for Touch ID or the Mac's password first, as what's exported is the server's key and
+  /// accounts, then where it goes.
   private func export() {
-    let panel = NSSavePanel()
-    panel.nameFieldStringValue = "\(self.host.configuration.name).hotlineserver"
-    panel.allowedContentTypes = [UTType(filenameExtension: "hotlineserver") ?? .data]
-    guard panel.runModal() == .OK, let url = panel.url else {
-      return
-    }
     Task {
+      guard await HostOwnerCheck.ask("export your server, with its accounts and key") else {
+        return
+      }
+      let panel = NSSavePanel()
+      panel.nameFieldStringValue = "\(self.host.configuration.name).hotlineserver"
+      panel.allowedContentTypes = [UTType(filenameExtension: "hotlineserver") ?? .data]
+      guard panel.runModal() == .OK, let url = panel.url else {
+        return
+      }
       do {
         try await self.host.export(to: url, password: self.password)
         self.dismiss()
@@ -350,10 +355,11 @@ struct HostImportSheet: View {
   @State private var file: URL?
   @State private var password = ""
   @State private var problem: String?
+  @State private var confirming = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HostSheetHeader(title: "Import a Server", explanation: "The server you import takes the place of this one: its settings, accounts, bans, activity, banners and key. What's here now is kept beside it in its folder. Your server turns off while it's imported.")
+      HostSheetHeader(title: "Import a Server", explanation: "The server you import takes the place of this one: its settings, accounts, bans, activity, banners, key, board and news. What's here now is kept beside it in its folder. Your server turns off while it's imported.")
       LabeledContent("File") {
         HStack {
           Text(self.file?.lastPathComponent ?? "None")
@@ -382,29 +388,46 @@ struct HostImportSheet: View {
         }
       }
       ToolbarItem(placement: .confirmationAction) {
-        Button("Import") {
-          guard let file = self.file else {
-            return
-          }
-          Task {
-            let accessing = file.startAccessingSecurityScopedResource()
-            defer {
-              if accessing {
-                file.stopAccessingSecurityScopedResource()
-              }
-            }
-            do {
-              try await self.host.importServer(from: file, password: self.password)
-              self.dismiss()
-            } catch HotlineServerArchive.Failure.wrongPassword {
-              self.problem = "That isn't the password it was exported with."
-            } catch {
-              self.problem = "That server couldn't be imported: \(error.localizedDescription)"
-            }
-          }
+        Button("Import…") {
+          self.confirming = true
         }
         .disabled(self.file == nil || self.password.isEmpty)
       }
+    }
+    // Asked first, as it's this server that goes, then Touch ID or the Mac's password, as the
+    // Mac asks for something like this.
+    .alert("Replace your server with this backup?", isPresented: self.$confirming) {
+      Button("Replace", role: .destructive) {
+        Task {
+          guard await HostOwnerCheck.ask("replace your server with a backup") else {
+            return
+          }
+          await self.importServer()
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Its settings, accounts, bans, activity, banners, key, board and news take the place of this server’s. Your server turns off while it’s imported, and what’s here now is kept beside it in its folder.")
+    }
+  }
+
+  private func importServer() async {
+    guard let file = self.file else {
+      return
+    }
+    let accessing = file.startAccessingSecurityScopedResource()
+    defer {
+      if accessing {
+        file.stopAccessingSecurityScopedResource()
+      }
+    }
+    do {
+      try await self.host.importServer(from: file, password: self.password)
+      self.dismiss()
+    } catch HotlineServerArchive.Failure.wrongPassword {
+      self.problem = "That isn't the password it was exported with."
+    } catch {
+      self.problem = "That server couldn't be imported: \(error.localizedDescription)"
     }
   }
 }

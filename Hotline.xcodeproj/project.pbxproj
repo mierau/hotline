@@ -132,6 +132,7 @@
 		DA4335E730B69DC5000179F6 /* HotlineServer+News.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335E630B69DC5000179F6 /* HotlineServer+News.swift */; };
 		DA4335EB30B69F59000179F6 /* ServerHost+News.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335EA30B69F59000179F6 /* ServerHost+News.swift */; };
 		DA4335ED30B69F66000179F6 /* HostNewsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335EC30B69F66000179F6 /* HostNewsPage.swift */; };
+		DA4335F530B6A729000179F6 /* HostOwnerCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335F430B6A729000179F6 /* HostOwnerCheck.swift */; };
 		DA4B8F3A2EA6FB3C00CBFD53 /* iOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */; platformFilter = ios; };
 		DA4F2BF82B16A17200D8ADDC /* HotlineProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */; };
 		DA4F2C012B1A558E00D8ADDC /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2C002B1A558E00D8ADDC /* ChatView.swift */; platformFilter = ios; };
@@ -383,6 +384,7 @@
 		DA4335E630B69DC5000179F6 /* HotlineServer+News.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HotlineServer+News.swift"; sourceTree = "<group>"; };
 		DA4335EA30B69F59000179F6 /* ServerHost+News.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ServerHost+News.swift"; sourceTree = "<group>"; };
 		DA4335EC30B69F66000179F6 /* HostNewsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostNewsPage.swift; sourceTree = "<group>"; };
+		DA4335F430B6A729000179F6 /* HostOwnerCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostOwnerCheck.swift; sourceTree = "<group>"; };
 		DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iOSApp.swift; sourceTree = "<group>"; };
 		DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineProtocol.swift; sourceTree = "<group>"; };
 		DA4F2C002B1A558E00D8ADDC /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
@@ -579,6 +581,7 @@
 				DA43338D30B506B9000179F6 /* HostServerRow.swift */,
 				DA4335C630B63FC8000179F6 /* ServerHost+Files.swift */,
 				DA4335EA30B69F59000179F6 /* ServerHost+News.swift */,
+				DA4335F430B6A729000179F6 /* HostOwnerCheck.swift */,
 			);
 			path = Hosting;
 			sourceTree = "<group>";
@@ -1243,6 +1246,7 @@
 				DA432EE030A78ED0000179F6 /* PrivacySettingsView.swift in Sources */,
 				DA432F2830AB8E09000179F6 /* NewsReadArticles.swift in Sources */,
 				79314884D8A244AD9CD393E8 /* MarkdownFragments.swift in Sources */,
+				DA4335F530B6A729000179F6 /* HostOwnerCheck.swift in Sources */,
 				862BBD3A1741F709226D3A9C /* Markdown+Shown.swift in Sources */,
 				DA432D4B30A14F5C000179F6 /* WindowMenuCommands.swift in Sources */,
 				DA4331EB30B2A88A000179F6 /* HotlineServerActivity.swift in Sources */,
