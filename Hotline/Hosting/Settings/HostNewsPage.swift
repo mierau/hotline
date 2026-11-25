@@ -49,14 +49,14 @@ struct HostNewsPage: View {
       Section {
         LabeledContent("Topics", value: (self.host.newsCounts?.topics ?? 0).formatted())
         LabeledContent("Articles", value: (self.host.newsCounts?.articles ?? 0).formatted())
-        LabeledContent {
+        HostControlRow {
+          Text("Topics and articles")
+          Text(self.host.state == .running ? "Make, delete and moderate them in your server's window, as its admin." : "Start your server to open its news.")
+        } controls: {
           Button("Open News…") {
             self.host.openNews(with: self.openWindow)
           }
           .disabled(self.host.state != .running)
-        } label: {
-          Text("Topics and articles")
-          Text(self.host.state == .running ? "Make, delete and moderate them in your server's window, as its admin." : "Start your server to open its news.")
         }
       } header: {
         Text("News")

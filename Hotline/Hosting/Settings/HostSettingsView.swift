@@ -38,6 +38,8 @@ struct HostSettingsView: View {
           }
         }
     }
+    // Every switch centered on its row, its sheets' too.
+    .toggleStyle(HostSwitchStyle())
     // A page something asked for, as putting a problem right does.
     .onChange(of: self.host.settingsPageRequest, initial: true) { _, page in
       if let page {
@@ -508,7 +510,16 @@ private struct HostProblemRow: View {
   @Environment(\.hostDrawsGlass) private var drawsGlass
 
   var body: some View {
-    LabeledContent {
+    HostControlRow {
+      Label {
+        Text(self.problem.text)
+          .fixedSize(horizontal: false, vertical: true)
+      } icon: {
+        Image(systemName: "exclamationmark.triangle.fill")
+      }
+      .font(.subheadline)
+      .foregroundStyle(.orange)
+    } controls: {
       // Named for what it does, as "Fix" would sound like it's put right by itself.
       if let fix = self.problem.fix {
         Button(Self.title(of: fix)) {
@@ -519,15 +530,6 @@ private struct HostProblemRow: View {
         // Not while an update's being checked for, or installed, as Check for Updates isn't.
         .disabled(fix == .update && !AppUpdate.shared.canCheck)
       }
-    } label: {
-      Label {
-        Text(self.problem.text)
-          .fixedSize(horizontal: false, vertical: true)
-      } icon: {
-        Image(systemName: "exclamationmark.triangle.fill")
-      }
-      .font(.subheadline)
-      .foregroundStyle(.orange)
     }
   }
 
@@ -774,6 +776,57 @@ struct HostPersonRow: View {
   }
 }
 
+/// A row with a title and a line under it, and its controls at its end, centered on it, as a form
+/// would put them by its title, high beside the line under it.
+struct HostControlRow<Label: View, Controls: View>: View {
+  @ViewBuilder let label: () -> Label
+  @ViewBuilder let controls: () -> Controls
+
+  var body: some View {
+    HStack(spacing: 10) {
+      LabeledContent {
+        EmptyView()
+      } label: {
+        self.label()
+      }
+      self.controls()
+        .fixedSize()
+    }
+  }
+}
+
+/// A switch at a row's end, centered on it, as a form would put it by its title, high beside a line
+/// under it. Its label's still a form's, with a title and a gray line, and says what the switch is
+/// to VoiceOver from the switch itself. A label that can't be changed is dimmed with its switch.
+struct HostSwitchStyle: ToggleStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    HostCenteredSwitch(configuration: configuration)
+  }
+}
+
+private struct HostCenteredSwitch: View {
+  let configuration: ToggleStyleConfiguration
+
+  @Environment(\.isEnabled) private var isEnabled
+
+  var body: some View {
+    HStack(spacing: 10) {
+      LabeledContent {
+        EmptyView()
+      } label: {
+        self.configuration.label
+      }
+      .opacity(self.isEnabled ? 1 : 0.5)
+      .accessibilityHidden(true)
+      Toggle(isOn: self.configuration.$isOn) {
+        self.configuration.label
+      }
+      .toggleStyle(.switch)
+      .labelsHidden()
+    }
+  }
+}
+
 /// A row with more behind it, as the main page's rows have: a chevron at its end says so, and a
 /// click anywhere on it opens it. What's beside the chevron, like a copy button, still does what it
 /// does. The chevron's the button VoiceOver finds.
@@ -785,20 +838,24 @@ struct HostDisclosureRow<Label: View, Accessory: View>: View {
   @ViewBuilder let accessory: () -> Accessory
 
   var body: some View {
-    LabeledContent {
-      HStack(spacing: 10) {
-        self.accessory()
-        Button(action: self.open) {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.tertiary)
-        }
-        .buttonStyle(.borderless)
-        .help(self.help)
-        .accessibilityLabel(self.help)
+    // The chevron beside the labeled part, rather than in it, so it's centered on the row, as a
+    // labeled row would put it by the title's line, high beside a summary under it.
+    HStack(spacing: 10) {
+      LabeledContent {
+        EmptyView()
+      } label: {
+        self.label()
       }
-    } label: {
-      self.label()
+      // Beside the chevron, centered with it.
+      self.accessory()
+      Button(action: self.open) {
+        Image(systemName: "chevron.right")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(.tertiary)
+      }
+      .buttonStyle(.borderless)
+      .help(self.help)
+      .accessibilityLabel(self.help)
     }
     .contentShape(.rect)
     .onTapGesture(perform: self.open)

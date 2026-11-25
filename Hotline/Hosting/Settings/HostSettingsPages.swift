@@ -388,7 +388,12 @@ struct HostAppearancePage: View {
       }
       Section {
         // Edited while it's on. Turning it on with none written opens the editor too.
-        LabeledContent {
+        HostControlRow {
+          Text("Agreement")
+          // An agreement's first line kept to one, and what it's for, when there isn't one, whole.
+          Text(self.agreementSummary)
+            .lineLimit(self.hasAgreement ? 1 : nil)
+        } controls: {
           HStack(spacing: 10) {
             if configuration.showsAgreement {
               Button("Edit…") {
@@ -400,11 +405,6 @@ struct HostAppearancePage: View {
               .labelsHidden()
               .toggleStyle(.switch)
           }
-        } label: {
-          Text("Agreement")
-          // An agreement's first line kept to one, and what it's for, when there isn't one, whole.
-          Text(self.agreementSummary)
-            .lineLimit(self.hasAgreement ? 1 : nil)
         }
       }
     }
@@ -632,7 +632,10 @@ struct HostAdvancedPage: View {
           Text(self.host.canChangeListening ? "Classic Hotline connections are not secure and all chat, news, and files are sent to them in plain text." : "Stop your server to change this.")
         }
         .disabled(!self.host.canChangeListening)
-        LabeledContent {
+        HostControlRow {
+          Text("Certificate")
+          Text("Lets Hotline warn people if another server pretends to be yours.")
+        } controls: {
           Button("Show Certificate") {
             Task {
               do {
@@ -642,9 +645,6 @@ struct HostAdvancedPage: View {
               }
             }
           }
-        } label: {
-          Text("Certificate")
-          Text("Lets Hotline warn people if another server pretends to be yours.")
         }
       } header: {
         Text("Connections")
@@ -694,15 +694,18 @@ struct HostAdvancedPage: View {
       }
 
       Section {
-        LabeledContent {
+        HostControlRow {
+          Text("Server folder")
+          Text("Its settings, accounts, banners and activity.")
+        } controls: {
           Button("Show in Finder") {
             NSWorkspace.shared.activateFileViewerSelecting([self.host.folder.url])
           }
-        } label: {
-          Text("Server folder")
-          Text("Its settings, accounts, banners and activity.")
         }
-        LabeledContent {
+        HostControlRow {
+          Text("A copy in one file")
+          Text("Locked with a password, to keep or move.")
+        } controls: {
           HStack {
             Button("Export…") {
               self.exporting = true
@@ -711,9 +714,6 @@ struct HostAdvancedPage: View {
               self.importing = true
             }
           }
-        } label: {
-          Text("A copy in one file")
-          Text("Locked with a password, to keep or move.")
         }
       } header: {
         Text("Backup")
