@@ -809,7 +809,8 @@ final class ServerHost {
     guard let server = try? await self.prepare() else {
       return
     }
-    self.accountCount = try? await server.database.countAccounts()
+    // Guests' isn't anyone's account.
+    self.accountCount = try? await server.database.accounts().count { !$0.isGuests }
   }
 
   /// What quitting would do to the people on, to warn of before quitting, or nil for nothing.

@@ -143,6 +143,17 @@ struct AccountDetailsView: View {
     self.manager?.access?.contains(.canModifyUsers) == true
   }
 
+  /// Whether it's what guests can do, rather than someone's account.
+  private var isGuests: Bool {
+    AccountManagerView.isGuests(self.account)
+  }
+
+  /// Whether it can be let see or change accounts: any but guests', where guests are a switch of
+  /// their own, as on your own server, which never lets anyone without an account do that.
+  private var takesAccountAccess: Bool {
+    !(self.isGuests && self.manager is any GuestSwitching)
+  }
+
   /// The longest a login or an account's name can be, in characters and bytes of UTF-8, as
   /// Hotline's own server keeps them. Classic servers use the first 31 bytes of a login.
   static let nameLimit = (characters: 64, bytes: 256)
@@ -168,6 +179,27 @@ struct AccountDetailsView: View {
   
   private var detailsView: some View {
     Form {
+      if self.isGuests {
+        // No name, login or password, as guests are whoever comes without one.
+        Section {
+          LabeledContent {
+            EmptyView()
+          } label: {
+            Text("Guests")
+            Text("People who connect without an account. Choose what they can do on this server.")
+          }
+        }
+      } else {
+        self.identitySections
+      }
+      self.permissionSections
+    }
+    .formStyle(.grouped)
+  }
+
+  /// Its name, login and password.
+  @ViewBuilder
+  private var identitySections: some View {
       Section {
         TextField(text: self.$account.name, prompt: Text(DEFAULT_ACCOUNT_NAME)) {
           Text("Account")
@@ -216,7 +248,11 @@ struct AccountDetailsView: View {
         }
       }
       .disabled(!self.isEditable)
-      
+  }
+
+  /// What it can do.
+  @ViewBuilder
+  private var permissionSections: some View {
       Section("Files") {
         Toggle("Download Files", isOn: self.$account.access.bind(.canDownloadFiles))
 //          .disabled(self.model.access?.contains(.canDownloadFiles) == false)
@@ -254,14 +290,16 @@ struct AccountDetailsView: View {
       .disabled(!self.isEditable)
       
       Section("User Maintenance") {
-        Toggle("Create Accounts", isOn: self.$account.access.bind(.canCreateUsers))
-//          .disabled(model.access?.contains(.canCreateUsers) == false)
-        Toggle("Delete Accounts", isOn: self.$account.access.bind(.canDeleteUsers))
-//          .disabled(model.access?.contains(.canDeleteUsers) == false)
-        Toggle("Read Accounts", isOn: self.$account.access.bind(.canOpenUsers))
-//          .disabled(model.access?.contains(.canOpenUsers) == false)
-        Toggle("Modify Accounts", isOn: self.$account.access.bind(.canModifyUsers))
-//          .disabled(model.access?.contains(.canModifyUsers) == false)
+        if self.takesAccountAccess {
+          Toggle("Create Accounts", isOn: self.$account.access.bind(.canCreateUsers))
+  //          .disabled(model.access?.contains(.canCreateUsers) == false)
+          Toggle("Delete Accounts", isOn: self.$account.access.bind(.canDeleteUsers))
+  //          .disabled(model.access?.contains(.canDeleteUsers) == false)
+          Toggle("Read Accounts", isOn: self.$account.access.bind(.canOpenUsers))
+  //          .disabled(model.access?.contains(.canOpenUsers) == false)
+          Toggle("Modify Accounts", isOn: self.$account.access.bind(.canModifyUsers))
+  //          .disabled(model.access?.contains(.canModifyUsers) == false)
+        }
         Toggle("Get User Info", isOn: self.$account.access.bind(.canGetClientInfo))
 //          .disabled(model.access?.contains(.canGetClientInfo) == false)
         
@@ -315,7 +353,5 @@ struct AccountDetailsView: View {
 //          .disabled(model.access?.contains(.canSkipAgreement) == false)
       }
       .disabled(!self.isEditable)
-    }
-    .formStyle(.grouped)
   }
 }

@@ -208,7 +208,7 @@ struct HostAudiencePage: View {
         }
         Toggle(isOn: self.host.binding(\.allowsGuests)) {
           Text("Allow guests")
-          Text("People can join without an account.")
+          Text("People can connect without an account.")
         }
       }
     }

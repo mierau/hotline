@@ -15,6 +15,13 @@ struct AccountManagerView: View {
   @State private var deleteConfirm: Bool = false
   @State private var accountToEdit: HotlineAccount? = nil
   @State private var accountToDelete: HotlineAccount? = nil
+  /// Guests being let in or kept out, which is asked about first, saying what that means.
+  @State private var guestsChange: AccountGuestsChange?
+  /// Whether that's being asked now.
+  @State private var askingAboutGuests = false
+  /// Why guests couldn't be let in or kept out, as the server said.
+  @State private var guestsFailure: String?
+  @Environment(\.accountsDrawGlass) private var drawsGlass
   
   private func newAccount() {
     self.creatorShown = true
@@ -39,6 +46,13 @@ struct AccountManagerView: View {
         .padding(.top, 20)
       
       self.accountList
+
+      // Under the accounts, as guests aren't one of them.
+      if !self.loading {
+        self.guestsCard
+          .padding(.horizontal, 10)
+          .padding(.bottom, 10)
+      }
 //        .overlay {
 //          if self.loading {
 //            ProgressView()
@@ -84,12 +98,133 @@ struct AccountManagerView: View {
     }
   }
   
-  /// How many there are, once they've come.
+  /// How many there are, once they've come, guests apart, as they're no one's account.
   private var summary: Text {
     guard !self.loading else {
       return Text("Loading accounts…")
     }
-    return Text("^[\(self.accounts.count) account](inflect: true)")
+    return Text("^[\(self.people.count) account](inflect: true)")
+  }
+
+  /// Guests' account, which says what they can do: always there on your own server, and on a
+  /// classic server, there while guests can come in, as deleting it is how they're kept out.
+  private var guests: HotlineAccount? {
+    self.accounts.first(where: Self.isGuests)
+  }
+
+  /// Everyone's accounts, without guests'.
+  private var people: [HotlineAccount] {
+    self.accounts.filter { !Self.isGuests($0) }
+  }
+
+  /// Whether an account is the guest account, which isn't anyone's, but what guests can do.
+  static func isGuests(_ account: HotlineAccount) -> Bool {
+    account.persisted && HotlineServerAccount.key(for: account.login) == HotlineServerAccount.key(for: HotlineServer.guestLogin)
+  }
+
+  /// Whether guests can come in: the server's own switch, where it has one, as your own server
+  /// does, or else whether it has a guest account, which on a classic server is made to let them
+  /// in, and deleted to keep them out. Either way, it's asked about first.
+  private var guestsAllowed: Binding<Bool> {
+    Binding {
+      if let switching = self.manager as? any GuestSwitching {
+        return switching.allowsGuests
+      }
+      return self.guests != nil
+    } set: { allowed in
+      self.guestsChange = AccountGuestsChange(allowing: allowed, hasSwitch: self.manager is any GuestSwitching)
+      self.askingAboutGuests = true
+    }
+  }
+
+  /// Lets guests in or keeps them out, once that's been confirmed.
+  private func apply(_ change: AccountGuestsChange) async {
+    if let switching = self.manager as? any GuestSwitching {
+      switching.allowsGuests = change.allowing
+    } else if change.allowing {
+      await self.makeGuests()
+    } else {
+      await self.deleteGuests()
+    }
+  }
+
+  /// Whether guests can be let in or kept out from here: always on your own server, and on a
+  /// classic server by whoever can make their account, or delete it.
+  private var canSwitchGuests: Bool {
+    if self.manager is any GuestSwitching {
+      return true
+    }
+    let access = self.manager?.access ?? []
+    return access.contains(self.guests == nil ? .canCreateUsers : .canDeleteUsers)
+  }
+
+  /// Lets guests onto a classic server, with an account that can do what new ones can.
+  private func makeGuests() async {
+    guard let manager = self.manager else {
+      return
+    }
+    let access = HotlineUserAccessOptions.defaultAccess
+    do {
+      try await manager.createUser(name: "Guest", login: "guest", password: nil, access: access.rawValue)
+    } catch {
+      self.guestsFailure = Self.reason(for: error) ?? "Guests couldn't be let in."
+      return
+    }
+    var made = HotlineAccount("Guest", "guest", access)
+    made.persisted = true
+    self.accounts.append(made)
+  }
+
+  /// Keeps guests out of a classic server, as they're kept out there, by deleting their account.
+  private func deleteGuests() async {
+    guard let manager = self.manager, let guests = self.guests else {
+      return
+    }
+    do {
+      try await manager.deleteUser(login: guests.login)
+    } catch {
+      self.guestsFailure = Self.reason(for: error) ?? "Guests couldn't be kept out."
+      return
+    }
+    self.accounts.removeAll { $0.id == guests.id }
+  }
+
+  /// Why the server wouldn't, as it said, when it did.
+  private static func reason(for error: any Error) -> String? {
+    if case HotlineClientError.serverError(_, let message?) = error, !message.isEmpty {
+      return message
+    }
+    return (error as? HotlineServer.AccountFailure)?.localizedDescription
+  }
+
+  /// Guests, under the accounts, with their switch, and a button to choose what they can do.
+  private var guestsCard: some View {
+    AccountGuestsCard(allowed: self.guestsAllowed, canSwitch: self.canSwitchGuests, canEdit: self.guests != nil) {
+      if let guests = self.guests {
+        self.editAccount(guests)
+      }
+    }
+    .alert(self.guestsChange?.title ?? "", isPresented: self.$askingAboutGuests, presenting: self.guestsChange) { change in
+      Button(change.confirm, role: change.isDestructive ? .destructive : nil) {
+        Task {
+          await self.apply(change)
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { change in
+      Text(change.message)
+    }
+    .alert("Guests couldn't be changed", isPresented: Binding {
+      self.guestsFailure != nil
+    } set: { shown in
+      if !shown {
+        self.guestsFailure = nil
+      }
+    }) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(self.guestsFailure ?? "")
+    }
   }
   
   /// What the sheet's for, and how many there are, with what can be done to them across from it, as
@@ -109,46 +244,56 @@ struct AccountManagerView: View {
       Spacer(minLength: 0)
       
       // Drawn together, as glass can't show the glass beside it.
-      GlassEffectContainer(spacing: AccountHeaderButtonStyle.spacing) {
-        HStack(spacing: AccountHeaderButtonStyle.spacing) {
-          HStack(spacing: 0) {
-            Button {
-              if let account = self.selection {
-                self.editAccount(account)
-              }
-            } label: {
-              Image(systemName: "pencil")
-            }
-            .buttonStyle(AccountHeaderButtonStyle(joined: true))
-            .help("Edit Account")
-            
-            Button {
-              if let account = self.selection {
-                self.deleteAccount(account)
-              }
-            } label: {
-              Image(systemName: "trash")
-            }
-            .buttonStyle(AccountHeaderButtonStyle(joined: true))
-            .help("Delete Account")
-          }
-          .disabled(self.selection == nil)
-          .accountHeaderJoined()
-          
-          Button {
-            self.newAccount()
-          } label: {
-            Image(systemName: "plus")
-          }
-          .buttonStyle(AccountHeaderButtonStyle(prominent: true))
-          .help("New Account")
+      if self.drawsGlass {
+        GlassEffectContainer(spacing: AccountHeaderButtonStyle.spacing) {
+          self.headerButtons
         }
+      } else {
+        self.headerButtons
       }
+    }
+  }
+
+  /// The selected one's buttons, edit and delete, joined, and a new one's.
+  private var headerButtons: some View {
+    HStack(spacing: AccountHeaderButtonStyle.spacing) {
+      HStack(spacing: 0) {
+        Button {
+          if let account = self.selection {
+            self.editAccount(account)
+          }
+        } label: {
+          Image(systemName: "pencil")
+        }
+        .buttonStyle(AccountHeaderButtonStyle(joined: true))
+        .help("Edit Account")
+        
+        Button {
+          if let account = self.selection {
+            self.deleteAccount(account)
+          }
+        } label: {
+          Image(systemName: "trash")
+        }
+        .buttonStyle(AccountHeaderButtonStyle(joined: true))
+        .help("Delete Account")
+      }
+      .disabled(self.selection == nil)
+      .padding(.horizontal, AccountHeaderButtonStyle.joinedInset)
+      .accountHeaderJoined()
+      
+      Button {
+        self.newAccount()
+      } label: {
+        Image(systemName: "plus")
+      }
+      .buttonStyle(AccountHeaderButtonStyle(prominent: true))
+      .help("New Account")
     }
   }
   
   private var accountList: some View {
-    List(self.accounts, id: \.self, selection: self.$selection) { account in
+    List(self.people, id: \.self, selection: self.$selection) { account in
       HStack(spacing: 5) {
         Image(account.access.contains(.canDisconnectUsers) ? "User Admin" : "User")
           .frame(width: 16, height: 16)
@@ -262,6 +407,11 @@ struct AccountManagerView: View {
 private struct AccountHeaderButtonStyle: ButtonStyle {
   /// How big each button is, across and down.
   static let size: CGFloat = 32
+  /// How wide each joined button is, wider than it's tall, so its symbol has room from the next
+  /// one's, and with `joinedInset`, from the rounded ends of their glass.
+  static let joinedWidth: CGFloat = 36
+  /// The room between joined buttons and the ends of their glass.
+  static let joinedInset: CGFloat = 2
   /// The room between a button on its own and the buttons joined beside it.
   static let spacing: CGFloat = 8
 
@@ -270,6 +420,7 @@ private struct AccountHeaderButtonStyle: ButtonStyle {
 
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.serverTheme) private var theme
+  @Environment(\.accountsDrawGlass) private var drawsGlass
 
   init(prominent: Bool = false) {
     self.prominent = prominent
@@ -289,18 +440,22 @@ private struct AccountHeaderButtonStyle: ButtonStyle {
     // Plain when it can't be clicked, as glassProminent is.
     let tinted = self.prominent && self.isEnabled
     let label = configuration.label
-      .font(.system(size: 14, weight: tinted ? .semibold : .medium))
+      // A prominent one's symbol bigger, as a plus is thinner than a pencil or a trash can.
+      .font(.system(size: self.prominent ? 17 : 14, weight: tinted ? .semibold : .medium))
       .foregroundStyle(tinted ? AnyShapeStyle(.white) : self.isEnabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
-      .frame(width: Self.size, height: Self.size)
+      .frame(width: self.joined ? Self.joinedWidth : Self.size, height: Self.size)
       .contentShape(.capsule)
     if self.joined {
       // On its group's glass, so it shows it's clicked itself.
       label
         .opacity(configuration.isPressed ? 0.5 : 1)
     }
-    else {
+    else if self.drawsGlass {
       // Giving as it's clicked only when it can be.
       label.glassEffect(tinted ? .regular.tint(self.accent).interactive() : self.isEnabled ? .regular.interactive() : .regular, in: .capsule)
+    }
+    else {
+      label.background(tinted ? AnyShapeStyle(self.accent) : AnyShapeStyle(.fill.tertiary), in: .capsule)
     }
   }
 }
@@ -308,7 +463,28 @@ private struct AccountHeaderButtonStyle: ButtonStyle {
 private extension View {
   /// Buttons joined into one piece: one capsule of glass behind them all.
   func accountHeaderJoined() -> some View {
-    self.glassEffect(.regular, in: .capsule)
+    self.accountGlass(in: .capsule)
+  }
+
+  /// Liquid Glass, or where it can't be drawn, as in pictures taken offscreen, a fill like it.
+  func accountGlass(in shape: some InsettableShape) -> some View {
+    self.modifier(AccountGlass(shape: shape))
+  }
+}
+
+/// Liquid Glass, or a fill like it where glass can't be drawn.
+private struct AccountGlass<S: InsettableShape>: ViewModifier {
+  let shape: S
+  @Environment(\.accountsDrawGlass) private var drawsGlass
+
+  func body(content: Content) -> some View {
+    if self.drawsGlass {
+      content.glassEffect(.regular, in: self.shape)
+    } else {
+      content
+        .background(.fill.quaternary, in: self.shape)
+        .overlay(self.shape.strokeBorder(.separator))
+    }
   }
 }
 
@@ -327,9 +503,104 @@ protocol AccountManaging: AnyObject {
   func deleteUser(login: String) async throws
 }
 
+/// Where guests are let in or kept out with a switch of their own, as on the server this Mac
+/// hosts, rather than by whether there's a guest account, as on classic servers. Its guest
+/// account is always there, saying what guests can do.
+@MainActor
+protocol GuestSwitching: AccountManaging {
+  var allowsGuests: Bool { get set }
+}
+
 extension HotlineState: AccountManaging {}
+
+/// Letting guests in or keeping them out, which the account screens ask about first, saying what
+/// that means: on your own server, its switch for them, and on a classic server, making or deleting
+/// the guest account, which is how guests come and go there.
+struct AccountGuestsChange: Equatable {
+  /// Whether guests are being let in, or else kept out.
+  let allowing: Bool
+  /// Whether the server has a switch for guests, as your own does, rather than letting them in by
+  /// having a guest account, as classic servers do.
+  let hasSwitch: Bool
+
+  var title: String {
+    self.allowing ? "Allow guests?" : "Turn off guests?"
+  }
+
+  var message: String {
+    switch (self.allowing, self.hasSwitch) {
+    case (true, true):
+      "People will be able to connect without an account, and do what you've chosen for guests."
+    case (false, true):
+      "Only people with accounts will be able to connect. Guests already connected can stay until they leave."
+    case (true, false):
+      "People will be able to connect without an account. This makes a guest account, which can do what new accounts can until you change it."
+    case (false, false):
+      "Only people with accounts will be able to connect. This deletes the guest account, so what guests can do starts over if you allow them again."
+    }
+  }
+
+  /// What confirms it.
+  var confirm: String {
+    self.allowing ? "Allow Guests" : "Turn Off"
+  }
+
+  /// Whether confirming it is red: keeping guests out, as it turns people away, as your server's
+  /// own Turn Off is, and on a classic server deletes the guest account.
+  var isDestructive: Bool {
+    !self.allowing
+  }
+}
+
+/// Guests, under the accounts, as they're not anyone's account, on glass of their own: whether
+/// they can come in, said as Audience's switch for them says it, and Edit…, to choose what they
+/// can do.
+private struct AccountGuestsCard: View {
+  @Binding var allowed: Bool
+  /// Whether whoever's managing accounts can let guests in or keep them out.
+  let canSwitch: Bool
+  /// Whether there's a guest account to change, as there isn't on a classic server keeping them out.
+  let canEdit: Bool
+  let edit: () -> Void
+
+  var body: some View {
+    // Its two faces and name lined up with the accounts' faces and names above.
+    HStack(spacing: 5) {
+      Image("Section Users")
+        .frame(width: 16, height: 16)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("Allow guests")
+        Text("People can connect without an account.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 8)
+      HStack(spacing: 10) {
+        // Said, as a symbol here would read as one for the switch beside it.
+        Button("Edit…", action: self.edit)
+          .buttonStyle(.bordered)
+          .buttonBorderShape(.capsule)
+          .help("Choose What Guests Can Do")
+          .accessibilityLabel("Edit Guests")
+          .disabled(!self.canEdit)
+        Toggle("Allow guests", isOn: self.$allowed)
+          .toggleStyle(.switch)
+          .labelsHidden()
+          .disabled(!self.canSwitch)
+      }
+    }
+    .padding(.leading, 8)
+    .padding(.trailing, 10)
+    .padding(.vertical, 8)
+    .accountGlass(in: .rect(cornerRadius: 16))
+  }
+}
 
 extension EnvironmentValues {
   /// Where the account screens manage accounts.
   @Entry var accountManager: (any AccountManaging)? = nil
+  /// Whether the account screens' buttons and guests are on Liquid Glass, as they are everywhere
+  /// but in pictures of them taken offscreen, which can't draw glass, and so turn it off.
+  @Entry var accountsDrawGlass = true
 }

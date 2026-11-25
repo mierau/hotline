@@ -55,4 +55,16 @@ extension ServerHost: AccountManaging {
     }
   }
 }
+
+/// Guests come in or are kept out with Allow guests, which the account screens can turn too.
+extension ServerHost: GuestSwitching {
+  var allowsGuests: Bool {
+    get {
+      self.configuration.allowsGuests
+    }
+    set {
+      self.update { $0.allowsGuests = newValue }
+    }
+  }
+}
 #endif

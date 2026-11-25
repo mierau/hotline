@@ -76,6 +76,26 @@ struct ServerHostTests {
     }
   }
 
+  @Test func guestsAreLetInOrKeptOutFromTheAccountScreens() async throws {
+    try await withHost { host in
+      await host.start()
+      let switching: any GuestSwitching = host
+      switching.allowsGuests = false
+      #expect(host.configuration.allowsGuests == false)
+      #expect(await eventually { await host.server?.configuration.allowsGuests == false ? true : nil } == true)
+      await #expect(throws: HotlineClientError.self) {
+        _ = try await self.connect(to: host, name: "Visitor")
+      }
+
+      switching.allowsGuests = true
+      #expect(await eventually { await host.server?.configuration.allowsGuests == true ? true : nil } == true)
+      let visitor = try await self.connect(to: host, name: "Visitor")
+      await visitor.disconnect()
+      // Guests' account stays either way, as it says what they can do.
+      #expect(try await host.getAccounts().contains { $0.login == "guest" })
+    }
+  }
+
   @Test func accountsAreManagedThroughTheAccountScreens() async throws {
     try await withHost { host in
       let manager: any AccountManaging = host
