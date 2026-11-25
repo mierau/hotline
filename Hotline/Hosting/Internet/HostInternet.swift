@@ -84,6 +84,11 @@ final class HostInternet {
   /// changes.
   @ObservationIgnored private var named: (host: String, address: String)?
   @ObservationIgnored private var naming: Task<Void, Never>?
+  /// How long to wait before asking the name service again after it couldn't be reached: five
+  /// minutes, as DuckDNS's own scripts ask, then twice as long each time, up to an hour.
+  @ObservationIgnored private var nameRetryDelay = HostInternet.firstNameRetryDelay
+  static let firstNameRetryDelay: Duration = .seconds(300)
+  static let longestNameRetryDelay: Duration = .seconds(3600)
   @ObservationIgnored private var lookingUp: Task<Void, Never>?
   @ObservationIgnored private var checkingDomain: Task<Void, Never>?
   /// The address the host's own domain was last checked against.
@@ -144,6 +149,7 @@ final class HostInternet {
     }
     if settings.name != old.name || settings.usesName != old.usesName {
       self.naming?.cancel()
+      self.nameRetryDelay = Self.firstNameRetryDelay
       // Pointed where it was, it's still pointed there.
       if self.named?.host != settings.name?.host {
         self.named = nil
@@ -300,8 +306,10 @@ final class HostInternet {
 
   // MARK: - Its Name
 
-  /// Points the name at `address`, if one's used, and it isn't pointed there already. One that
-  /// fails is tried again in a while.
+  /// Points the name at `address`, if one's used, and it isn't pointed there already. The service
+  /// is asked only then, as the address changes, never on a schedule. One the service couldn't be
+  /// reached for is tried again in a while, longer each time; one it refused isn't, as only a new
+  /// name or token can change its answer, and changing either asks again.
   private func point(at address: String) {
     guard self.settings.usesName, let name = self.settings.name else {
       self.nameStatus = .off
@@ -331,12 +339,18 @@ final class HostInternet {
         }
         self.named = (name.host, address)
         self.nameStatus = .updated(.now)
+        self.nameRetryDelay = Self.firstNameRetryDelay
       } catch {
         guard !Task.isCancelled, let self else {
           return
         }
         self.nameStatus = .failed(Self.describe(error, for: name))
-        try? await Task.sleep(for: .seconds(300))
+        guard error as? HotlineServerNameService.Failure != .refused else {
+          return
+        }
+        let delay = self.nameRetryDelay
+        self.nameRetryDelay = min(delay * 2, Self.longestNameRetryDelay)
+        try? await Task.sleep(for: delay)
         if !Task.isCancelled {
           self.point(at: address)
         }
@@ -354,6 +368,7 @@ final class HostInternet {
     }
     self.named = self.address.map { (name.host, $0) }
     self.nameStatus = .updated(.now)
+    self.nameRetryDelay = Self.firstNameRetryDelay
   }
 
   struct NameFailure: LocalizedError {
