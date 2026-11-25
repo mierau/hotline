@@ -453,6 +453,70 @@ extension HotlineServerDatabase {
 /// connections from this Mac as.
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct ServerElsewhereTests {
+  // MARK: - Just Your Network
+
+  @Test func thisMacPrivateAndVPNAddressesAreOnThisNetwork() {
+    let nearby = [
+      "127.0.0.1", "::1", "10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.20", "169.254.3.4",
+      "100.64.0.1", "100.127.255.254", "fe80::1", "fd7a:115c:a1e0::1", "::ffff:192.168.1.20",
+    ]
+    for address in nearby {
+      #expect(HotlineServerGate.isOnThisNetwork(address), "\(address)")
+    }
+    let outside = [
+      "8.8.8.8", "203.0.113.7", "172.32.0.1", "172.15.255.255", "100.128.0.1", "100.63.255.255",
+      "192.169.0.1", "2001:db8::1", "::ffff:8.8.8.8", "micro.local", "",
+    ]
+    for address in outside {
+      #expect(!HotlineServerGate.isOnThisNetwork(address), "\(address)")
+    }
+  }
+
+  @Test func whileTheInternetIsOffTheGateTakesOnlyThisNetwork() {
+    let gate = HotlineServerGate(limits: .init(newPerMinutePerAddress: 100, newPerSecond: 100, openPerAddress: 100, openInAll: 100, onlyThisNetwork: true))
+    #expect(gate.refusal(for: "203.0.113.7") == .outsideNetwork)
+    #expect(gate.transferRefusal(for: "2001:db8::1") == .outsideNetwork)
+    #expect(gate.admits("192.168.1.20"))
+    #expect(gate.admits("127.0.0.1"))
+
+    gate.update(.init(newPerMinutePerAddress: 100, newPerSecond: 100, openPerAddress: 100, openInAll: 100))
+    #expect(gate.admits("203.0.113.7"))
+  }
+
+  @Test func whileTheInternetIsOffPeopleFromOutsideAreTurnedAwayAsTheyArrive() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) { $0.internet.isOn = false }
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.7"
+    await #expect(throws: (any Error).self) {
+      _ = try await local.connect(name: "Outsider")
+    }
+    addresses.current = "192.168.1.20"
+    let neighbor = try await local.connect(name: "Neighbor")
+    #expect(try await neighbor.client.getUserList().map(\.name) == ["Neighbor"])
+    await neighbor.disconnect()
+  }
+
+  @Test func makingItJustForItsNetworkDisconnectsThoseFromOutside() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.7"
+    let outsider = try await local.connect(name: "Outsider")
+    addresses.current = "192.168.1.20"
+    let neighbor = try await local.connect(name: "Neighbor")
+    defer { Task { await neighbor.disconnect() } }
+
+    var configuration = local.configuration
+    configuration.internet.isOn = false
+    try await local.server.update(configuration)
+    let message = await outsider.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } }
+    #expect(message == "This server is now only for people on its network.")
+    #expect(try await neighbor.client.getUserList().map(\.name) == ["Neighbor"])
+    let activity = try await local.database.activity(of: nil, limit: 20)
+    #expect(activity.contains { $0.kind == .disconnected && $0.detail == HotlineServerActivity.Reason.outsideNetwork.rawValue })
+  }
+
   @Test func oneAddressCantOpenMoreThanItsShare() async throws {
     let addresses = TestAddresses()
     addresses.current = "203.0.113.7"

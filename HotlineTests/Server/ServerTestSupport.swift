@@ -28,6 +28,8 @@ struct LocalServer {
     for _ in 0..<20 {
       var configuration = HotlineServerConfiguration()
       configuration.reach = .thisMac
+      // Taking people from anywhere, as tests have them come from addresses on the internet.
+      configuration.internet.isOn = true
       configuration.advertisesOnNetwork = false
       configuration.port = UInt16.random(in: 20_000...45_000)
       configuration.encryption.port = configuration.port + 2

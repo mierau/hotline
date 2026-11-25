@@ -829,6 +829,12 @@ final class ServerHost {
     }
   }
 
+  /// How many people are on from outside the networks this Mac is on, who'd be disconnected if
+  /// it became only for them.
+  var peopleOutsideNetwork: Int {
+    self.people.count { !HotlineServer.isOnThisNetwork($0.address) }
+  }
+
   /// Tells everyone on `message`, and disconnects them, as Hotline quits, leaving the server to
   /// start again as Hotline opens, as it was on when it quit.
   func stopForQuitting(message: String) async {

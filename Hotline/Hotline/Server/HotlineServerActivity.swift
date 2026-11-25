@@ -262,6 +262,8 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case notReading
     /// Their account was deleted.
     case accountDeleted
+    /// It came from outside the networks this Mac is on, while the server's only for them.
+    case outsideNetwork
   }
 
   public let id: Int64

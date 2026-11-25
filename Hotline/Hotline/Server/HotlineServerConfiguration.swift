@@ -188,7 +188,8 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   /// through to it, and a name can follow its address as that changes.
   public struct Internet: Codable, Sendable, Equatable {
     /// Whether people on the internet can connect: the router's asked to open the server's ports,
-    /// unless they're `forwardedByHand`.
+    /// unless they're `forwardedByHand`. While it's off, only this Mac and the networks it's on
+    /// can connect, however anyone else gets there.
     public var isOn = false
     /// Whether the host forwarded the server's ports to this Mac on their router themselves, as
     /// they have to when it can't be asked, so it isn't, and the address it's reached at is found
@@ -352,7 +353,7 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
 
   /// Where connections are taken from.
   public enum Reach: String, Codable, Sendable {
-    /// Any network this Mac is on, and the internet if the router lets them through.
+    /// Any network this Mac is on, and the internet, while `internet` is on.
     case anywhere
     /// Only this Mac.
     case thisMac

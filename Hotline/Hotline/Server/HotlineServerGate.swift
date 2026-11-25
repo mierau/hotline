@@ -23,6 +23,9 @@ final class HotlineServerGate: Sendable {
     /// How long a connection that's been let in has to be handed over, once it's ready, as its
     /// TLS is set up, before it's taken never to have arrived.
     var arrivingFor: Duration = .seconds(15)
+    /// Whether only connections from this Mac and the networks it's on are taken, as while the
+    /// internet isn't let in, however they get here.
+    var onlyThisNetwork = false
   }
 
   private struct State {
@@ -89,6 +92,9 @@ final class HotlineServerGate: Sendable {
 
   /// Why a connection arriving from `address` isn't taken, or nil if it is, which it's noted as.
   func refusal(for address: String, now: ContinuousClock.Instant = .now) -> HotlineServerActivity.Reason? {
+    if let refusal = self.outsideRefusal(for: address) {
+      return refusal
+    }
     let isLoopback = Self.isLoopback(address)
     let counted = Self.counted(address)
     return self.state.withLock { state in
@@ -121,6 +127,16 @@ final class HotlineServerGate: Sendable {
       state.recent.append(now)
       return nil
     }
+  }
+
+  /// Why a connection from `address` isn't taken while only this Mac and the networks it's on
+  /// can connect, or nil. Checked before anything else, and counted in nothing, as it costs
+  /// least to turn away.
+  private func outsideRefusal(for address: String) -> HotlineServerActivity.Reason? {
+    guard self.state.withLock({ $0.limits.onlyThisNetwork }), !Self.isOnThisNetwork(address) else {
+      return nil
+    }
+    return .outsideNetwork
   }
 
   /// Notes a connection that's been taken is open, until `closed`.
@@ -202,6 +218,9 @@ final class HotlineServerGate: Sendable {
   /// address can, at no more than people connecting can, in a budget of their own. An address
   /// that's named nothing offered to it a few times in a minute is turned away for a while.
   func transferRefusal(for address: String, now: ContinuousClock.Instant = .now) -> HotlineServerActivity.Reason? {
+    if let refusal = self.outsideRefusal(for: address) {
+      return refusal
+    }
     let isLoopback = Self.isLoopback(address)
     let counted = Self.counted(address)
     return self.state.withLock { state in
@@ -375,6 +394,48 @@ final class HotlineServerGate: Sendable {
     address == "::1" || address.hasPrefix("127.")
   }
 
+  /// Whether `address` is this Mac or on a network it's on, which is everyone who can connect
+  /// while the internet isn't let in:
+  /// - this Mac
+  /// - private addresses: 10/8, 172.16/12, 192.168/16, and IPv6's unique local fc00::/7
+  /// - link-local addresses: 169.254/16 and fe80::/10
+  /// - 100.64/10, which VPNs like Tailscale give out, and which the internet can't reach
+  /// - any address on one of the networks this Mac's on, as at a university or office, where
+  ///   everyone has a public address, and an IPv6 address in one of this Mac's /64s
+  static func isOnThisNetwork(_ address: String) -> Bool {
+    if Self.isLoopback(address) {
+      return true
+    }
+    if address.contains(":") {
+      guard let ipv6 = IPv6Address(address) else {
+        return false
+      }
+      if ipv6.isIPv4Mapped, let ipv4 = ipv6.asIPv4 {
+        return Self.isOnThisNetwork(ipv4)
+      }
+      return Self.isNearby(ipv6)
+    }
+    return IPv4Address(address).map(Self.isOnThisNetwork) ?? false
+  }
+
+  private static func isOnThisNetwork(_ address: IPv4Address) -> Bool {
+    let bytes = [UInt8](address.rawValue)
+    guard bytes.count == 4 else {
+      return false
+    }
+    switch (bytes[0], bytes[1]) {
+    case (127, _), (10, _), (192, 168), (169, 254):
+      return true
+    case (172, let second) where second & 0xF0 == 16:
+      return true
+    case (100, let second) where second & 0xC0 == 64:
+      return true
+    default:
+      let value = bytes.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+      return Self.own().networks.contains { value & $0.mask == $0.address & $0.mask }
+    }
+  }
+
   /// Whether an IPv6 address is on a network this Mac's on: link-local, fe80::/10, unique local,
   /// fc00::/7, or in one of the /64s this Mac has itself.
   static func isNearby(_ address: IPv6Address) -> Bool {
@@ -382,34 +443,61 @@ final class HotlineServerGate: Sendable {
     if bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80 || bytes[0] & 0xFE == 0xFC {
       return true
     }
-    return Self.ownPrefixes().contains(Data(bytes.prefix(8)))
+    return Self.own().prefixes.contains(Data(bytes.prefix(8)))
   }
 
-  /// The IPv6 /64s this Mac has, looked up at most once a minute.
-  private static let prefixes = OSAllocatedUnfairLock<(looked: ContinuousClock.Instant?, prefixes: Set<Data>)>(initialState: (nil, []))
+  /// The networks this Mac's on, as its own addresses say: the IPv6 /64s it has, and the IPv4
+  /// networks, with their masks.
+  private struct Own: Sendable {
+    struct Network: Sendable {
+      let address: UInt32
+      let mask: UInt32
+    }
 
-  private static func ownPrefixes() -> Set<Data> {
+    var looked: ContinuousClock.Instant?
+    var prefixes: Set<Data> = []
+    var networks: [Network] = []
+  }
+
+  /// The networks this Mac's on, looked up at most once a minute.
+  private static let owned = OSAllocatedUnfairLock(initialState: Own())
+
+  private static func own() -> Own {
     let now = ContinuousClock.now
-    return self.prefixes.withLock { cache in
+    return self.owned.withLock { cache in
       if let looked = cache.looked, now - looked < .seconds(60) {
-        return cache.prefixes
+        return cache
       }
-      var found = Set<Data>()
+      var found = Own(looked: now)
       var interfaces: UnsafeMutablePointer<ifaddrs>?
       if getifaddrs(&interfaces) == 0 {
         var next = interfaces
         while let interface = next {
-          if let address = interface.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET6) {
-            address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ipv6 in
-              var raw = ipv6.pointee.sin6_addr
-              found.insert(withUnsafeBytes(of: &raw) { Data($0.prefix(8)) })
+          if let address = interface.pointee.ifa_addr {
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET6:
+              address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { ipv6 in
+                var raw = ipv6.pointee.sin6_addr
+                found.prefixes.insert(withUnsafeBytes(of: &raw) { Data($0.prefix(8)) })
+              }
+            case AF_INET:
+              if let netmask = interface.pointee.ifa_netmask {
+                let own = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                // Never a mask so wide it takes in much of the internet, as a VPN's can be.
+                if mask.leadingZeroBitCount == 0, mask.nonzeroBitCount >= 8 {
+                  found.networks.append(Own.Network(address: own, mask: mask))
+                }
+              }
+            default:
+              break
             }
           }
           next = interface.pointee.ifa_next
         }
         freeifaddrs(interfaces)
       }
-      cache = (now, found)
+      cache = found
       return found
     }
   }

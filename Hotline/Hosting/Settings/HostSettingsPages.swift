@@ -110,6 +110,9 @@ struct HostAudiencePage: View {
   @State private var editingTrackers = false
   /// Whether trackers are being chosen for everyone to find it, which they can if any are.
   @State private var turningOnTrackers = false
+  /// How many from outside your network would be disconnected by making it just for your
+  /// network, while that's being asked.
+  @State private var outsidersToDisconnect: Int?
 
   /// What the network address above it is: where people on this network will reach it, or do.
   private var networkAddressText: String {
@@ -230,11 +233,31 @@ struct HostAudiencePage: View {
     }) {
       HostTrackersSheet(host: self.host)
     }
+    // Making it just for your network disconnects anyone on from outside it.
+    .alert("Switch to Just Your Network?", isPresented: Binding {
+      self.outsidersToDisconnect != nil
+    } set: { shown in
+      if !shown {
+        self.outsidersToDisconnect = nil
+      }
+    }) {
+      Button("Switch", role: .destructive) {
+        self.host.update { $0.hostReach = .network }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("^[\(self.outsidersToDisconnect ?? 0) person](inflect: true) connected from outside your network will be disconnected.")
+    }
   }
 
   /// Chooses who can join. Everyone needs trackers to be listed on, which are chosen first when
   /// there are none.
   private func choose(_ reach: HostReach) {
+    // Asked first, when it would disconnect anyone.
+    if reach == .network, self.host.isRunning, self.host.peopleOutsideNetwork > 0 {
+      self.outsidersToDisconnect = self.host.peopleOutsideNetwork
+      return
+    }
     if reach == .everyone, self.host.configuration.trackers.isEmpty {
       self.turningOnTrackers = true
       self.editingTrackers = true

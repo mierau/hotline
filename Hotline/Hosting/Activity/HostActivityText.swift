@@ -426,6 +426,8 @@ enum HostActivityText {
       "Stopped reading"
     case .accountDeleted:
       "Their account was deleted"
+    case .outsideNetwork:
+      "Not on your network"
     case nil:
       "For no reason given"
     }

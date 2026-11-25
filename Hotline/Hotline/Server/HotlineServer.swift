@@ -134,7 +134,7 @@ public actor HotlineServer {
     self.database = database
     self.identity = identity
     self.addressing = addressing
-    self.gate = HotlineServerGate(limits: Self.gateLimits(configuration.limits))
+    self.gate = HotlineServerGate(limits: Self.gateLimits(configuration))
     self.downloadsRate = HotlineServerRate(bytesPerSecond: configuration.files.downloads.bytesPerSecond)
     self.uploadsRate = HotlineServerRate(bytesPerSecond: configuration.files.uploads.bytesPerSecond)
     let (events, eventSink) = AsyncStream.makeStream(of: HotlineServerEvent.self, bufferingPolicy: .bufferingNewest(1_000))
@@ -265,10 +265,13 @@ public actor HotlineServer {
     let old = self.configuration
     let banner = self.currentBanner
     self.configuration = configuration
-    self.gate.update(Self.gateLimits(configuration.limits))
+    self.gate.update(Self.gateLimits(configuration))
     self.updateRates()
     guard self.status.isRunning else {
       return
+    }
+    if old.internet.isOn, !configuration.internet.isOn {
+      await self.disconnectOutsiders()
     }
     self.filesChanged(from: old.files)
     if old.showsBanner != configuration.showsBanner {
@@ -902,15 +905,45 @@ public actor HotlineServer {
     return HotlineServerLiveStatistics(people: self.activeSessions().count, transfers: self.running.count, sending: rates.sending, receiving: rates.receiving)
   }
 
-  static func gateLimits(_ limits: HotlineServerLimits) -> HotlineServerGate.Limits {
-    HotlineServerGate.Limits(
+  static func gateLimits(_ configuration: HotlineServerConfiguration) -> HotlineServerGate.Limits {
+    let limits = configuration.limits
+    return HotlineServerGate.Limits(
       newPerMinutePerAddress: limits.newConnectionsPerMinutePerAddress,
       newPerSecond: limits.newConnectionsPerSecond,
       openPerAddress: limits.maxConnectionsPerAddress,
       openInAll: limits.maxConnections,
       // The listener gives each this long to be ready, and a little more.
-      arrivingFor: limits.handshakeTimeout + .seconds(5)
+      arrivingFor: limits.handshakeTimeout + .seconds(5),
+      onlyThisNetwork: !configuration.internet.isOn
     )
+  }
+
+  /// Whether `address` is this Mac or on a network it's on, who can connect while the internet
+  /// isn't let in: private, link-local and VPN addresses, like Tailscale's, and those on this
+  /// Mac's own networks.
+  public static func isOnThisNetwork(_ address: String) -> Bool {
+    HotlineServerGate.isOnThisNetwork(address)
+  }
+
+  /// What people from outside are told as the server becomes only for its network.
+  static let outsidersMessage = "This server is now only for people on its network."
+
+  /// Disconnects everyone who came from outside the networks this Mac is on, and ends transfers
+  /// from there, as the server becomes only for them.
+  private func disconnectOutsiders() async {
+    for session in Array(self.sessions.values) where !HotlineServerGate.isOnThisNetwork(session.connection.address) {
+      var notice = self.newTransaction(.disconnectMessage)
+      notice.setFieldText(type: .data, val: Self.outsidersMessage, encoding: session.textEncoding)
+      session.connection.send(notice)
+      if session.stage == .active {
+        self.activity.note(self.entry(.disconnected, about: session, detail: HotlineServerActivity.Reason.outsideNetwork.rawValue))
+      }
+      await self.end(session.connection.id, closeAtOnce: false)
+    }
+    for (id, socket) in self.transferSockets where !HotlineServerGate.isOnThisNetwork(self.addressing(socket.remoteEndpoint)) {
+      self.endTransfer(id)
+    }
+    await self.writeActivity()
   }
 
   /// Tells everyone, them included, that someone's name, icon or status changed.
