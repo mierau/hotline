@@ -31,6 +31,12 @@ final class HotlineServerGate: Sendable {
     /// Connections open now, by address group.
     var open: [String: Int] = [:]
     var openInAll = 0
+    /// Transfer connections open now, and transfers offered, which they can be for, by address
+    /// group, and in all.
+    var transfersOpen: [String: Int] = [:]
+    var transfersOpenInAll = 0
+    var offered: [String: Int] = [:]
+    var offeredInAll = 0
   }
 
   private let state: OSAllocatedUnfairLock<State>
@@ -116,7 +122,101 @@ final class HotlineServerGate: Sendable {
     self.state.withLock { state in
       state.open.removeAll()
       state.openInAll = 0
+      state.transfersOpen.removeAll()
+      state.transfersOpenInAll = 0
+      state.offered.removeAll()
+      state.offeredInAll = 0
     }
+  }
+
+  // MARK: - Transfers
+
+  /// Transfer connections one address can have beyond the transfers it's been offered, as for a
+  /// client connecting again for one it's just had. Several times as many for an IPv6 /48.
+  static let spareTransfers = 2
+  /// The same, for everyone together.
+  static let spareTransfersInAll = 16
+
+  /// Notes that `address` has been offered a transfer, which it can connect for, until `unexpect`.
+  func expect(_ address: String) {
+    let counted = Self.counted(address)
+    self.state.withLock { state in
+      for (key, _) in counted {
+        state.offered[key, default: 0] += 1
+      }
+      state.offeredInAll += 1
+    }
+  }
+
+  func unexpect(_ address: String) {
+    let counted = Self.counted(address)
+    self.state.withLock { state in
+      for (key, _) in counted {
+        let left = state.offered[key, default: 0] - 1
+        state.offered[key] = left > 0 ? left : nil
+      }
+      state.offeredInAll = max(0, state.offeredInAll - 1)
+    }
+  }
+
+  /// Why a connection arriving at the transfer port from `address` isn't taken, or nil if it is,
+  /// which counts it open until `closedTransfer`. Nothing but transfers comes there, so an address
+  /// can have as many connections as it's been offered transfers, however quickly they come, as
+  /// someone downloading a lot connects for each, and just a couple more, as any address can.
+  func transferRefusal(for address: String, now: ContinuousClock.Instant = .now) -> HotlineServerActivity.Reason? {
+    let isLoopback = Self.isLoopback(address)
+    let counted = Self.counted(address)
+    return self.state.withLock { state in
+      let isOffered = state.transfersOpenInAll < state.offeredInAll && (isLoopback || counted.allSatisfy { key, _ in
+        state.transfersOpen[key, default: 0] < state.offered[key, default: 0]
+      })
+      if !isOffered {
+        let headroom = isLoopback ? Self.headroomForThisMac : 0
+        guard state.transfersOpenInAll < state.offeredInAll.addingSaturated(Self.spareTransfersInAll + headroom) else {
+          return .full
+        }
+        state.recent.removeAll { now - $0 >= .seconds(1) }
+        guard state.recent.count < state.limits.newPerSecond.addingSaturated(headroom) else {
+          return .busy
+        }
+        if !isLoopback, counted.contains(where: { key, share in
+          state.transfersOpen[key, default: 0] >= state.offered[key, default: 0].addingSaturated(Self.spareTransfers * share)
+        }) {
+          return .tooMany
+        }
+        state.recent.append(now)
+      }
+      for (key, _) in counted {
+        state.transfersOpen[key, default: 0] += 1
+      }
+      state.transfersOpenInAll += 1
+      return nil
+    }
+  }
+
+  func closedTransfer(_ address: String) {
+    let counted = Self.counted(address)
+    self.state.withLock { state in
+      for (key, _) in counted {
+        let open = state.transfersOpen[key, default: 0] - 1
+        state.transfersOpen[key] = open > 0 ? open : nil
+      }
+      state.transfersOpenInAll = max(0, state.transfersOpenInAll - 1)
+    }
+  }
+
+  /// Whether two addresses are one machine's, as far as its transfers go: the same, or, for IPv6
+  /// addresses elsewhere, in the same /64, as a Mac's temporary address changes while it's
+  /// connected, and a transfer it starts after that comes from its new one.
+  static func isSameMachine(_ first: String, _ second: String) -> Bool {
+    guard first != second else {
+      return true
+    }
+    guard first.contains(":"), second.contains(":"), let a = IPv6Address(first), let b = IPv6Address(second),
+          !Self.isNearby(a), !Self.isNearby(b) else {
+      return false
+    }
+    return a.rawValue.prefix(8) == b.rawValue.prefix(8)
   }
 
   /// What an address counts in, with how many times one address's limits each gets: its group,

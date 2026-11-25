@@ -46,8 +46,20 @@ public actor HotlineServer {
     case transfers
   }
 
-  /// Downloads offered, by reference number, until they're taken or they run out.
-  var pendingTransfers: [UInt32: PendingTransfer] = [:]
+  /// Downloads and uploads offered, by reference number: waiting in line, ready, or going.
+  var offers: [UInt32: Offer] = [:]
+  var nextOfferOrder = 0
+  /// Transfer connections that came for a download before its turn, waiting for it.
+  var parked: [UInt32: CheckedContinuation<Bool, Never>] = [:]
+  /// Downloads and uploads going, by transfer connection.
+  var running: [Int: Running] = [:]
+  /// How fast downloads and uploads can go, in all, and for each person, by connection.
+  let downloadsRate: HotlineServerRate
+  let uploadsRate: HotlineServerRate
+  var personRates: [Int: (downloads: HotlineServerRate, uploads: HotlineServerRate)] = [:]
+  /// The folder files are shared from, once the app's handed one over. Whether they're shared at
+  /// all is `configuration.files.isOn`.
+  var sharedFolder: HotlineServerShare?
   var banners: [HotlineServerBannerImage] = []
   var bannerIndex = 0
   var bannerRotation: Task<Void, Never>?
@@ -82,7 +94,7 @@ public actor HotlineServer {
   var chats: [UInt32: PrivateChat] = [:]
   /// Failed logins by address group, and by IPv6 /48, for slowing down guessing.
   var failedLogins: [String: [ContinuousClock.Instant]] = [:]
-  /// Transfer connections being served, to end when the server stops.
+  /// Transfer connections open, served or waiting their turn, to end when the server stops.
   var transferSockets: [Int: NetSocket] = [:]
   var nextTransferID = 1
   /// Starting, stopping and taking new settings, one at a time.
@@ -116,6 +128,8 @@ public actor HotlineServer {
     self.identity = identity
     self.addressing = addressing
     self.gate = HotlineServerGate(limits: Self.gateLimits(configuration.limits))
+    self.downloadsRate = HotlineServerRate(bytesPerSecond: configuration.files.downloads.bytesPerSecond)
+    self.uploadsRate = HotlineServerRate(bytesPerSecond: configuration.files.uploads.bytesPerSecond)
     let (events, eventSink) = AsyncStream.makeStream(of: HotlineServerEvent.self, bufferingPolicy: .bufferingNewest(1_000))
     (self.events, self.eventSink) = (events, eventSink)
     self.registrar = HotlineTrackerRegistrar(interval: trackerTiming.interval, settleTime: trackerTiming.settle) { id, result in
@@ -152,6 +166,7 @@ public actor HotlineServer {
           return
         }
         await self?.writeActivity()
+        await self?.endStuckTransfers()
         seconds += 1
         if seconds % 5 == 0 {
           await self?.keepHouse()
@@ -181,6 +196,8 @@ public actor HotlineServer {
       await socket.forceClose()
     }
     self.transferSockets.removeAll()
+    self.dropAllOffers()
+    self.running.removeAll()
     // Waited for, so what it's writing is written before what's left is.
     let housekeeping = self.housekeeping
     self.housekeeping = nil
@@ -190,7 +207,6 @@ public actor HotlineServer {
     self.isListedOnTrackers = false
     self.bannerRotation?.cancel()
     self.bannerRotation = nil
-    self.pendingTransfers.removeAll()
     self.status = HotlineServerStatus()
 
     let leaving = Array(self.sessions.keys)
@@ -222,9 +238,11 @@ public actor HotlineServer {
     let banner = self.currentBanner
     self.configuration = configuration
     self.gate.update(Self.gateLimits(configuration.limits))
+    self.updateRates()
     guard self.status.isRunning else {
       return
     }
+    self.filesChanged(from: old.files)
     if old.showsBanner != configuration.showsBanner {
       self.bannerTurned(on: configuration.showsBanner, was: banner)
     }
@@ -378,11 +396,11 @@ public actor HotlineServer {
     let timeout = self.configuration.limits.handshakeTimeout
 
     /// Listens on one port, saying which when it can't.
-    func open(_ port: UInt16, tls: TLSPolicy? = nil, service: NWListener.Service? = nil) async throws -> NetSocket.Listener {
+    func open(_ port: UInt16, tls: TLSPolicy? = nil, service: NWListener.Service? = nil, transfers: Bool = false) async throws -> NetSocket.Listener {
       do {
         return try await NetSocket.listen(port: port, tls: tls ?? .disabled, config: socketConfig, interface: interface, service: service, readyTimeout: timeout) { [gate, addressing, activity] endpoint in
           let address = addressing(endpoint)
-          guard let refusal = gate.refusal(for: address) else {
+          guard let refusal = transfers ? gate.transferRefusal(for: address) : gate.refusal(for: address) else {
             return true
           }
           activity.turnedAway(address, because: refusal)
@@ -402,11 +420,11 @@ public actor HotlineServer {
       let plain = try await open(self.configuration.port, service: self.bonjourService(encryptedPort: encrypted == nil ? nil : self.configuration.encryption.port))
       listening.append((plain, .people(refusesPlain ? .refusing : .plain)))
       if !refusesPlain {
-        listening.append((try await open(self.configuration.port + 1), .transfers))
+        listening.append((try await open(self.configuration.port + 1, transfers: true), .transfers))
       }
       if let tls {
         listening.append((try await open(self.configuration.encryption.port, tls: tls), .people(.encrypted)))
-        listening.append((try await open(self.configuration.encryption.port + 1, tls: tls), .transfers))
+        listening.append((try await open(self.configuration.encryption.port + 1, tls: tls, transfers: true), .transfers))
       }
     } catch {
       for (listener, _) in listening {
@@ -604,6 +622,7 @@ public actor HotlineServer {
       return
     }
     self.gate.closed(session.connection.address)
+    self.dropOffers(of: id)
     if closeAtOnce {
       await session.connection.close()
     } else {
@@ -815,7 +834,7 @@ public actor HotlineServer {
       return recent.isEmpty ? nil : recent
     }
     self.oneTimeLogins = self.oneTimeLogins.filter { $0.value > now }
-    self.pendingTransfers = self.pendingTransfers.filter { $0.value.expires > now }
+    self.dropExpiredOffers(now: now)
     self.gate.prune()
     if self.activityPrunedAt.map({ now - $0 >= .seconds(300) }) ?? true {
       self.activityPrunedAt = now
@@ -840,7 +859,7 @@ public actor HotlineServer {
   /// taking in.
   public func liveStatistics() -> HotlineServerLiveStatistics {
     let rates = self.statistics.rates()
-    return HotlineServerLiveStatistics(people: self.activeSessions().count, transfers: self.transferSockets.count, sending: rates.sending, receiving: rates.receiving)
+    return HotlineServerLiveStatistics(people: self.activeSessions().count, transfers: self.running.count, sending: rates.sending, receiving: rates.receiving)
   }
 
   static func gateLimits(_ limits: HotlineServerLimits) -> HotlineServerGate.Limits {

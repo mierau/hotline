@@ -128,7 +128,50 @@ enum HostActivityText {
         : everyone ? "\(self.capitalized(by)) \(done) the account “\(login)”"
         : "Account \(done) by \(by)"
       return HostActivityLine(symbol: symbol, title: title)
+
+    case .downloaded, .uploaded:
+      let parts = entry.parts
+      let path = parts.first ?? ""
+      let size = parts.count > 1 ? Int64(parts[1]).map { $0.formatted(.byteCount(style: .file)) } : nil
+      let did = entry.kind == .downloaded ? "Downloaded" : "Uploaded"
+      let line = "\(did) “\(self.itemName(path))”"
+      return HostActivityLine(
+        symbol: entry.kind == .downloaded ? "arrow.down.circle" : "arrow.up.circle",
+        title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
+        subtitle: self.joined(self.itemFolder(path), size)
+      )
+
+    case .fileDeleted, .fileRenamed, .fileMoved, .folderMade:
+      let parts = entry.parts
+      let from = parts.first ?? ""
+      let to = parts.count > 1 ? parts[1] : from
+      let (symbol, line): (String, String) = switch entry.kind {
+      case .fileDeleted:
+        ("trash", "Moved “\(self.itemName(from))” to the Trash")
+      case .fileRenamed:
+        ("pencil", "Renamed “\(self.itemName(from))” to “\(self.itemName(to))”")
+      case .fileMoved:
+        ("folder", "Moved “\(self.itemName(from))” \(self.lowercasedFirst(self.itemFolder(to)))")
+      default:
+        ("folder.badge.plus", "Made the folder “\(self.itemName(from))”")
+      }
+      return HostActivityLine(
+        symbol: symbol,
+        title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
+        subtitle: entry.kind == .fileMoved ? nil : self.itemFolder(from)
+      )
     }
+  }
+
+  /// The name of what a path from the shared folder leads to.
+  private static func itemName(_ path: String) -> String {
+    path.split(separator: "/").last.map(String.init) ?? path
+  }
+
+  /// Which folder what a path from the shared folder leads to is in, as it's said.
+  private static func itemFolder(_ path: String) -> String {
+    let folders = path.split(separator: "/").dropLast()
+    return folders.isEmpty ? "In the shared folder" : "In “\(folders.joined(separator: "/"))”"
   }
 
   /// Someone disconnecting or banning someone, as said among what the one who did it did, what

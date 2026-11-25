@@ -81,8 +81,32 @@ extension HotlineServer {
       await self.changeAccount(transaction, from: id)
     case .deleteUser:
       await self.deleteAccount(transaction, from: id)
-    case .getFileNameList, .getNewsCategoryNameList:
-      // Files and news come later. An empty list now keeps clients from waiting for one.
+    case .getFileNameList:
+      await self.listFiles(transaction, from: id)
+    case .getFileInfo:
+      await self.fileInfo(transaction, from: id)
+    case .setFileInfo:
+      await self.setFileInfo(transaction, from: id)
+    case .deleteFile:
+      await self.deleteFile(transaction, from: id)
+    case .newFolder:
+      await self.newFolder(transaction, from: id)
+    case .moveFile:
+      await self.moveFile(transaction, from: id)
+    case .makeFileAlias:
+      self.makeFileAlias(transaction, from: id)
+    case .downloadFile:
+      await self.downloadFile(transaction, from: id)
+    case .uploadFile:
+      await self.uploadFile(transaction, from: id)
+    case .killDownload:
+      self.killDownload(transaction, from: id)
+    case .downloadFolder:
+      await self.downloadFolder(transaction, from: id)
+    case .uploadFolder:
+      await self.uploadFolder(transaction, from: id)
+    case .getNewsCategoryNameList:
+      // News comes later. An empty list now keeps clients from waiting for one.
       self.reply(to: transaction, in: id)
     case .getMessageBoard:
       self.reply(to: transaction, in: id) { reply, encoding in

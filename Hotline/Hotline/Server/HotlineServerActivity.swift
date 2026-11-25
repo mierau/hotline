@@ -45,6 +45,33 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case accountCreated
     case accountChanged
     case accountDeleted
+    /// A file or folder someone downloaded or uploaded, as its path, then how many bytes came or
+    /// went, in `detail`'s `parts`.
+    case downloaded
+    case uploaded
+    /// Something shared that someone moved to the Trash, renamed or moved, as its path, then for a
+    /// rename or move the path it has now, in `detail`'s `parts`, or a folder they made.
+    case fileDeleted
+    case fileRenamed
+    case fileMoved
+    case folderMade
+  }
+
+  /// What separates the parts of `detail` that has more than one, which no name has in it.
+  public static let separator: Character = "\u{1F}"
+
+  /// The parts of `detail`, for a transfer or a change to what's shared.
+  public var parts: [String] {
+    (self.detail ?? "").split(separator: Self.separator, omittingEmptySubsequences: false).map(String.init)
+  }
+
+  /// A detail of several parts, each tidied and kept short on its own, as tidying would take out
+  /// what separates them.
+  static func detail(_ parts: String...) -> String {
+    let each = (Self.maxDetailBytes - parts.count) / max(parts.count, 1)
+    return parts.map { part in
+      HotlineServerText.fitting(HotlineServerText.text(part, limit: each * 2), characters: each, bytes: each)
+    }.joined(separator: String(Self.separator))
   }
 
   /// Why connections were turned away, or someone was disconnected, as `detail`.

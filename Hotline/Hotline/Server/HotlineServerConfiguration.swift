@@ -58,9 +58,65 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public var activityDays: Int = 30
   /// Whether people on the internet can connect, and the name they find it by.
   public var internet = Internet()
+  /// Sharing files: whether it does, whether people can change them, and how transfers are limited.
+  public var files = Files()
   public var limits = HotlineServerLimits()
 
   public init() {}
+
+  /// Sharing a folder of files, which the app keeps, and hands the server.
+  public struct Files: Codable, Sendable, Equatable {
+    /// Whether files are shared.
+    public var isOn = false
+    /// Whether people whose accounts allow it can upload, and make, rename, move or delete files.
+    /// Off, the folder's read-only for everyone.
+    public var allowsChanges = false
+    public var downloads = TransferLimits(atOnce: 10, atOncePerPerson: 2)
+    public var uploads = TransferLimits(atOnce: 5, atOncePerPerson: 2)
+
+    public init() {}
+
+    public init(from decoder: any Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      let defaults = Files()
+      self.isOn = try container.decodeIfPresent(Bool.self, forKey: .isOn) ?? defaults.isOn
+      self.allowsChanges = try container.decodeIfPresent(Bool.self, forKey: .allowsChanges) ?? defaults.allowsChanges
+      self.downloads = (try? container.decodeIfPresent(TransferLimits.self, forKey: .downloads)) ?? defaults.downloads
+      self.uploads = (try? container.decodeIfPresent(TransferLimits.self, forKey: .uploads)) ?? defaults.uploads
+    }
+  }
+
+  /// How many transfers one way go at once, and how fast, in all and for each person. Zero is no
+  /// limit. Downloads past it wait in line; uploads past it are turned away to try again.
+  public struct TransferLimits: Codable, Sendable, Equatable {
+    public var atOnce: Int
+    public var atOncePerPerson: Int
+    /// Bytes a second.
+    public var bytesPerSecond: Int
+    public var bytesPerSecondPerPerson: Int
+
+    public init(atOnce: Int, atOncePerPerson: Int, bytesPerSecond: Int = 0, bytesPerSecondPerPerson: Int = 0) {
+      self.atOnce = Self.countsAllowed.clamp(atOnce)
+      self.atOncePerPerson = Self.countsAllowed.clamp(atOncePerPerson)
+      self.bytesPerSecond = Self.speedsAllowed.clamp(bytesPerSecond)
+      self.bytesPerSecondPerPerson = Self.speedsAllowed.clamp(bytesPerSecondPerPerson)
+    }
+
+    public init(from decoder: any Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      self.init(
+        atOnce: try container.decodeIfPresent(Int.self, forKey: .atOnce) ?? 0,
+        atOncePerPerson: try container.decodeIfPresent(Int.self, forKey: .atOncePerPerson) ?? 0,
+        bytesPerSecond: try container.decodeIfPresent(Int.self, forKey: .bytesPerSecond) ?? 0,
+        bytesPerSecondPerPerson: try container.decodeIfPresent(Int.self, forKey: .bytesPerSecondPerPerson) ?? 0
+      )
+    }
+
+    /// How many at once, none meaning no limit.
+    public static let countsAllowed: ClosedRange<Int> = 0...10_000
+    /// How fast, none meaning no limit, up to 10 GB a second.
+    public static let speedsAllowed: ClosedRange<Int> = 0...10_000_000_000
+  }
 
   /// How long activity can be kept: not at all, or a day to a year.
   public static let activityDaysAllowed: ClosedRange<Int> = 0...366
@@ -389,6 +445,7 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
     self.recordsChat = try container.decodeIfPresent(Bool.self, forKey: .recordsChat) ?? defaults.recordsChat
     self.activityDays = Self.activityDaysAllowed.clamp(try container.decodeIfPresent(Int.self, forKey: .activityDays) ?? defaults.activityDays)
     self.internet = (try? container.decodeIfPresent(Internet.self, forKey: .internet)) ?? defaults.internet
+    self.files = (try? container.decodeIfPresent(Files.self, forKey: .files)) ?? defaults.files
     self.limits = try container.decodeIfPresent(HotlineServerLimits.self, forKey: .limits) ?? defaults.limits
   }
 }
@@ -445,6 +502,9 @@ public struct HotlineServerLimits: Codable, Sendable, Equatable {
   public var maxPrivateChats: Int = 32
   /// How long without doing anything before someone shows as idle.
   public var idleAfter: Duration = .seconds(600)
+  /// How long a download can take to send each piece of itself before it's ended, as for a client
+  /// that's stopped reading. An upload waits twice as long for each piece to come.
+  public var transferTimeout: Duration = .seconds(60)
 
   public init() {}
 
@@ -480,6 +540,7 @@ public struct HotlineServerLimits: Codable, Sendable, Equatable {
     self.maxChatSize = try count(.maxChatSize, defaults.maxChatSize, 128...64 * 1024)
     self.maxPrivateChats = try count(.maxPrivateChats, defaults.maxPrivateChats, 1...10_000)
     self.idleAfter = try time(.idleAfter, defaults.idleAfter, .zero...(day * 30))
+    self.transferTimeout = try time(.transferTimeout, defaults.transferTimeout, .seconds(1)...day)
   }
 }
 #endif

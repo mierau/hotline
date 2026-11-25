@@ -4,6 +4,7 @@ import Network
 import NetSocket
 import SQLite3
 import Testing
+import UniformTypeIdentifiers
 @testable import Hotline
 
 /// What keeps a server standing when it's flooded or attacked, and what keeps anyone from doing
@@ -377,16 +378,20 @@ struct ServerProtectionTests {
     }
   }
 
-  @Test func downloadsOfferedToOneAddressAreCapped() async throws {
-    let local = try await LocalServer.start()
+  @Test func bannersOfferedToSomeoneWhoKeepsAskingAreCapped() async throws {
+    let local = try await LocalServer.start { $0.showsBanner = true }
     defer { Task { await local.stop() } }
+    let banner = try HotlineServerBanners.render(HostedBannerTests.picture(width: 600, height: 120, encodedAs: .png))
+    await local.server.setBanners([banner], changeEvery: nil)
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
     for _ in 0..<10 {
-      _ = await local.server.offer(Data([1]), to: "10.0.0.1")
+      _ = try await ada.client.downloadBanner()
     }
-    _ = await local.server.offer(Data([1]), to: "10.0.0.2")
-    let pending = await local.server.pendingTransfers.values
-    #expect(pending.count { $0.address == "10.0.0.1" } == HotlineServer.maxPendingTransfersPerAddress)
-    #expect(pending.count { $0.address == "10.0.0.2" } == 1)
+    #expect(await local.server.offers.count == HotlineServer.maxBannerOffers)
+    // And they go when whoever asked for them does.
+    await ada.disconnect()
+    #expect(await eventually { await local.server.offers.isEmpty ? true : nil } == true)
   }
 
   @Test func activityNeverGrowsPastItsLimitAndChatCantPushOutTheRest() async throws {
