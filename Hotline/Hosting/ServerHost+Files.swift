@@ -276,26 +276,6 @@ extension ServerHost {
     }.value
   }
 
-  /// Makes a folder at the top of the shared folder for uploads, "Uploads", or a drop box, "Drop
-  /// Box", numbered when there's one by that name already.
-  func makeUploadFolder(dropBox: Bool) async throws {
-    guard let folder = self.sharedFolder else {
-      throw HostFilesFailure("Choose a folder to share first.")
-    }
-    let base = dropBox ? "Drop Box" : "Uploads"
-    try await HotlineServerWork.run {
-      for number in 1...1_000 {
-        let url = folder.appending(component: number == 1 ? base : "\(base) \(number)", directoryHint: .isDirectory)
-        do {
-          try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-          return
-        } catch let error as CocoaError where error.code == .fileWriteFileExists {
-          continue
-        }
-      }
-    }
-  }
-
   // MARK: - Transfers
 
   /// Looks at what's being downloaded and uploaded now.

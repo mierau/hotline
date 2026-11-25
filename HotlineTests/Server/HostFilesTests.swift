@@ -100,7 +100,7 @@ struct HostFilesTests {
     }
   }
 
-  @Test func foldersForUploadsAreListedAndMade() async throws {
+  @Test func foldersForUploadsAreListedAsTheyAreNow() async throws {
     try await self.withHost { host in
       let shared = try SharedFolder()
       for name in ["Uploads", "Photos", "Drop Box", ".Hidden Uploads"] {
@@ -110,8 +110,10 @@ struct HostFilesTests {
       try await host.shareFolder(shared.folder)
       #expect(await host.uploadFolders() == [.init(name: "Drop Box", isDropBox: true), .init(name: "Uploads", isDropBox: false)])
 
-      try await host.makeUploadFolder(dropBox: false)
-      try await host.makeUploadFolder(dropBox: true)
+      // Made in Finder, they're there the next time they're looked at.
+      for name in ["Uploads 2", "Drop Box 2"] {
+        try FileManager.default.createDirectory(at: shared.folder.appending(component: name), withIntermediateDirectories: true)
+      }
       #expect(await host.uploadFolders().map(\.name) == ["Drop Box", "Drop Box 2", "Uploads", "Uploads 2"])
     }
   }

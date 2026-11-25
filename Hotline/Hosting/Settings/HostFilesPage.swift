@@ -10,17 +10,19 @@ struct HostFilesPage: View {
   /// Why a folder that was chosen can't be shared, to say so.
   @State private var refusal: String?
   @State private var uploadFolders: [ServerHost.UploadFolder] = []
-  /// Goes up when a folder for uploads is made, so they're listed again.
+  /// Goes up as Hotline comes forward, as after making a folder in Finder, so they're listed again.
   @State private var uploadFoldersVersion = 0
   @State private var showingTransfers = false
+  @State private var showingLimits = false
 
   var body: some View {
     let files = self.host.configuration.files
+    let listsUploadFolders = files.allowsChanges && self.host.sharedFolder != nil
     Form {
       Section {
         Toggle(isOn: self.sharing) {
           Text("Share files")
-          Text("People can browse and download files from a folder on this Mac.")
+          Text("People can download files from a folder you choose.")
         }
         if files.isOn {
           HostSharedFolderRow(host: self.host, choose: self.chooseFolder)
@@ -29,50 +31,41 @@ struct HostFilesPage: View {
 
       if files.isOn {
         Section {
+          // Every change it allows, named, as each still needs the person's account to allow it.
+          // Off, the folder's read-only for everyone.
           Toggle(isOn: self.host.binding(\.files.allowsChanges)) {
-            Text("Allow uploads and changes")
-            Text("People whose accounts allow it can upload files, and make, rename, move or delete them. Deleted files go to the Trash.")
+            Text("Allow uploading, renaming, moving and deleting")
+            Text("For accounts that allow it. Deleted files go to the Trash.")
           }
-        }
-
-        if files.allowsChanges, self.host.sharedFolder != nil {
-          Section {
+          // Where uploads go, under the switch that lets them. They're made and named in Finder,
+          // from the folder row's Open.
+          if listsUploadFolders {
             ForEach(self.uploadFolders) { folder in
-              Label {
-                Text(folder.name)
-                Text(folder.isDropBox ? "Drop box" : "Upload folder")
-              } icon: {
-                Image(systemName: folder.isDropBox ? "tray.and.arrow.down.fill" : "folder.fill")
-                  .foregroundStyle(folder.isDropBox ? AnyShapeStyle(.orange) : AnyShapeStyle(.blue))
-              }
+              HostUploadFolderRow(folder: folder)
             }
-            HStack {
-              Spacer()
-              Button("New Upload Folder") {
-                self.makeUploadFolder(dropBox: false)
-              }
-              Button("New Drop Box") {
-                self.makeUploadFolder(dropBox: true)
-              }
+            if self.uploadFolders.isEmpty {
+              Text("No upload folders yet")
+                .foregroundStyle(.secondary)
             }
-          } header: {
-            Text("Upload folders and drop boxes")
-          } footer: {
-            HostFootnote("Any folder with “upload” in its name takes uploads. A folder with “drop box” in its name takes uploads, but only accounts that can view drop boxes see what's in it.")
+          }
+        } footer: {
+          if listsUploadFolders {
+            HostFootnote("Folders whose names include “upload” or “drop box” take uploads. Only accounts with View Drop Boxes can see inside a drop box.")
           }
         }
-
-        HostTransferLimitsSection(title: "Downloads", limits: self.host.binding(\.files.downloads), footnote: "Downloads beyond these wait their turn.")
-        HostTransferLimitsSection(title: "Uploads", limits: self.host.binding(\.files.uploads), footnote: "Uploads beyond these are turned away, to try again shortly.")
 
         Section {
-          LabeledContent {
-            Button("Show…") {
-              self.showingTransfers = true
-            }
+          HostDisclosureRow(help: "Show Transfers") {
+            self.showingTransfers = true
           } label: {
-            Text("Transfers now")
+            Text("Transfers")
             Text(self.transfersSummary)
+          }
+          HostDisclosureRow(help: "Change Limits") {
+            self.showingLimits = true
+          } label: {
+            Text("Limits")
+            Text(self.limitsSummary)
           }
         }
       }
@@ -81,6 +74,10 @@ struct HostFilesPage: View {
     .navigationTitle("Files")
     .task(id: "\(self.host.sharedFolder?.path(percentEncoded: false) ?? "") \(self.uploadFoldersVersion)") {
       self.uploadFolders = await self.host.uploadFolders()
+    }
+    // Listed again as Hotline comes back from Finder, where they're made.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      self.uploadFoldersVersion += 1
     }
     // What's going now, kept up to date while it's shown.
     .task {
@@ -91,6 +88,9 @@ struct HostFilesPage: View {
     }
     .sheet(isPresented: self.$showingTransfers) {
       HostTransfersSheet(host: self.host)
+    }
+    .sheet(isPresented: self.$showingLimits) {
+      HostTransferLimitsSheet(host: self.host)
     }
     .alert("Hotline can't share that folder.", isPresented: Binding {
       self.refusal != nil
@@ -130,6 +130,27 @@ struct HostFilesPage: View {
     }
   }
 
+  /// How many downloads, and uploads, while they're allowed, go at once, as the Limits row says it.
+  private var limitsSummary: String {
+    let files = self.host.configuration.files
+    func count(_ number: Int, _ noun: String) -> String {
+      switch number {
+      case 0:
+        "unlimited \(noun)s"
+      case 1:
+        "1 \(noun)"
+      default:
+        "\(number) \(noun)s"
+      }
+    }
+    var summary = count(files.downloads.atOnce, "download")
+    if files.allowsChanges {
+      summary += " and " + count(files.uploads.atOnce, "upload")
+    }
+    summary += " at a time"
+    return summary.prefix(1).uppercased() + summary.dropFirst()
+  }
+
   /// Asks for a folder to share, which can be a new one, and shares it.
   private func chooseFolder() {
     let panel = NSOpenPanel()
@@ -150,21 +171,11 @@ struct HostFilesPage: View {
       }
     }
   }
-
-  private func makeUploadFolder(dropBox: Bool) {
-    Task {
-      do {
-        try await self.host.makeUploadFolder(dropBox: dropBox)
-        self.uploadFoldersVersion += 1
-      } catch {
-        self.refusal = error.localizedDescription
-      }
-    }
-  }
 }
 
-/// The folder that's shared: its icon, name and where it is, or that it can't be found, with ways
-/// to show it, and to choose another. Before one's chosen, it says what it's for.
+/// The folder that's shared: its icon, name and where it is, or that it can't be found, or that
+/// none's chosen, with the way to open it in Finder, where folders for uploads are made, and to
+/// choose another.
 private struct HostSharedFolderRow: View {
   let host: ServerHost
   let choose: () -> Void
@@ -174,39 +185,47 @@ private struct HostSharedFolderRow: View {
   @State private var icon: NSImage?
 
   var body: some View {
-    LabeledContent {
-      HStack {
-        if let folder = self.host.sharedFolder {
-          Button("Show in Finder") {
-            NSWorkspace.shared.activateFileViewerSelecting([folder])
-          }
-        }
-        Button(self.host.sharedFolderName == nil ? "Choose Folder…" : "Change…", action: self.choose)
-      }
-    } label: {
+    // Laid out itself, centered, as a labeled row would put its buttons by the name's line, high
+    // beside the icon and two lines.
+    HStack(spacing: 10) {
       HStack(spacing: 8) {
         Image(nsImage: self.icon ?? Self.folderIcon)
           .resizable()
           .frame(width: 32, height: 32)
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 1) {
-          Text(self.host.sharedFolderName ?? "No folder chosen")
+          if let name = self.host.sharedFolderName {
+            Text(name)
+          } else {
+            Text("No shared folder chosen")
+              .foregroundStyle(.secondary)
+          }
           if let folder = self.host.sharedFolder {
             Text(ServerHost.shownPath(of: folder.deletingLastPathComponent()))
               .font(.callout)
               .foregroundStyle(.secondary)
               .lineLimit(1)
               .truncationMode(.middle)
-          } else if self.host.sharedFolderName == nil {
-            Text("Only what's in the folder you choose is shared. Nothing else on your Mac is.")
-              .font(.callout)
-              .foregroundStyle(.secondary)
-              .fixedSize(horizontal: false, vertical: true)
-          } else if !self.host.isOpeningSharedFolder {
+          } else if self.host.sharedFolderName != nil, !self.host.isOpeningSharedFolder {
             Text("Can't be found")
               .font(.callout)
               .foregroundStyle(.orange)
           }
+        }
+      }
+      Spacer(minLength: 0)
+      if let folder = self.host.sharedFolder {
+        Button("Open") {
+          NSWorkspace.shared.open(folder)
+        }
+        .help("Open in Finder")
+      }
+      Button(self.host.sharedFolder == nil ? "Choose…" : "Change…", action: self.choose)
+    }
+    .contextMenu {
+      if let folder = self.host.sharedFolder {
+        Button("Show in Finder") {
+          NSWorkspace.shared.activateFileViewerSelecting([folder])
         }
       }
     }
@@ -223,22 +242,80 @@ private struct HostSharedFolderRow: View {
   private static let folderIcon = NSWorkspace.shared.icon(for: .folder)
 }
 
+/// A folder at the top of the shared folder that takes uploads, by its name and icon, with which
+/// kind it is, and in its tooltip, who can upload and see inside, by the names the account editor
+/// has for them. Their icons are Hotline's own: the folder with the arrow that people see for one
+/// that takes uploads, and its red one, which says it's for admins, for a drop box.
+private struct HostUploadFolderRow: View {
+  let folder: ServerHost.UploadFolder
+
+  var body: some View {
+    LabeledContent {
+      Text(self.folder.isDropBox ? "Drop box" : "Upload folder")
+        .foregroundStyle(.secondary)
+    } label: {
+      Label {
+        Text(self.folder.name)
+      } icon: {
+        Image(self.folder.isDropBox ? "Admin Drop Box" : "Drop Box")
+          .resizable()
+          .scaledToFit()
+          .frame(width: 16, height: 16)
+      }
+    }
+    .help(self.folder.isDropBox ? "Accounts with Upload Files can upload here, and only those with View Drop Boxes can see inside." : "Accounts with Upload Files can upload here, and everyone can see what's inside.")
+  }
+}
+
+/// How many downloads and uploads go at once, and how fast, in a sheet of its own, as they're
+/// rarely changed.
+private struct HostTransferLimitsSheet: View {
+  let host: ServerHost
+
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      // In line with the sections' headings under it.
+      Text("Limits")
+        .font(.headline)
+        .padding(.horizontal, 30)
+        .padding(.top, 20)
+      Form {
+        HostTransferLimitsSection(title: "Downloads", noun: "downloads", limits: self.host.binding(\.files.downloads), footnote: "Downloads beyond these wait their turn.")
+        HostTransferLimitsSection(title: "Uploads", noun: "uploads", limits: self.host.binding(\.files.uploads), footnote: "Uploads beyond these are turned away, to try again shortly.")
+      }
+      .formStyle(.grouped)
+    }
+    .frame(width: 460)
+    .toolbar {
+      ToolbarItem(placement: .confirmationAction) {
+        Button("Done") {
+          self.dismiss()
+        }
+      }
+    }
+  }
+}
+
 /// How many downloads or uploads go at once, and how fast, in all and for each person, each a
 /// menu of sensible choices.
 private struct HostTransferLimitsSection: View {
   let title: LocalizedStringKey
+  /// What's limited, as "downloads", for the labels.
+  let noun: String
   @Binding var limits: HotlineServerConfiguration.TransferLimits
   let footnote: String
 
   var body: some View {
     Section {
-      Picker("At once", selection: self.$limits.atOnce) {
+      Picker("Maximum simultaneous \(self.noun)", selection: self.$limits.atOnce) {
         Self.counts(including: self.limits.atOnce)
       }
-      Picker("At once per person", selection: self.$limits.atOncePerPerson) {
+      Picker("Maximum simultaneous \(self.noun) per person", selection: self.$limits.atOncePerPerson) {
         Self.counts(including: self.limits.atOncePerPerson)
       }
-      Picker("Speed limit", selection: self.$limits.bytesPerSecond) {
+      Picker("Total speed limit", selection: self.$limits.bytesPerSecond) {
         Self.speeds(including: self.limits.bytesPerSecond)
       }
       Picker("Speed limit per person", selection: self.$limits.bytesPerSecondPerPerson) {
