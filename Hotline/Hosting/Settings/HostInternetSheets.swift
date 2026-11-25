@@ -3,22 +3,49 @@ import SwiftUI
 
 // MARK: - Summaries
 
-/// The address people on the internet reach the server at, or will, after its row's title: its
-/// domain, while one's used, or its address, as far as it's known. Not selectable, as a click on
-/// its row opens Internet Access, which has it to copy.
-struct HostInternetAddress: View {
-  let host: ServerHost
+/// A sentence saying where people reach the server, with the address in it standing out from the
+/// gray around it, as macOS's Sharing settings say where a Mac's reached: "… at micro.local". It
+/// ends with the address, without a period, which could be copied, or typed, as part of it.
+func hostReachedAt(_ start: String, _ address: String) -> Text {
+  Text(start + " at ") + Text(address).foregroundStyle(.primary)
+}
+
+/// Whether the domain's being pointed at the server, or checked, which takes a moment, as a spinner
+/// beside it says.
+@MainActor
+func hostIsWorkingOnDomain(_ host: ServerHost) -> Bool {
+  guard host.configuration.internet.usesName else {
+    return false
+  }
+  if case .updating = host.internet.nameStatus {
+    return true
+  }
+  return host.internet.domainStatus == .checking
+}
+
+/// A small spinner for something that's usually quick, shown only once it's taken half a second,
+/// so one that's done by then doesn't flash. It keeps its place while it's waiting, so nothing
+/// moves as it shows.
+struct HostDelayedSpinner: View {
+  let label: String
+
+  @State private var isShown = false
 
   var body: some View {
-    if let address = self.host.internetAddress {
-      Text(address)
-        .lineLimit(1)
-        .truncationMode(.middle)
-    }
+    ProgressView()
+      .controlSize(.small)
+      .opacity(self.isShown ? 1 : 0)
+      .task {
+        try? await Task.sleep(for: .milliseconds(500))
+        self.isShown = true
+      }
+      .accessibilityLabel(self.label)
   }
 }
 
-/// How letting people on the internet connect is going, under its address.
+/// How letting people on the internet connect is going, with the address they reach it at, or
+/// will, while it's known: its domain, while one's used, or its address. Not selectable, as a
+/// click on its row opens Internet Access, which has it to copy.
 struct HostInternetSummary: View {
   let host: ServerHost
 
@@ -39,15 +66,19 @@ struct HostInternetSummary: View {
       } else if let problem = internet.ahead?.problem {
         Text(HostInternetText.summary(of: problem))
           .foregroundStyle(.orange)
-      } else if internet.ahead?.address != nil {
-        Text("Your server will be accessible on the internet at this address once started.")
+      } else if internet.ahead?.address != nil, let address = self.host.internetAddress {
+        hostReachedAt("Your server will be accessible on the internet", address)
       } else {
-        Text("Your server will be accessible on the internet once started.")
+        Text("Your server will be accessible on the internet.")
       }
     case .opening:
       Text(self.host.configuration.internet.forwardedByHand ? "Finding your address…" : "Asking your router…")
     case .open:
-      Text("Your server is accessible on the internet at this address.")
+      if let address = self.host.internetAddress {
+        hostReachedAt("Your server is accessible on the internet", address)
+      } else {
+        Text("Your server is accessible on the internet.")
+      }
     case .failed(let failure, _):
       Text(HostInternetText.summary(of: failure))
         .foregroundStyle(.orange)
@@ -101,11 +132,9 @@ struct HostNameSummary: View {
         Text("Using \(domain.host)")
       }
     } else if let name = settings.name {
-      if case .updating = internet.nameStatus {
-        Text("Updating \(name.host)…")
-      } else {
-        Text("Using \(name.host)")
-      }
+      // The same while DuckDNS is told where it is, which takes a moment, as the spinner beside
+      // it says.
+      Text("Using \(name.host)")
     }
   }
 }
@@ -308,7 +337,7 @@ struct HostInternetSheet: View {
     switch self.host.internet.status {
     case .off:
       guard self.host.configuration.internet.isOn else {
-        return "Choose Just Your Community or Everyone in Audience to let people on the internet connect."
+        return "Choose “Just your community” or “Everyone” in Audience to let people on the internet connect."
       }
       return self.byHand
         ? "When your server's on, people on the internet connect through the ports you forwarded."

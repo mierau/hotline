@@ -18,20 +18,9 @@ enum HostReach: Hashable, CaseIterable {
   case community
   case everyone
 
-  /// Its name, as Audience's choices have it, as AirDrop's do.
+  /// Its name, as Audience's choices have it, as AirDrop's do, in sentence case, as it reads
+  /// better there (the user's call), and as the main page's Audience row says it too.
   var name: String {
-    switch self {
-    case .network:
-      "Just Your Network"
-    case .community:
-      "Just Your Community"
-    case .everyone:
-      "Everyone"
-    }
-  }
-
-  /// As the main page's Audience row says it, in sentence case, as rows' summaries are.
-  var summary: String {
     switch self {
     case .network:
       "Just your network"
@@ -114,14 +103,14 @@ struct HostAudiencePage: View {
   /// network, while that's being asked.
   @State private var outsidersToDisconnect: Int?
 
-  /// What the network address above it is: where people on this network will reach it, or do.
-  private var networkAddressText: String {
-    guard self.host.networkAddress != nil else {
-      return "Connect this Mac to a network to share your server on it."
+  /// Where people on this network reach it, or will, with the address in it.
+  private var networkAddressText: Text {
+    guard let address = self.host.networkAddress else {
+      return Text("Connect this Mac to a network to share your server on it.")
     }
     return self.host.isRunning
-      ? "Your server is accessible on your network at this address."
-      : "Your server will be accessible on your network at this address once started."
+      ? hostReachedAt("Your server is accessible on your network", address)
+      : hostReachedAt("Your server will be accessible on your network", address)
   }
 
   var body: some View {
@@ -144,52 +133,54 @@ struct HostAudiencePage: View {
       }
 
       if reach != .network {
+        let hasDomain = self.host.configuration.internet.hasDomain
         Section {
-          // What it is, with the address itself after it, and how it's going under it, across the
-          // row, as the address is in the title's line. It opens Internet Access, with a chevron,
-          // as there's more to see and set there, including the address to copy.
+          // What it is, and how it's going under it, with the address in that. It opens Internet
+          // Access, as there's more to see and set there, including the address to copy.
           HostDisclosureRow(help: "Show Internet Access") {
             self.showingInternet = true
           } label: {
-            HStack(spacing: 8) {
-              Text("Internet address")
-                .layoutPriority(1)
-              Spacer(minLength: 0)
-              HostInternetAddress(host: self.host)
-                .foregroundStyle(.secondary)
-            }
+            Text("Internet address")
             HostInternetSummary(host: self.host)
           }
-          // Whether one's set up, and used, as it says, is in the sheet it opens, with the way to
-          // stop using it.
-          HostDisclosureRow(help: "Set Up a Domain Name") {
-            self.choosingName = true
-          } label: {
-            Text("Domain name")
-            HostNameSummary(host: self.host)
+          // Once one's set up: whether it's used, as it says, and the way to change it or stop
+          // using it, in the sheet it opens.
+          if hasDomain {
+            HostDisclosureRow(help: "Change the Domain Name") {
+              self.choosingName = true
+            } label: {
+              Text("Domain name")
+              HostNameSummary(host: self.host)
+            } accessory: {
+              // While DuckDNS is told where it is, or your own domain's checked.
+              if hostIsWorkingOnDomain(self.host) {
+                HostDelayedSpinner(label: "Updating")
+              }
+            }
+          }
+        } footer: {
+          // Until one's set up, the way to set one up, under the address it'd stand for, rather
+          // than a row saying there's none, as Clear Board… is under the board.
+          if !hasDomain {
+            HStack {
+              Spacer()
+              Button("Set Up Domain Name…") {
+                self.choosingName = true
+              }
+            }
           }
         }
       } else {
-        // As the internet address is: what it is, with the address itself after it.
+        // As the internet address is: what it is, and where under it, with the address in that.
+        // It opens nothing, as there's nothing more to set, and it's copied with the link on the
+        // main page, or by selecting it.
         Section {
           LabeledContent {
-            if let address = self.host.networkAddress {
-              HostCopyButton(text: address, help: "Copy Address")
-            }
+            EmptyView()
           } label: {
-            HStack(spacing: 8) {
-              Text("Network address")
-                .layoutPriority(1)
-              Spacer(minLength: 0)
-              if let address = self.host.networkAddress {
-                Text(address)
-                  .foregroundStyle(.secondary)
-                  .lineLimit(1)
-                  .truncationMode(.middle)
-                  .textSelection(.enabled)
-              }
-            }
-            Text(self.networkAddressText)
+            Text("Network address")
+            self.networkAddressText
+              .textSelection(.enabled)
           }
         }
       }
@@ -234,7 +225,7 @@ struct HostAudiencePage: View {
       HostTrackersSheet(host: self.host)
     }
     // Making it just for your network disconnects anyone on from outside it.
-    .alert("Switch to Just Your Network?", isPresented: Binding {
+    .alert("Switch to “Just your network”?", isPresented: Binding {
       self.outsidersToDisconnect != nil
     } set: { shown in
       if !shown {
@@ -293,7 +284,9 @@ private struct HostReachChoice: View {
           .background(Circle().fill(self.reach.color.gradient))
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 1) {
+          // Semibold while it's chosen, as its check is filled in.
           Text(self.reach.name)
+            .fontWeight(self.isChosen ? .semibold : .regular)
           Text(self.caption)
             .font(.callout)
             .foregroundStyle(.secondary)

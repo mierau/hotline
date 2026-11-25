@@ -137,7 +137,7 @@ private struct HostSettingsHome: View {
     if let problem = self.internetProblem {
       return problem
     }
-    return self.host.configuration.hostReach.summary
+    return self.host.configuration.hostReach.name
   }
 
   /// What people see of it beyond its name: how many banners, and whether there's an agreement, as
