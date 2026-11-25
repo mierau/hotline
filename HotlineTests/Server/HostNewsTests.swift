@@ -42,5 +42,6 @@ struct HostNewsTests {
     let activity = try await server.database.activity(of: nil, limit: 10)
     #expect(activity.contains { $0.kind == .boardPostDeleted && $0.parts == ["Ada", "Second"] })
     #expect(activity.contains { $0.kind == .boardCleared && $0.count == 2 })
+    await host.closeForTesting()
   }
 }

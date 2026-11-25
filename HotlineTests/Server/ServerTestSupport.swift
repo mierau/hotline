@@ -73,6 +73,15 @@ struct LocalServer {
 }
 
 /// Where a test's server sees new connections coming from: `current`, while it's set, or this Mac.
+extension ServerHost {
+  /// Stops it, and closes its database, before a test removes its folder, as SQLite takes removing
+  /// a database that's open for a bug, and says so.
+  func closeForTesting() async {
+    await self.stop()
+    await self.server?.database.close()
+  }
+}
+
 final class TestAddresses: Sendable {
   private let address = OSAllocatedUnfairLock<String?>(initialState: nil)
 

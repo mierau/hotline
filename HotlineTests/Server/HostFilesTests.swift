@@ -204,9 +204,9 @@ struct HostFilesTests {
     do {
       try await body(host)
     } catch {
-      await host.stop()
+      await host.closeForTesting()
       throw error
     }
-    await host.stop()
+    await host.closeForTesting()
   }
 }

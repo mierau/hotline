@@ -258,6 +258,7 @@ struct ServerHostTests {
       let again = ServerHost(folder: host.folder, keychainLabel: "unused", affectsThisMac: false)
       _ = try await again.prepare()
       #expect(again.isBanned(visitor))
+      await again.closeForTesting()
 
       await host.liftBan(visitor)
       #expect(!host.isBanned(visitor))
@@ -370,10 +371,10 @@ struct ServerHostTests {
     do {
       try await body(host)
     } catch {
-      await host.stop()
+      await host.closeForTesting()
       throw error
     }
-    await host.stop()
+    await host.closeForTesting()
   }
 
   private func connect(to host: ServerHost, name: String, login: String = "", password: String = "") async throws -> TestClient {

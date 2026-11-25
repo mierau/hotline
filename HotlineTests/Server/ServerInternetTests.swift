@@ -311,6 +311,7 @@ struct ServerInternetTests {
     #expect(host.isRunning)
     #expect(host.link == "hotlines://hotline.example.com:\(secure)")
     #expect(host.internetAddress == "hotline.example.com")
+    await host.closeForTesting()
   }
 
   @MainActor
@@ -419,6 +420,7 @@ struct ServerInternetTests {
     host.update { $0.internet.forwardedByHand = false }
     #expect(host.internet.status == .opening)
     #expect(!host.linksFromAnywhere)
+    await host.closeForTesting()
   }
 
   /// DNS records, as a test has them, for looking up.
@@ -490,6 +492,7 @@ struct ServerInternetTests {
     // Turned off, it lets go.
     host.update { $0.internet.isOn = false }
     #expect(host.internet.status == .off)
+    await host.closeForTesting()
   }
 
   @MainActor
@@ -529,6 +532,7 @@ struct ServerInternetTests {
     host.internet.handle(.open(address: "203.0.113.7", ports: ports))
     host.internet.tryAgain()
     #expect(host.internet.status == .open(address: "203.0.113.7", ports: ports))
+    await host.closeForTesting()
   }
 
   @Test func trackersListTheServerWithThePortsPeopleReachItOn() async throws {
