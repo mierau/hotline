@@ -61,6 +61,14 @@ final class ServerHost {
   var settingsRequest: Date?
   /// When it started, while it's running.
   private(set) var startedAt: Date?
+  /// The folder files are shared from, where it is now, while it can be found.
+  var sharedFolder: URL?
+  /// The shared folder's name, as it was last seen, for one that can't be found now.
+  var sharedFolderName: String?
+  /// Downloads and uploads going now, as of when they were last looked at.
+  var transfers: [HotlineServerTransfer] = []
+  /// The shared folder, as it's open for Hotline to use, to close when another's chosen.
+  @ObservationIgnored var sharedFolderAccess: URL?
 
   /// Whether it's in the menu bar.
   private(set) var showsMenuBarItem: Bool
@@ -98,6 +106,7 @@ final class ServerHost {
     // the start, as Domain name says, rather than once the server's first on. Nothing's asked of
     // the router or the internet while it's off.
     self.updateInternet()
+    self.openSharedFolder()
   }
 
   /// A new server's name, after whoever uses this Mac, as "Dustin's Server", to change before it's
@@ -149,6 +158,9 @@ final class ServerHost {
     let started = self.configuration
     do {
       let server = try await self.prepare()
+      // Looked for again, as one that couldn't be found may be back.
+      self.openSharedFolder()
+      await self.handSharedFolder(to: server)
       try await server.update(started)
       try await server.update(identity: started.encryption.isEnabled ? try await self.loadSecureIdentity() : nil)
       await server.setBanners(await self.bannerImages(), changeEvery: started.bannerInterval)
@@ -184,6 +196,7 @@ final class ServerHost {
     self.state = .stopping
     await server.stop()
     self.people = []
+    self.transfers = []
     self.status = HotlineServerStatus()
     self.state = .stopped
     self.startedAt = nil
@@ -766,6 +779,8 @@ final class ServerHost {
     try await HotlineServerArchive.import(from: url, password: password, into: self.folder)
     HotlineServerIdentity.removeFromKeychain(label: self.keychainLabel)
     self.configuration = (try? self.folder.loadConfiguration()) ?? HotlineServerConfiguration()
+    // One brought from elsewhere has no folder chosen here, as its files didn't come with it.
+    self.openSharedFolder()
     self.accountsVersion += 1
     self.accountCount = nil
     self.activityVersion += 1
@@ -818,6 +833,8 @@ struct HostProblem: Equatable {
     case ports
     /// Updating Hotline.
     case update
+    /// Choosing the folder files are shared from, on the Files page.
+    case sharedFolder
   }
 
   init(_ text: String, fix: Fix? = nil) {

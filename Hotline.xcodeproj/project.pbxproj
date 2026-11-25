@@ -121,6 +121,9 @@
 		DA4335BF30B635ED000179F6 /* HotlineServerTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335BE30B635ED000179F6 /* HotlineServerTransfer.swift */; };
 		DA4335C130B63A90000179F6 /* HotlineServer+FileTransfers.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335C030B63A90000179F6 /* HotlineServer+FileTransfers.swift */; };
 		DA4335C530B63E33000179F6 /* HotlineServer+FolderTransfers.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335C430B63E33000179F6 /* HotlineServer+FolderTransfers.swift */; };
+		DA4335C730B63FC8000179F6 /* ServerHost+Files.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335C630B63FC8000179F6 /* ServerHost+Files.swift */; };
+		DA4335C930B63FE6000179F6 /* HostFilesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335C830B63FE6000179F6 /* HostFilesPage.swift */; };
+		DA4335CB30B63FF8000179F6 /* HostTransfersSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335CA30B63FF8000179F6 /* HostTransfersSheet.swift */; };
 		DA4B8F3A2EA6FB3C00CBFD53 /* iOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */; platformFilter = ios; };
 		DA4F2BF82B16A17200D8ADDC /* HotlineProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */; };
 		DA4F2C012B1A558E00D8ADDC /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2C002B1A558E00D8ADDC /* ChatView.swift */; platformFilter = ios; };
@@ -361,6 +364,9 @@
 		DA4335BE30B635ED000179F6 /* HotlineServerTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineServerTransfer.swift; sourceTree = "<group>"; };
 		DA4335C030B63A90000179F6 /* HotlineServer+FileTransfers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HotlineServer+FileTransfers.swift"; sourceTree = "<group>"; };
 		DA4335C430B63E33000179F6 /* HotlineServer+FolderTransfers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HotlineServer+FolderTransfers.swift"; sourceTree = "<group>"; };
+		DA4335C630B63FC8000179F6 /* ServerHost+Files.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ServerHost+Files.swift"; sourceTree = "<group>"; };
+		DA4335C830B63FE6000179F6 /* HostFilesPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostFilesPage.swift; sourceTree = "<group>"; };
+		DA4335CA30B63FF8000179F6 /* HostTransfersSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostTransfersSheet.swift; sourceTree = "<group>"; };
 		DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iOSApp.swift; sourceTree = "<group>"; };
 		DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineProtocol.swift; sourceTree = "<group>"; };
 		DA4F2C002B1A558E00D8ADDC /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
@@ -555,6 +561,7 @@
 				DA4331C630B2A873000179F6 /* ServerHost+Activity.swift */,
 				DA4331C830B2A874000179F6 /* ServerHost+Banners.swift */,
 				DA43338D30B506B9000179F6 /* HostServerRow.swift */,
+				DA4335C630B63FC8000179F6 /* ServerHost+Files.swift */,
 			);
 			path = Hosting;
 			sourceTree = "<group>";
@@ -592,6 +599,8 @@
 				DA4331D630B2A87D000179F6 /* HostSettingsPages.swift */,
 				DA4331D830B2A87E000179F6 /* HostSettingsSheets.swift */,
 				DA4331DA30B2A87E000179F6 /* HostSettingsView.swift */,
+				DA4335C830B63FE6000179F6 /* HostFilesPage.swift */,
+				DA4335CA30B63FF8000179F6 /* HostTransfersSheet.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -1108,6 +1117,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				DA4335CB30B63FF8000179F6 /* HostTransfersSheet.swift in Sources */,
 				DA32CD4D2B2931B50053B98B /* ChatMessage.swift in Sources */,
 				DA3429B92EBAB2130010784E /* FilePreviewQuickLookView.swift in Sources */,
 				520ECF57ED2DD60A62AAD2D6 /* FilePreviewAudioView.swift in Sources */,
@@ -1222,6 +1232,7 @@
 				DA52689C2EB0738B00DCB941 /* GeneralSettingsView.swift in Sources */,
 				DA501BE92EBE9589001714F8 /* TrackerItemView.swift in Sources */,
 				DAA15B172F50C98D00FAC1B2 /* HotlineState+EventHandlers.swift in Sources */,
+				DA4335C930B63FE6000179F6 /* HostFilesPage.swift in Sources */,
 				DA5A6F142F456DC900060F18 /* ChatInputField.swift in Sources */,
 				DA57536C2B36BA1D00FAC277 /* TextDocument.swift in Sources */,
 				DA432DE930A24175000179F6 /* FormatMenuCommands.swift in Sources */,
@@ -1250,6 +1261,7 @@
 				DA43307330ABE683000179F6 /* AnimatedBanner.swift in Sources */,
 				DAAEE66D2B475F1400A5BA07 /* PreviewFileInfo.swift in Sources */,
 				DAB4D8842B4CABEF0048A05C /* Extensions.swift in Sources */,
+				DA4335C730B63FC8000179F6 /* ServerHost+Files.swift in Sources */,
 				74BA695EDF308FC1CB040C8B /* ZipArchive.swift in Sources */,
 				E857068A15E5072FDA5B881D /* Archive.swift in Sources */,
 				DA432D4330A14F4E000179F6 /* AppMenuCommands.swift in Sources */,

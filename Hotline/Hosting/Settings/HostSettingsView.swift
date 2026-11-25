@@ -29,6 +29,8 @@ struct HostSettingsView: View {
             HostAudiencePage(host: self.host)
           case .appearance:
             HostAppearancePage(host: self.host)
+          case .files:
+            HostFilesPage(host: self.host)
           case .advanced:
             HostAdvancedPage(host: self.host)
           }
@@ -63,6 +65,9 @@ private struct HostSettingsHome: View {
         // In every color, as it's how your server looks, so it never matches the row above it.
         NavigationLink(value: HostSettingsPage.appearance) {
           HostSetupRow(symbol: "photo.fill", fill: self.colorful, title: "Appearance", summary: self.appearanceSummary)
+        }
+        NavigationLink(value: HostSettingsPage.files) {
+          HostSetupRow(symbol: "folder.fill", color: .blue, title: "Files", summary: self.host.filesSummary, warns: self.host.filesProblem != nil)
         }
         // The same accounts window as for other servers, so a sheet, not a page. In Hotline's red,
         // as admins' names are.
@@ -183,9 +188,10 @@ private struct HostHeroSection: View {
     }
   }
 
-  /// What went wrong, and why it isn't taking secure connections while it's on, when it should.
+  /// What went wrong, why it isn't taking secure connections while it's on, when it should, and
+  /// why it can't share files, when it should.
   private var problem: HostProblem? {
-    self.host.problem ?? (self.host.isRunning ? self.host.secureProblem.map { HostProblem($0) } : nil)
+    self.host.problem ?? (self.host.isRunning ? self.host.secureProblem.map { HostProblem($0) } : nil) ?? self.host.filesProblem
   }
 }
 
@@ -514,6 +520,8 @@ private struct HostProblemRow: View {
       "Choose Ports…"
     case .update:
       "Check for Updates…"
+    case .sharedFolder:
+      "Choose Folder…"
     }
   }
 
@@ -524,6 +532,8 @@ private struct HostProblemRow: View {
       self.host.settingsPageRequest = .advanced
     case .update:
       AppUpdate.shared.checkForUpdates()
+    case .sharedFolder:
+      self.host.settingsPageRequest = .files
     }
   }
 }
