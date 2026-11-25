@@ -18,6 +18,9 @@ extension ServerHost {
     guard self.configuration.files.isOn, self.sharedFolder == nil else {
       return nil
     }
+    if let refusal = self.sharedFolderRefusal {
+      return HostProblem(refusal, fix: .sharedFolder)
+    }
     if let name = self.sharedFolderName {
       return HostProblem("Hotline can't find “\(name)”, the folder your server shares files from.", fix: .sharedFolder)
     }
@@ -31,6 +34,9 @@ extension ServerHost {
       return "Off"
     }
     guard self.sharedFolder != nil, let name = self.sharedFolderName else {
+      if self.sharedFolderRefusal != nil, let name = self.sharedFolderName {
+        return "Can't share “\(name)”"
+      }
       return self.sharedFolderName.map { "Can't find “\($0)”" } ?? "Choose a folder to share"
     }
     return "Sharing “\(name)”" + (files.allowsChanges ? ", uploads enabled" : "")
@@ -39,25 +45,69 @@ extension ServerHost {
   // MARK: - Choosing
 
   /// Why `url` can't be shared, or nil if it can. Not the whole disk, nor your home folder, which has
-  /// everything of yours in it, nor the server's own folder, or one with it inside, which has its
-  /// accounts and key in it.
+  /// everything of yours in it, or a folder with it inside, nor the server's own folder, or one with
+  /// it inside, which has its accounts and key in it, nor anything in the Trash. Folders are told
+  /// apart by what they are, not how their paths are written, as one folder can be reached by
+  /// several, like "/Users" and "/System/Volumes/Data/Users".
   func refusal(toShare url: URL) -> String? {
-    let chosen = Self.realPath(url)
     var isFolder: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: chosen, isDirectory: &isFolder), isFolder.boolValue else {
+    guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false), isDirectory: &isFolder), isFolder.boolValue,
+          let chosen = Self.identity(of: url) else {
       return "Choose a folder."
     }
-    if chosen == "/" {
+    let above = Self.identities(upFrom: url)
+    if [URL(fileURLWithPath: "/"), URL(fileURLWithPath: "/System/Volumes/Data")].compactMap(Self.identity).contains(chosen) {
       return "Your whole disk can't be shared. Choose a folder on it instead."
     }
-    if let home = Self.homeFolder, chosen == Self.realPath(URL(fileURLWithPath: home)) {
-      return "Your home folder can't be shared, as everything of yours is in it. Choose a folder in it instead."
+    if let home = Self.homeFolder.map({ URL(fileURLWithPath: $0) }) {
+      if Self.identity(of: home) == chosen {
+        return "Your home folder can't be shared, as everything of yours is in it. Choose a folder in it instead."
+      }
+      if Self.identities(upFrom: home).contains(chosen) {
+        return "That folder has your home folder in it. Choose a folder in your home folder instead."
+      }
+      if let trash = Self.identity(of: home.appending(component: ".Trash")), above.contains(trash) {
+        return "That folder is in the Trash."
+      }
     }
-    let server = Self.realPath(self.folder.url)
-    if chosen == server || server.hasPrefix(chosen + "/") || chosen.hasPrefix(server + "/") {
+    if url.pathComponents.contains(where: { $0 == ".Trash" || $0 == ".Trashes" }) {
+      return "That folder is in the Trash."
+    }
+    if let server = Self.identity(of: self.folder.url), above.contains(server) || Self.identities(upFrom: self.folder.url).contains(chosen) {
       return "That folder has your server's own files in it. Choose another."
     }
     return nil
+  }
+
+  /// What a folder is, its disk and its number there, however its path is written.
+  private struct Identity: Equatable {
+    let device: Int32
+    let inode: UInt64
+  }
+
+  private static func identity(of url: URL) -> Identity? {
+    var info = stat()
+    guard stat(url.path(percentEncoded: false), &info) == 0 else {
+      return nil
+    }
+    return Identity(device: info.st_dev, inode: info.st_ino)
+  }
+
+  /// What each folder is, from `url` up to the top of its disk, `url` included.
+  private static func identities(upFrom url: URL) -> [Identity] {
+    var identities: [Identity] = []
+    var current = url.standardizedFileURL
+    for _ in 0..<256 {
+      if let identity = Self.identity(of: current) {
+        identities.append(identity)
+      }
+      let parent = current.deletingLastPathComponent()
+      guard parent.path(percentEncoded: false) != current.path(percentEncoded: false) else {
+        break
+      }
+      current = parent
+    }
+    return identities
   }
 
   /// Shares files from `url`, once it's been checked that it can be: keeps a bookmark to it, opens
@@ -81,6 +131,7 @@ extension ServerHost {
     self.sharedFolderAccess?.stopAccessingSecurityScopedResource()
     self.sharedFolderAccess = nil
     self.sharedFolder = nil
+    self.sharedFolderRefusal = nil
     guard let bookmark = try? Data(contentsOf: self.sharedFolderBookmarkURL) else {
       self.sharedFolderName = nil
       return
@@ -97,8 +148,14 @@ extension ServerHost {
     guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false), isDirectory: &isFolder), isFolder.boolValue else {
       return
     }
-    self.sharedFolder = url
     self.sharedFolderName = url.lastPathComponent
+    // Checked again wherever it is now, as it may have been moved somewhere it can't be shared
+    // from, like the Trash.
+    if let refusal = self.refusal(toShare: url) {
+      self.sharedFolderRefusal = refusal
+      return
+    }
+    self.sharedFolder = url
     if isStale, let renewed = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: [.nameKey], relativeTo: nil) {
       try? renewed.write(to: self.sharedFolderBookmarkURL, options: .atomic)
     }
@@ -112,16 +169,6 @@ extension ServerHost {
     } catch {
       self.sharedFolder = nil
     }
-  }
-
-  /// A path with every link in it followed, as two ways to one folder are told apart by.
-  private static func realPath(_ url: URL) -> String {
-    let path = url.path(percentEncoded: false)
-    guard let resolved = realpath(path, nil) else {
-      return url.standardizedFileURL.path(percentEncoded: false)
-    }
-    defer { free(resolved) }
-    return String(cString: resolved)
   }
 
   /// Your home folder, rather than Hotline's own, which it has for a home inside its container.

@@ -158,7 +158,7 @@ final class HotlineServerActivityLog: Sendable {
   /// Makes sure new entries come after `id`, as after entries are put in from elsewhere.
   func advance(past id: Int64) {
     self.state.withLock { state in
-      state.nextID = max(state.nextID, id + 1)
+      state.nextID = max(state.nextID, id < Int64.max ? id + 1 : id)
     }
   }
 

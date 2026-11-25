@@ -173,7 +173,9 @@ final class HotlineServerConnection: Sendable {
     case .ipv4(let address):
       return "\(address)"
     case .ipv6(let address):
-      if let ipv4 = address.asIPv4 {
+      // Only an IPv4 address in its IPv6 form, never one that merely ends in one, as "::127.0.0.1"
+      // isn't this Mac.
+      if address.isIPv4Mapped, let ipv4 = address.asIPv4 {
         return "\(ipv4)"
       }
       let text = "\(address)"

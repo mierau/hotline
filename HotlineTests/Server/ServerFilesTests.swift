@@ -144,7 +144,11 @@ struct ServerFilesTests {
     let shared = try SharedFolder()
     try shared.file("Drop Box/Secret.txt")
     try shared.file("Drop Box/Inner/Deeper.txt")
-    try shared.file("Drop Box/.Coming.txt.hotline-upload", "Half")
+    // An upload that hasn't finished, the guest's, as guests from this Mac are, and someone else's.
+    let theirs = try shared.file("Drop Box/.Coming.txt.hotline-upload", "Half")
+    _ = setxattr(theirs.path(percentEncoded: false), HotlineServerShare.uploaderName, "address 127.0.0.1", 17, 0, 0)
+    let others = try shared.file("Drop Box/.Private.txt.hotline-upload", "Half")
+    _ = setxattr(others.path(percentEncoded: false), HotlineServerShare.uploaderName, "address 10.0.0.9", 16, 0, 0)
     try shared.link("Peek", to: "Drop Box")
     let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
@@ -153,7 +157,7 @@ struct ServerFilesTests {
     let admin = try await local.connectAsAdmin()
     defer { Task { await admin.disconnect() } }
 
-    // Only an upload that hasn't finished, so its uploader can pick it up again.
+    // Only an upload of theirs that hasn't finished, so they can pick it up again.
     #expect(try await guest.client.getFileList(path: ["Drop Box"]).map(\.name) == ["Coming.txt"])
     for (name, path) in [("Secret.txt", ["Drop Box"]), ("Deeper.txt", ["Drop Box", "Inner"]), ("Secret.txt", ["Peek"])] {
       await #expect(throws: (any Error).self) {
@@ -166,7 +170,7 @@ struct ServerFilesTests {
       }
     }
     // Someone who can see into drop boxes sees everything.
-    #expect(try await admin.client.getFileList(path: ["Drop Box"]).map(\.name) == ["Coming.txt", "Inner", "Secret.txt"])
+    #expect(try await admin.client.getFileList(path: ["Drop Box"]).map(\.name) == ["Coming.txt", "Inner", "Private.txt", "Secret.txt"])
   }
 
   // MARK: - Changing

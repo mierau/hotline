@@ -128,6 +128,12 @@ extension HotlineServer {
       return
     }
 
+    // Guests have no login of their own; the guest account only says what they can do.
+    if existing.isGuests, HotlineServerAccount.key(for: newLogin) != existing.id {
+      self.replyError(to: request, in: id, AccountFailure.guestsHaveNoLogin.localizedDescription)
+      return
+    }
+
     var account = existing
     account.login = newLogin
     let name = HotlineServerText.name(self.said(request.getField(type: .userName), limit: 1_024, from: id)?.text ?? "")
@@ -146,7 +152,13 @@ extension HotlineServer {
       // A single zero byte leaves the password as it was.
       break
     case let field?:
-      guard let hash = await self.hashForAccount(HotlineServerText.deobfuscated(field) ?? "", replying: request, in: id) else {
+      let password = HotlineServerText.deobfuscated(field) ?? ""
+      // Nor a password, as guests are whoever comes without one.
+      if existing.isGuests, !password.isEmpty {
+        self.replyError(to: request, in: id, AccountFailure.guestsHaveNoLogin.localizedDescription)
+        return
+      }
+      guard let hash = await self.hashForAccount(password, replying: request, in: id) else {
         return
       }
       account.password = hash
@@ -195,6 +207,10 @@ extension HotlineServer {
     }
     guard account.access.isSubset(of: session.access) else {
       self.replyError(to: request, in: id, "You can't delete an account that can do more than you can.")
+      return
+    }
+    if account.isGuests {
+      self.replyError(to: request, in: id, AccountFailure.guestsStay.localizedDescription)
       return
     }
     if account.managesAccounts, await self.isLastAccountManager(account) {
@@ -248,6 +264,9 @@ extension HotlineServer {
       guard let existing = try await self.database.account(login: login) else {
         throw HotlineServerDatabase.Failure.noSuchAccount(login)
       }
+      if existing.isGuests, !account.isGuests || account.password != nil && account.password != existing.password {
+        throw AccountFailure.guestsHaveNoLogin
+      }
       if existing.managesAccounts, !account.managesAccounts, await self.isLastAccountManager(existing) {
         throw AccountFailure.lastAccountManager
       }
@@ -276,6 +295,9 @@ extension HotlineServer {
   private func deleteAccountNow(login: String) async throws {
     guard let account = try await self.database.account(login: login) else {
       throw HotlineServerDatabase.Failure.noSuchAccount(login)
+    }
+    if account.isGuests {
+      throw AccountFailure.guestsStay
     }
     if account.managesAccounts, await self.isLastAccountManager(account) {
       throw AccountFailure.lastAccountManager
@@ -313,6 +335,12 @@ extension HotlineServer {
     case tooManyAccounts
     /// It can see or change accounts, and has no password, which would let anyone do that.
     case needsPassword
+    /// It's the guest account, which says what guests can do, so there's always one. Guests are
+    /// kept out with the server's own switch instead, `allowsGuests`.
+    case guestsStay
+    /// It's the guest account, which can't be given a login or a password, as guests are whoever
+    /// comes without one.
+    case guestsHaveNoLogin
 
     public var errorDescription: String? {
       switch self {
@@ -321,6 +349,8 @@ extension HotlineServer {
       case .passwordTooLong: "Passwords can be up to \(HotlineServerPassword.maximumLength) characters."
       case .tooManyAccounts: "This server has as many accounts as it can keep."
       case .needsPassword: "An account that can see or change accounts needs a password."
+      case .guestsStay: "Guests can't be deleted. To keep them out, turn off Allow guests in the server's settings."
+      case .guestsHaveNoLogin: "Guests can't be given a login or a password."
       }
     }
   }

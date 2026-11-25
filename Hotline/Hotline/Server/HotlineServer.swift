@@ -56,7 +56,9 @@ public actor HotlineServer {
   /// How fast downloads and uploads can go, in all, and for each person, by connection.
   let downloadsRate: HotlineServerRate
   let uploadsRate: HotlineServerRate
-  var personRates: [Int: (downloads: HotlineServerRate, uploads: HotlineServerRate)] = [:]
+  var personRates: [String: (downloads: HotlineServerRate, uploads: HotlineServerRate)] = [:]
+  /// What's serving each transfer connection, to stop when it ends early.
+  var transferTasks: [Int: Task<Void, Never>] = [:]
   /// The folder files are shared from, once the app's handed one over. Whether they're shared at
   /// all is `configuration.files.isOn`.
   var sharedFolder: HotlineServerShare?
@@ -192,6 +194,10 @@ public actor HotlineServer {
       return
     }
     await self.stopListening()
+    for task in self.transferTasks.values {
+      task.cancel()
+    }
+    self.transferTasks.removeAll()
     for socket in self.transferSockets.values {
       await socket.forceClose()
     }
@@ -569,6 +575,18 @@ public actor HotlineServer {
     if self.sessions.count > limits.maxConnections.addingSaturated(headroom) {
       return .full
     }
+    // Counted again, now it's ready, as connections whose TLS was still being set up weren't yet
+    // when they were let in.
+    if !connection.isLoopback {
+      for (key, share) in HotlineServerGate.counted(connection.address) {
+        let open = self.sessions.values.count { other in
+          HotlineServerGate.counted(other.connection.address).contains { $0.key == key }
+        }
+        if open > limits.maxConnectionsPerAddress.multipliedSaturated(by: share) {
+          return .tooMany
+        }
+      }
+    }
     let waiting = self.sessions.values.filter { $0.stage != .active && $0.connection.id != connection.id }
     // Those still on their way in, by every group they count in: their address, or IPv6 /64,
     // and their IPv6 /48, which gets several times as many.
@@ -867,7 +885,9 @@ public actor HotlineServer {
       newPerMinutePerAddress: limits.newConnectionsPerMinutePerAddress,
       newPerSecond: limits.newConnectionsPerSecond,
       openPerAddress: limits.maxConnectionsPerAddress,
-      openInAll: limits.maxConnections
+      openInAll: limits.maxConnections,
+      // The listener gives each this long to be ready, and a little more.
+      arrivingFor: limits.handshakeTimeout + .seconds(5)
     )
   }
 
@@ -1098,6 +1118,18 @@ extension HotlineServer {
       data.append(UInt16(name.count), endian: .big)
       data.append(contentsOf: name)
       return Data(data)
+    }
+
+    /// Who they are, as what they can do at once is counted: their account, or, for a guest,
+    /// where they're from, as anyone can come in as a guest as many times over as they like.
+    var person: String {
+      if self.isHost {
+        return "host"
+      }
+      if let login = self.login, HotlineServerAccount.key(for: login) != Self.guestKey {
+        return "account " + HotlineServerAccount.key(for: login)
+      }
+      return "address " + HotlineServerGate.group(of: self.connection.address)
     }
 
     /// How they're named in the log.

@@ -20,6 +20,9 @@ final class HotlineServerGate: Sendable {
     var newPerSecond: Int
     var openPerAddress: Int
     var openInAll: Int
+    /// How long a connection that's been let in has to be handed over, once it's ready, as its
+    /// TLS is set up, before it's taken never to have arrived.
+    var arrivingFor: Duration = .seconds(15)
   }
 
   private struct State {
@@ -37,6 +40,31 @@ final class HotlineServerGate: Sendable {
     var transfersOpenInAll = 0
     var offered: [String: Int] = [:]
     var offeredInAll = 0
+    /// Transfer connections let in and not handed over yet, as their TLS is set up, with what
+    /// they count in, and when. Those that never are, as when TLS fails, are forgotten after
+    /// `arrivingFor`.
+    var transfersArriving: [(keys: [String], at: ContinuousClock.Instant)] = []
+    /// When transfer connections for nothing offered came, within the last second, and by
+    /// address group within the last minute: their own, so they never use up what people
+    /// connecting have.
+    var recentTransfers: [ContinuousClock.Instant] = []
+    var transferAttempts: [String: [ContinuousClock.Instant]] = [:]
+    /// When transfer connections named nothing that was offered to them, by address group, within
+    /// the last minute.
+    var failedClaims: [String: [ContinuousClock.Instant]] = [:]
+
+    /// Transfer connections counting in `key`: open, and on their way.
+    func transfers(in key: String) -> Int {
+      self.transfersOpen[key, default: 0] + self.transfersArriving.count { $0.keys.contains(key) }
+    }
+
+    var transfersInAll: Int {
+      self.transfersOpenInAll + self.transfersArriving.count
+    }
+
+    mutating func forgetArrivals(now: ContinuousClock.Instant) {
+      self.transfersArriving.removeAll { now - $0.at >= self.limits.arrivingFor }
+    }
   }
 
   private let state: OSAllocatedUnfairLock<State>
@@ -126,6 +154,10 @@ final class HotlineServerGate: Sendable {
       state.transfersOpenInAll = 0
       state.offered.removeAll()
       state.offeredInAll = 0
+      state.transfersArriving.removeAll()
+      state.recentTransfers.removeAll()
+      state.transferAttempts.removeAll()
+      state.failedClaims.removeAll()
     }
   }
 
@@ -159,38 +191,78 @@ final class HotlineServerGate: Sendable {
     }
   }
 
+  /// Transfer connections that can name nothing offered to them in a minute, from one address,
+  /// as when guessing references, before more from there are turned away.
+  static let maxFailedClaims = 8
+
   /// Why a connection arriving at the transfer port from `address` isn't taken, or nil if it is,
-  /// which counts it open until `closedTransfer`. Nothing but transfers comes there, so an address
-  /// can have as many connections as it's been offered transfers, however quickly they come, as
-  /// someone downloading a lot connects for each, and just a couple more, as any address can.
+  /// which counts it as on its way until it's handed over. Nothing but transfers comes there, so an
+  /// address can have as many connections as it's been offered transfers, however quickly they
+  /// come, as someone downloading a lot connects for each. Beyond those, a couple more, as any
+  /// address can, at no more than people connecting can, in a budget of their own. An address
+  /// that's named nothing offered to it a few times in a minute is turned away for a while.
   func transferRefusal(for address: String, now: ContinuousClock.Instant = .now) -> HotlineServerActivity.Reason? {
     let isLoopback = Self.isLoopback(address)
     let counted = Self.counted(address)
     return self.state.withLock { state in
-      let isOffered = state.transfersOpenInAll < state.offeredInAll && (isLoopback || counted.allSatisfy { key, _ in
-        state.transfersOpen[key, default: 0] < state.offered[key, default: 0]
+      state.forgetArrivals(now: now)
+      if !isLoopback {
+        for (key, share) in counted {
+          let failed = (state.failedClaims[key] ?? []).filter { now - $0 < .seconds(60) }
+          state.failedClaims[key] = failed.isEmpty ? nil : failed
+          guard failed.count < Self.maxFailedClaims.multipliedSaturated(by: share) else {
+            return .tooOften
+          }
+        }
+      }
+      let isOffered = state.transfersInAll < state.offeredInAll && (isLoopback || counted.allSatisfy { key, _ in
+        state.transfers(in: key) < state.offered[key, default: 0]
       })
       if !isOffered {
         let headroom = isLoopback ? Self.headroomForThisMac : 0
-        guard state.transfersOpenInAll < state.offeredInAll.addingSaturated(Self.spareTransfersInAll + headroom) else {
+        guard state.transfersInAll < state.offeredInAll.addingSaturated(Self.spareTransfersInAll + headroom) else {
           return .full
         }
-        state.recent.removeAll { now - $0 >= .seconds(1) }
-        guard state.recent.count < state.limits.newPerSecond.addingSaturated(headroom) else {
+        state.recentTransfers.removeAll { now - $0 >= .seconds(1) }
+        guard state.recentTransfers.count < state.limits.newPerSecond.addingSaturated(headroom) else {
           return .busy
         }
-        if !isLoopback, counted.contains(where: { key, share in
-          state.transfersOpen[key, default: 0] >= state.offered[key, default: 0].addingSaturated(Self.spareTransfers * share)
-        }) {
-          return .tooMany
+        if !isLoopback {
+          var attempts: [[ContinuousClock.Instant]] = []
+          for (key, share) in counted {
+            guard state.transfers(in: key) < state.offered[key, default: 0].addingSaturated(Self.spareTransfers * share) else {
+              return .tooMany
+            }
+            let recent = (state.transferAttempts[key] ?? []).filter { now - $0 < .seconds(60) }
+            state.transferAttempts[key] = recent.isEmpty ? nil : recent
+            guard recent.count < state.limits.newPerMinutePerAddress.multipliedSaturated(by: share) else {
+              return .tooOften
+            }
+            attempts.append(recent)
+          }
+          for ((key, _), recent) in zip(counted, attempts) {
+            state.transferAttempts[key] = recent + [now]
+          }
         }
-        state.recent.append(now)
+        state.recentTransfers.append(now)
       }
-      for (key, _) in counted {
+      state.transfersArriving.append((counted.map(\.key), now))
+      return nil
+    }
+  }
+
+  /// A transfer connection that was let in, ready now, and handed over: it counts as open, rather
+  /// than on its way, until `closedTransfer`.
+  func handedOver(_ address: String) {
+    let keys = Self.counted(address).map(\.key)
+    self.state.withLock { state in
+      if let index = state.transfersArriving.firstIndex(where: { $0.keys == keys }) {
+        state.transfersArriving.remove(at: index)
+      }
+      for key in keys {
         state.transfersOpen[key, default: 0] += 1
       }
       state.transfersOpenInAll += 1
-      return nil
     }
   }
 
@@ -202,6 +274,19 @@ final class HotlineServerGate: Sendable {
         state.transfersOpen[key] = open > 0 ? open : nil
       }
       state.transfersOpenInAll = max(0, state.transfersOpenInAll - 1)
+    }
+  }
+
+  /// Notes a transfer connection from `address` that named nothing offered to it.
+  func claimFailed(_ address: String, now: ContinuousClock.Instant = .now) {
+    guard !Self.isLoopback(address) else {
+      return
+    }
+    let counted = Self.counted(address)
+    self.state.withLock { state in
+      for (key, _) in counted {
+        state.failedClaims[key, default: []].append(now)
+      }
     }
   }
 
@@ -225,17 +310,37 @@ final class HotlineServerGate: Sendable {
     var counted = [(key: self.group(of: address), share: 1)]
     if let network = self.network(of: address) {
       counted.append((key: network, share: self.networkShare))
+    } else if let neighborhood = self.neighborhood(of: address) {
+      counted.append((key: neighborhood, share: self.neighborhoodShare))
     }
     return counted
+  }
+
+  /// How many times one address's limits a network this Mac's on gets, all together.
+  static let neighborhoodShare = 8
+
+  /// For an IPv6 address on a network this Mac's on, which counts as itself, the /64 it's in,
+  /// where anyone can take as many new addresses as they like, as all link-local ones are one.
+  static func neighborhood(of address: String) -> String? {
+    guard address.contains(":"), let ipv6 = IPv6Address(address), Self.isNearby(ipv6) else {
+      return nil
+    }
+    let bytes = [UInt8](ipv6.rawValue.prefix(8))
+    let groups = stride(from: 0, to: 8, by: 2).map { String(format: "%x", UInt16(bytes[$0]) << 8 | UInt16(bytes[$0 + 1])) }
+    return "nearby " + groups.joined(separator: ":") + "::/64"
   }
 
   /// Forgets attempts too old to count, now and then, so addresses seen once don't stay.
   func prune(now: ContinuousClock.Instant = .now) {
     self.state.withLock { state in
-      state.attempts = state.attempts.compactMapValues { times in
+      func recent(_ times: [ContinuousClock.Instant]) -> [ContinuousClock.Instant]? {
         let recent = times.filter { now - $0 < .seconds(60) }
         return recent.isEmpty ? nil : recent
       }
+      state.attempts = state.attempts.compactMapValues(recent)
+      state.transferAttempts = state.transferAttempts.compactMapValues(recent)
+      state.failedClaims = state.failedClaims.compactMapValues(recent)
+      state.forgetArrivals(now: now)
     }
   }
 

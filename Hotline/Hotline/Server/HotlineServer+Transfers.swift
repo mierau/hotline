@@ -31,6 +31,8 @@ extension HotlineServer {
     let kind: Kind
     /// The connection of whoever asked for it.
     let owner: Int
+    /// Who they are, as how many they have at once is counted.
+    let person: String
     /// Where they're connected from, which its transfer connection has to be from too.
     let address: String
     var state: State
@@ -136,11 +138,15 @@ extension HotlineServer {
     let deadline: HotlineServerDeadline
   }
 
-  /// Transfers one person can have offered, waiting or going, at once.
+  /// Transfers one person can have offered, waiting or going, at once, and one address, however
+  /// many people are there, several times as many for an IPv6 /48.
   static let maxOffersPerPerson = 32
-  /// The same, for everyone together, so however many people there are, the connections and files
-  /// open for them stay a number this Mac can have.
-  static let maxOffers = 1_000
+  static let maxOffersPerAddress = 64
+  /// The same, for everyone together, banners included, so however many people there are, the
+  /// connections and files open for them stay a number this Mac can have.
+  static let maxOffers = 512
+  /// Everything in folders waiting to be downloaded, all together, as each one holds a list of it.
+  static let maxFolderItemsOffered = 100_000
   /// Folder downloads one person can have offered at once, and everyone together, as each holds a
   /// list of everything in it.
   static let maxFolderOffersPerPerson = 4
@@ -155,10 +161,23 @@ extension HotlineServer {
 
   // MARK: - Offering
 
-  /// Why `owner` can't be offered another transfer now, or nil if they can.
+  /// Why `owner` can't be offered another transfer now, or nil if they can: as many as they can
+  /// have, as one person, or from one address, or as everyone together can.
   func offerRefusal(for owner: Int) -> String? {
-    if self.offers.values.count(where: { $0.owner == owner }) >= Self.maxOffersPerPerson {
+    guard let session = self.sessions[owner] else {
+      return "This server has too many transfers waiting. Try again later."
+    }
+    let person = session.person
+    if self.offers.values.count(where: { $0.person == person }) >= Self.maxOffersPerPerson {
       return "You have as many transfers waiting as this server allows. Try again once some are done."
+    }
+    if !session.connection.isLoopback {
+      for (key, share) in HotlineServerGate.counted(session.connection.address) {
+        let theirs = self.offers.values.count { HotlineServerGate.counted($0.address).contains { $0.key == key } }
+        if theirs >= Self.maxOffersPerAddress.multipliedSaturated(by: share) {
+          return "You have as many transfers waiting as this server allows. Try again once some are done."
+        }
+      }
     }
     if self.offers.count >= Self.maxOffers {
       return "This server has too many transfers waiting. Try again later."
@@ -181,6 +200,9 @@ extension HotlineServer {
       for (reference, _) in banners.sorted(by: { $0.value.order < $1.value.order }).prefix(max(0, banners.count - Self.maxBannerOffers + 1)) {
         self.dropOffer(reference)
       }
+      guard self.offers.count < Self.maxOffers else {
+        return nil
+      }
     } else if self.offerRefusal(for: owner) != nil {
       return nil
     }
@@ -195,7 +217,7 @@ extension HotlineServer {
     default: false
     }
     let state: Offer.State = isDownload ? .waiting(place: 0) : .ready(until: .now + Self.readyFor)
-    self.offers[reference] = Offer(kind: kind, owner: owner, address: session.connection.address, state: state, order: self.nextOfferOrder)
+    self.offers[reference] = Offer(kind: kind, owner: owner, person: session.person, address: session.connection.address, state: state, order: self.nextOfferOrder)
     self.gate.expect(session.connection.address)
     if isDownload {
       // Whoever asked is told where it is in line by the reply.
@@ -214,7 +236,16 @@ extension HotlineServer {
     if let parked = self.parked.removeValue(forKey: reference) {
       parked.resume(returning: false)
     }
-    if case .running(let id) = offer.state, let socket = self.transferSockets[id] {
+    if case .running(let id) = offer.state {
+      self.endTransfer(id)
+    }
+  }
+
+  /// Ends the transfer going over connection `id`: its connection's closed, and whatever it's
+  /// waiting on, as its turn to go no faster than it's allowed, is given up.
+  func endTransfer(_ id: Int) {
+    self.transferTasks[id]?.cancel()
+    if let socket = self.transferSockets[id] {
       HotlineServerWork.task {
         await socket.forceClose()
       }
@@ -228,7 +259,7 @@ extension HotlineServer {
     for reference in theirs {
       self.dropOffer(reference)
     }
-    self.personRates[owner] = nil
+    self.forgetUnusedRates()
     if !theirs.isEmpty {
       self.moveLine()
     }
@@ -309,18 +340,18 @@ extension HotlineServer {
   func moveLine(quietly quiet: UInt32? = nil) {
     let limits = self.configuration.files.downloads
     var going = 0
-    var goingFor: [Int: Int] = [:]
+    var goingFor: [String: Int] = [:]
     for offer in self.offers.values where offer.isDownload && !offer.isWaiting {
       going += 1
-      goingFor[offer.owner, default: 0] += 1
+      goingFor[offer.person, default: 0] += 1
     }
     let waiting = self.offers.filter { $0.value.isDownload && $0.value.isWaiting }.sorted { $0.value.order < $1.value.order }
     var place = 0
     for (reference, offer) in waiting {
-      let theirs = goingFor[offer.owner, default: 0]
+      let theirs = goingFor[offer.person, default: 0]
       if (limits.atOnce == 0 || going < limits.atOnce) && (limits.atOncePerPerson == 0 || theirs < limits.atOncePerPerson) {
         going += 1
-        goingFor[offer.owner] = theirs + 1
+        goingFor[offer.person] = theirs + 1
         self.offers[reference]?.state = .ready(until: .now + Self.readyFor)
         if let parked = self.parked.removeValue(forKey: reference) {
           parked.resume(returning: true)
@@ -378,23 +409,33 @@ extension HotlineServer {
     let id = self.nextTransferID
     self.nextTransferID += 1
     self.transferSockets[id] = socket
-    HotlineServerWork.task {
+    // It was counted as on its way when it was let in, and it's here.
+    gate.handedOver(address)
+    self.transferTasks[id] = HotlineServerWork.task {
       do {
         let header = try await Self.within(timeout) {
           try await socket.read(16)
         }
-        if header.prefix(4) == Data("HTXF".utf8),
-           let reference = header.read(UInt32.self, at: 4, endian: .big),
-           let size = header.read(UInt32.self, at: 8, endian: .big) {
-          // A folder download says, as it connects, that it's ready for the first thing in it.
-          if await self.offers[reference]?.isFolderDownload == true {
-            _ = try await Self.within(timeout) {
-              try await socket.read(2)
-            }
+        guard header.prefix(4) == Data("HTXF".utf8),
+              let reference = header.read(UInt32.self, at: 4, endian: .big),
+              let size = header.read(UInt32.self, at: 8, endian: .big) else {
+          gate.claimFailed(address)
+          throw CancellationError()
+        }
+        // A folder download says, as it connects, that it's ready for the first thing in it.
+        if await self.offers[reference]?.isFolderDownload == true {
+          _ = try await Self.within(timeout) {
+            try await socket.read(2)
           }
-          if let offer = await self.claim(reference, from: address, connection: id, socket: socket) {
-            try await self.serve(offer, size: size, over: socket, connection: id)
-          }
+        }
+        switch await self.claim(reference, from: address, connection: id, socket: socket) {
+        case .claimed(let offer):
+          try await self.serve(offer, size: size, over: socket, connection: id)
+        case .unknown:
+          // Nothing it could be for, as when references are being guessed.
+          gate.claimFailed(address)
+        case .gone:
+          break
         }
       } catch {
         // They hung up, or never said which, or took too long, or it couldn't be done, which
@@ -406,25 +447,35 @@ extension HotlineServer {
     }
   }
 
+  /// What a transfer connection's reference turned out to be for.
+  private enum Claim {
+    /// The offer, which is going over it now.
+    case claimed(Offer)
+    /// Nothing offered to where it's from, or something already going.
+    case unknown
+    /// An offer that went while it waited its turn.
+    case gone
+  }
+
   /// The offer `reference` names, for the transfer connection `id` from `address`, once it's its
   /// turn, or nil if there's none from there, or it's taken, or gone, or they hang up while they
   /// wait, which gives up their place. It's going, over that connection, from then.
-  private func claim(_ reference: UInt32, from address: String, connection id: Int, socket: NetSocket) async -> Offer? {
+  private func claim(_ reference: UInt32, from address: String, connection id: Int, socket: NetSocket) async -> Claim {
     guard let offer = self.offers[reference], HotlineServerGate.isSameMachine(offer.address, address) else {
-      return nil
+      return .unknown
     }
     switch offer.state {
     case .running:
-      return nil
+      return .unknown
     case .ready(let until):
       guard until > .now else {
         self.dropOffer(reference)
         self.moveLine()
-        return nil
+        return .gone
       }
     case .waiting:
       guard self.parked[reference] == nil else {
-        return nil
+        return .unknown
       }
       // Nothing more comes from a client before its turn, so anything coming means it's gone.
       let watch = HotlineServerWork.task { [weak self] in
@@ -440,11 +491,14 @@ extension HotlineServer {
       }
       watch.cancel()
       guard turn, let ready = self.offers[reference], case .ready = ready.state else {
-        return nil
+        return .gone
       }
     }
     self.offers[reference]?.state = .running(id)
-    return self.offers[reference]
+    guard let running = self.offers[reference] else {
+      return .gone
+    }
+    return .claimed(running)
   }
 
   /// A connection waiting for its offer's turn that hung up, giving up its place.
@@ -460,22 +514,26 @@ extension HotlineServer {
   /// A transfer connection that's ended. What it was for goes, and the next in line can go.
   func transferEnded(_ id: Int) {
     self.transferSockets[id] = nil
+    self.transferTasks[id] = nil
     self.running[id] = nil
     if let reference = self.offers.first(where: { $0.value.state == .running(id) })?.key {
       self.dropOffer(reference)
       self.moveLine()
     }
+    self.forgetUnusedRates()
   }
 
   /// Ends transfers that have been stuck, sending or taking in, for longer than they can be.
   func endStuckTransfers(now: ContinuousClock.Instant = .now) {
     for (id, running) in self.running where running.deadline.hasPassed(at: now) {
-      if let socket = self.transferSockets[id] {
-        HotlineServerWork.task {
-          await socket.forceClose()
-        }
-      }
+      self.endTransfer(id)
     }
+  }
+
+  /// Lets go of how fast people can go, for anyone with nothing going.
+  func forgetUnusedRates() {
+    let going = Set(self.offers.values.map(\.person))
+    self.personRates = self.personRates.filter { going.contains($0.key) }
   }
 
   /// What a transfer that's starting needs, taken from the server as it starts: the shared
@@ -516,11 +574,11 @@ extension HotlineServer {
     case .folderUpload(let upload):
       (path, size) = (upload.shownPath, upload.size)
     }
-    let personRates = self.personRates[offer.owner] ?? (
+    let personRates = self.personRates[offer.person] ?? (
       downloads: HotlineServerRate(bytesPerSecond: self.configuration.files.downloads.bytesPerSecondPerPerson),
       uploads: HotlineServerRate(bytesPerSecond: self.configuration.files.uploads.bytesPerSecondPerPerson)
     )
-    self.personRates[offer.owner] = personRates
+    self.personRates[offer.person] = personRates
     let job = Job(
       share: share,
       asker: self.asker(session),
@@ -595,10 +653,10 @@ extension HotlineServer {
 
   /// Ends a download or upload, as its host can. An upload's kept to be picked up again.
   public func cancelTransfer(_ id: Int) async {
-    guard self.running[id] != nil, let socket = self.transferSockets[id] else {
+    guard self.running[id] != nil else {
       return
     }
-    await socket.forceClose()
+    self.endTransfer(id)
   }
 
   // MARK: - Banners

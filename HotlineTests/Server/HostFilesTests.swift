@@ -22,6 +22,15 @@ struct HostFilesTests {
       }
       let file = try shared.file("Read Me.txt")
       #expect(host.refusal(toShare: file) == "Choose a folder.")
+      // However their paths are written, as the same folders can be reached through the disk's
+      // own path to them.
+      #expect(host.refusal(toShare: URL(fileURLWithPath: "/System/Volumes/Data"))?.contains("whole disk") == true)
+      #expect(host.refusal(toShare: URL(fileURLWithPath: "/System/Volumes/Data" + home))?.contains("home folder") == true)
+      #expect(host.refusal(toShare: URL(fileURLWithPath: "/System/Volumes/Data/Users"))?.contains("home folder") == true)
+      // Nothing in a Trash.
+      let trashed = shared.folder.appending(path: ".Trashes/Old")
+      try FileManager.default.createDirectory(at: trashed, withIntermediateDirectories: true)
+      #expect(host.refusal(toShare: trashed) == "That folder is in the Trash.")
       await #expect(throws: HostFilesFailure.self) {
         try await host.shareFolder(URL(fileURLWithPath: "/"))
       }

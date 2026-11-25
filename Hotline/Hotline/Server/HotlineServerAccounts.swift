@@ -15,6 +15,12 @@ public struct HotlineServerAccount: Sendable, Equatable, Identifiable {
 
   public var id: String { Self.key(for: self.login) }
 
+  /// Whether it's the guest account: not anyone's, but what guests, people without an account of
+  /// their own, can do.
+  public var isGuests: Bool {
+    self.id == Self.key(for: HotlineServer.guestLogin)
+  }
+
   /// What tells logins apart: the same however it's typed, in any case, with accents typed on
   /// their own, or with letters that are the same but for how they're encoded, like the Kelvin
   /// sign and a K. Everything that matches logins, the database included, matches by this.

@@ -65,6 +65,9 @@ final class ServerHost {
   var sharedFolder: URL?
   /// The shared folder's name, as it was last seen, for one that can't be found now.
   var sharedFolderName: String?
+  /// Why the folder chosen can't be shared from where it is now, as when it's been moved to the
+  /// Trash.
+  var sharedFolderRefusal: String?
   /// Downloads and uploads going now, as of when they were last looked at.
   var transfers: [HotlineServerTransfer] = []
   /// The shared folder, as it's open for Hotline to use, to close when another's chosen.

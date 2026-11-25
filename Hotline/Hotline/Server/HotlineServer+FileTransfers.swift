@@ -98,9 +98,10 @@ extension HotlineServer {
       self.replyError(to: request, in: id, Self.saying(failure))
       return
     }
-    // Two uploads never go to one place, so neither's taken for the other.
+    // Two uploads never go to one place, so neither's taken for the other. Into a drop box,
+    // someone who can't see in is only told the name's taken.
     if self.isUploading(to: incoming.key) {
-      self.replyError(to: request, in: id, "That file is already being uploaded.")
+      self.replyError(to: request, in: id, Self.saying(incoming.isIntoDropBox && !asker.seesDropBoxes ? .exists : .busy))
       return
     }
     if let refusal = self.uploadRefusal(for: id) ?? self.offerRefusal(for: id) {
@@ -133,7 +134,8 @@ extension HotlineServer {
   func uploadRefusal(for owner: Int) -> String? {
     let limits = self.configuration.files.uploads
     let uploads = self.offers.values.filter(\.isUpload)
-    if limits.atOncePerPerson > 0, uploads.count(where: { $0.owner == owner }) >= limits.atOncePerPerson {
+    let person = self.sessions[owner]?.person
+    if limits.atOncePerPerson > 0, uploads.count(where: { $0.person == person }) >= limits.atOncePerPerson {
       return "You're uploading as many files at once as this server allows. Try again once one's done."
     }
     if limits.atOnce > 0, uploads.count >= limits.atOnce {
@@ -326,11 +328,11 @@ extension HotlineServer {
 
   /// Takes in `count` bytes, no faster than the transfer's allowed to, ending it if they don't
   /// come within twice its timeout, as when the client's stopped sending.
-  nonisolated func read(_ count: Int, for job: Job, over socket: NetSocket) async throws -> Data {
+  nonisolated func read(_ count: Int, for job: Job, over socket: NetSocket, within timeout: Duration? = nil) async throws -> Data {
     for rate in job.rates {
       try await rate.take(count)
     }
-    let data = try await job.deadline.within(job.timeout * 2) {
+    let data = try await job.deadline.within(timeout ?? job.timeout * 2) {
       try await socket.read(count)
     }
     self.statistics.received(data.count)

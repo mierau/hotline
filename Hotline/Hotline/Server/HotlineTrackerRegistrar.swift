@@ -102,6 +102,15 @@ actor HotlineTrackerRegistrar {
     self.connections.removeAll()
   }
 
+  private static func isUsable(_ state: NWConnection.State) -> Bool {
+    switch state {
+    case .cancelled, .failed:
+      false
+    default:
+      true
+    }
+  }
+
   private func sendAll() {
     guard let listing = self.listing else {
       return
@@ -113,9 +122,11 @@ actor HotlineTrackerRegistrar {
 
   private func send(_ listing: Listing, to tracker: HotlineServerConfiguration.Tracker) {
     let connection: NWConnection
-    if let existing = self.connections[tracker.id], existing.state != .cancelled {
+    // One that's failed, as while this Mac was offline, sends nothing ever again, so it's made anew.
+    if let existing = self.connections[tracker.id], Self.isUsable(existing.state) {
       connection = existing
     } else {
+      self.connections[tracker.id]?.cancel()
       guard let port = NWEndpoint.Port(rawValue: tracker.port), !tracker.host.isEmpty else {
         self.onResult(tracker.id, .failed("That isn't a tracker's address."))
         return

@@ -317,7 +317,8 @@ public actor HotlineServerDatabase {
       case .double(let double):
         result = sqlite3_bind_double(statement, position, double)
       case .text(let text):
-        result = sqlite3_bind_text(statement, position, text, -1, transient)
+        // By its length, so a NUL in it can't cut it short, and make it something else.
+        result = sqlite3_bind_text(statement, position, text, Int32(clamping: text.utf8.count), transient)
       case .blob(let data):
         result = data.withUnsafeBytes { bytes in
           sqlite3_bind_blob(statement, position, bytes.baseAddress, Int32(bytes.count), transient)
@@ -499,7 +500,8 @@ extension HotlineServerDatabase {
       guard version <= Int(Self.currentVersion) else {
         throw Failure.sqlite(code: SQLITE_CANTOPEN, message: "That server was made by a newer Hotline.")
       }
-      let tables = Set(try Self.select("SELECT name FROM sqlite_master WHERE type = 'table'", on: db, { $0.text(0) }).compactMap { $0 })
+      // Plain tables only: a virtual one runs code of its own over what it holds.
+      let tables = Set(try Self.select("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE TABLE%'", on: db, { $0.text(0) }).compactMap { $0 })
 
       var contents = Contents()
       var keys = Set<String>()
@@ -568,7 +570,9 @@ extension HotlineServerDatabase {
   /// An entry of activity as a server would have made it, from a row of one that came from
   /// elsewhere, or nil for one no server could have.
   private static func untrustedActivity(from row: Row) -> HotlineServerActivity? {
-    guard let kind = HotlineServerActivity.Kind(rawValue: row.text(1) ?? ""), let started = Self.date(row.double(3)), row.int64(0) > 0 else {
+    // An ID no server could have made, as one near the most there can be, which would leave no
+    // room for the next.
+    guard let kind = HotlineServerActivity.Kind(rawValue: row.text(1) ?? ""), let started = Self.date(row.double(3)), row.int64(0) > 0, row.int64(0) < 1 << 53 else {
       return nil
     }
     func visitor(_ column: Int32) -> HotlineServerVisitor.ID? {

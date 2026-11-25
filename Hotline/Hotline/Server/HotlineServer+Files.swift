@@ -36,7 +36,7 @@ extension HotlineServer {
   func asker(_ session: Session) -> HotlineServerShare.Asker {
     HotlineServerShare.Asker(
       access: session.access, changesAllowed: self.configuration.files.allowsChanges,
-      encoding: session.textEncoding, isSure: session.encodingShown == .sure
+      encoding: session.textEncoding, isSure: session.encodingShown == .sure, person: session.person
     )
   }
 
@@ -231,7 +231,7 @@ extension HotlineServer {
   /// couldn't.
   static func attempt<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async -> Result<T, HotlineServerShareFailure> {
     do {
-      return .success(try await HotlineServerWork.run(work))
+      return .success(try await HotlineServerWork.inFolder(work))
     } catch let failure as HotlineServerShareFailure {
       return .failure(failure)
     } catch {
@@ -265,6 +265,8 @@ extension HotlineServer {
       "There isn't room for that on this server."
     case .tooBig:
       "That has too much in it to send at once."
+    case .busy:
+      "That file is already being uploaded."
     case .couldNot:
       "That couldn't be done."
     }

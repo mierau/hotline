@@ -149,7 +149,7 @@ public enum HotlineServerArchive {
 
     var random = SystemRandomNumberGenerator()
     let salt = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &random) })
-    let sealed = try AES.GCM.seal(contents, using: self.key(password, salt: salt, rounds: self.rounds))
+    let sealed = try AES.GCM.seal(contents, using: try self.key(password, salt: salt, rounds: self.rounds))
     guard let combined = sealed.combined else {
       throw Failure.notAnArchive
     }
@@ -171,7 +171,7 @@ public enum HotlineServerArchive {
     let salt = archive.subdata(in: (archive.startIndex + 6)..<(archive.startIndex + 22))
     let contents: Data
     do {
-      contents = try AES.GCM.open(AES.GCM.SealedBox(combined: archive.dropFirst(26)), using: self.key(password, salt: salt, rounds: rounds))
+      contents = try AES.GCM.open(AES.GCM.SealedBox(combined: archive.dropFirst(26)), using: try self.key(password, salt: salt, rounds: rounds))
     } catch {
       throw Failure.wrongPassword
     }
@@ -219,10 +219,10 @@ public enum HotlineServerArchive {
     return !name.isEmpty && name != "." && name != ".." && !name.contains("\\") && !name.contains("\0")
   }
 
-  private static func key(_ password: String, salt: Data, rounds: UInt32) -> SymmetricKey {
+  private static func key(_ password: String, salt: Data, rounds: UInt32) throws -> SymmetricKey {
     let passwordBytes = Array(password.utf8)
     var derived = [UInt8](repeating: 0, count: 32)
-    _ = salt.withUnsafeBytes { saltBytes in
+    let status = salt.withUnsafeBytes { saltBytes in
       CCKeyDerivationPBKDF(
         CCPBKDFAlgorithm(kCCPBKDF2),
         passwordBytes.map { CChar(bitPattern: $0) }, passwordBytes.count,
@@ -230,6 +230,10 @@ public enum HotlineServerArchive {
         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), rounds,
         &derived, derived.count
       )
+    }
+    // Never a key of nothing, which would lock a copy with no lock at all.
+    guard status == kCCSuccess else {
+      throw CocoaError(.featureUnsupported)
     }
     return SymmetricKey(data: derived)
   }

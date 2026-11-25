@@ -317,10 +317,18 @@ struct ServerTransfersTests {
     for name in ["A.txt", "B.txt", "C.txt"] {
       try shared.file(name)
     }
-    let local = try await Self.serve(shared) { $0.files.downloads = .init(atOnce: 2, atOncePerPerson: 1) }
+    // Guests from two places, which are two people, as guests from one are one.
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) {
+      $0.files.isOn = true
+      $0.files.downloads = .init(atOnce: 2, atOncePerPerson: 1)
+    }
     defer { Task { await local.stop() } }
+    await local.server.share(try shared.share())
+    addresses.current = "10.0.0.1"
     let ada = try await local.connect(name: "Ada")
     defer { Task { await ada.disconnect() } }
+    addresses.current = "10.0.0.2"
     let bea = try await local.connect(name: "Bea")
     defer { Task { await bea.disconnect() } }
 
@@ -397,14 +405,21 @@ struct ServerTransfersTests {
   @Test func uploadsPastWhatCanGoAreTurnedAwayToTryAgain() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true) { $0.files.uploads = .init(atOnce: 2, atOncePerPerson: 1) }
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) {
+      $0.files.isOn = true
+      $0.files.allowsChanges = true
+      $0.files.uploads = .init(atOnce: 2, atOncePerPerson: 1)
+    }
     defer { Task { await local.stop() } }
-    let ada = try await local.connect(name: "Ada")
-    defer { Task { await ada.disconnect() } }
-    let bea = try await local.connect(name: "Bea")
-    defer { Task { await bea.disconnect() } }
-    let cat = try await local.connect(name: "Cat")
-    defer { Task { await cat.disconnect() } }
+    await local.server.share(try shared.share())
+    var people: [TestClient] = []
+    for (name, address) in [("Ada", "10.0.0.1"), ("Bea", "10.0.0.2"), ("Cat", "10.0.0.3")] {
+      addresses.current = address
+      people.append(try await local.connect(name: name))
+    }
+    defer { Task { for person in people { await person.disconnect() } } }
+    let (ada, bea, cat) = (people[0], people[1], people[2])
 
     #expect(try await ada.client.uploadFile(name: "A.txt", path: ["Uploads"], size: 100) != nil)
     await ServerFilesTests.expect("You're uploading as many files at once as this server allows. Try again once one's done.") {

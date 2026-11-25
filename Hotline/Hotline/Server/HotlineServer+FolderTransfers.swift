@@ -41,7 +41,7 @@ extension HotlineServer {
       }
       return
     }
-    if let refusal = self.folderOfferRefusal(for: id) ?? self.offerRefusal(for: id) {
+    if let refusal = self.folderOfferRefusal(for: id, items: folder.items.count) ?? self.offerRefusal(for: id) {
       self.replyError(to: request, in: id, refusal)
       return
     }
@@ -60,13 +60,18 @@ extension HotlineServer {
     }
   }
 
-  /// Why `owner` can't be offered another folder to download now, or nil if they can.
-  func folderOfferRefusal(for owner: Int) -> String? {
-    let folders = self.offers.values.filter(\.isFolderDownload)
-    if folders.count(where: { $0.owner == owner }) >= Self.maxFolderOffersPerPerson {
+  /// Why `owner` can't be offered another folder to download now, or nil if they can, adding
+  /// `items` to what's offered: as many as one person can have, or as everyone together can.
+  func folderOfferRefusal(for owner: Int, items: Int = 0) -> String? {
+    let folders = self.offers.values.compactMap { offer -> (person: String, items: Int)? in
+      guard case .folderDownload(let download) = offer.kind else { return nil }
+      return (offer.person, download.items.count)
+    }
+    let person = self.sessions[owner]?.person
+    if folders.count(where: { $0.person == person }) >= Self.maxFolderOffersPerPerson {
       return "You have as many folders waiting to download as this server allows. Try again once one's done."
     }
-    if folders.count >= Self.maxFolderOffers {
+    if folders.count >= Self.maxFolderOffers || folders.reduce(items, { $0 + $1.items }) > Self.maxFolderItemsOffered {
       return "This server has too many folders waiting to download. Try again later."
     }
     return nil
@@ -159,10 +164,11 @@ extension HotlineServer {
     var bytes: Int64 = 0
     for (index, item) in download.items.enumerated() {
       let isLast = index == download.items.count - 1
-      try await self.write(HotlineServerShare.folderItemHeader(item.names, isFolder: item.isFolder), for: job, over: socket)
+      let names = HotlineServerShare.names(of: index, in: download.items)
+      try await self.write(HotlineServerShare.folderItemHeader(names, isFolder: item.isFolder), for: job, over: socket)
       if item.isFolder {
         if !isLast {
-          _ = try await self.read(2, for: job, over: socket)
+          _ = try await self.read(2, for: job, over: socket, within: job.timeout)
         }
         continue
       }
@@ -172,13 +178,12 @@ extension HotlineServer {
       }
       var resume: HotlineFileResumeData?
       if action == .resumeFile {
-        let length = Int(try await self.read(2, for: job, over: socket).read(UInt16.self, at: 0) ?? 0)
+        let length = Int(try await self.read(2, for: job, over: socket, within: job.timeout).read(UInt16.self, at: 0) ?? 0)
         guard length <= 1_024 else {
           throw HotlineServerTransferFailure.malformed
         }
-        resume = HotlineFileResumeData(from: try await self.read(length, for: job, over: socket))
+        resume = HotlineFileResumeData(from: try await self.read(length, for: job, over: socket, within: job.timeout))
       }
-      let names = item.names
       let file = try await HotlineServerWork.run {
         share.outgoing(names, in: folder.file, as: asker)
       }
@@ -193,7 +198,7 @@ extension HotlineServer {
         bytes += Int64(file.item.dataSize + file.item.resourceSize)
       }
       if !isLast {
-        _ = try await self.read(2, for: job, over: socket)
+        _ = try await self.read(2, for: job, over: socket, within: job.timeout)
       }
     }
     return (folder.shownPath, bytes)
@@ -221,28 +226,40 @@ extension HotlineServer {
       try share.receivingFolder(named: upload.name, in: upload.path, merging: upload.merging, as: asker)
     }
     var bytes: Int64 = 0
+    // Folders it's made, which are few, as each has to be said, and which use the disk too.
+    var made = 0
+    func madeMore(_ count: Int) throws {
+      made += count
+      guard made <= HotlineServerShare.maxFolderItems else {
+        throw HotlineServerTransferFailure.tooBig
+      }
+      if count > 0, made % 1_000 < count, !share.hasRoom(for: 0) {
+        throw HotlineServerShareFailure.noRoom
+      }
+    }
     try await self.write(Self.folderAction(.nextFile), for: job, over: socket)
     for _ in 0..<upload.count {
-      let length = Int(try await self.read(2, for: job, over: socket).read(UInt16.self, at: 0) ?? 0)
+      let length = Int(try await self.read(2, for: job, over: socket, within: job.timeout).read(UInt16.self, at: 0) ?? 0)
       guard length >= 4, length <= 16 * 1_024 else {
         throw HotlineServerTransferFailure.malformed
       }
-      guard let (isFolder, names) = Self.folderItem(try await self.read(length, for: job, over: socket), encoding: asker.encoding) else {
+      guard let (isFolder, names) = Self.folderItem(try await self.read(length, for: job, over: socket, within: job.timeout), encoding: asker.encoding) else {
         throw HotlineServerTransferFailure.malformed
       }
       if isFolder {
-        _ = try await HotlineServerWork.run {
-          try HotlineServerShare.makeFolders(names, in: target.folder)
-        }
+        try madeMore(try await HotlineServerWork.run {
+          try share.makeFolders(names, in: target.folder, as: asker).made
+        })
         try await self.write(Self.folderAction(.nextFile), for: job, over: socket)
         continue
       }
       let diskName = names[names.count - 1]
       let parents = Array(names.dropLast())
-      let (folder, arrival) = try await HotlineServerWork.run {
-        let folder = try HotlineServerShare.makeFolders(parents, in: target.folder)
-        return (folder, HotlineServerShare.arrival(of: diskName, in: folder))
+      let (folder, madeNow, arrival) = try await HotlineServerWork.run {
+        let (folder, made) = try share.makeFolders(parents, in: target.folder, as: asker)
+        return (folder, made, share.arrival(of: diskName, in: folder, as: asker))
       }
+      try madeMore(madeNow)
       var resume: HotlineFileResumeData?
       switch arrival {
       case .there:
@@ -259,14 +276,14 @@ extension HotlineServer {
       case .new:
         try await self.write(Self.folderAction(.sendFile), for: job, over: socket)
       }
-      let size = try await self.read(4, for: job, over: socket).read(UInt32.self, at: 0) ?? 0
+      let size = try await self.read(4, for: job, over: socket, within: job.timeout).read(UInt32.self, at: 0) ?? 0
       guard share.hasRoom(for: Int64(size)) else {
         throw HotlineServerShareFailure.noRoom
       }
       let shownPath = target.shownPath + "/" + HotlineServerShare.shownPath(names)
       let toldResume = resume
       let receiving = try await HotlineServerWork.run {
-        try HotlineServerShare.receiving(diskName, in: folder, shownPath: shownPath, resume: toldResume)
+        try share.receiving(diskName, in: folder, shownPath: shownPath, resume: toldResume, as: asker)
       }
       bytes += try await self.takeFlattened(into: receiving, size: size, share: share, for: job, over: socket)
       self.statistics.count(\.uploads)
@@ -282,7 +299,7 @@ extension HotlineServer {
 
   /// Reads what the client wants next, in a folder download.
   private nonisolated func readAction(for job: Job, over socket: NetSocket) async throws -> HotlineFolderAction {
-    guard let raw = try await self.read(2, for: job, over: socket).read(UInt16.self, at: 0),
+    guard let raw = try await self.read(2, for: job, over: socket, within: job.timeout).read(UInt16.self, at: 0),
           let action = HotlineFolderAction(rawValue: raw) else {
       throw HotlineServerTransferFailure.malformed
     }

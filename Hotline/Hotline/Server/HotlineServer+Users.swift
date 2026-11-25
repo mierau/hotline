@@ -198,6 +198,16 @@ extension HotlineServer {
     }
 
     let banning = request.getField(type: .options)?.getInteger().flatMap { HotlineUserDisconnectOptions(rawValue: UInt16(truncatingIfNeeded: $0)) }
+    // A ban shuts out everyone where they are, which can't include anyone who can't be
+    // disconnected.
+    let group = HotlineServerGate.group(of: target.connection.address)
+    if banning != nil, !target.connection.isLoopback, self.sessions.values.contains(where: { other in
+      other.connection.id != target.connection.id && other.access.contains(.cantBeDisconnected)
+        && HotlineServerGate.group(of: other.connection.address) == group
+    }) {
+      self.replyError(to: request, in: id, "Someone else where \(target.name) is can't be disconnected, so \(target.name) can't be banned.")
+      return
+    }
     self.reply(to: request, in: id)
     if banning != nil, target.connection.isLoopback {
       self.tell(id, "\(target.name) is connected from the server's own Mac, which can't be banned, so they were only disconnected.")

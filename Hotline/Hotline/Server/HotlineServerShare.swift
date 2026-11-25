@@ -19,6 +19,10 @@ public final class HotlineServerShare: Sendable {
   let freeSpace: @Sendable () -> Int64?
   /// Moves something to the Trash, which tests do somewhere of their own.
   let moveToTrash: @Sendable (URL) throws -> Void
+  /// Held while names change: renaming, moving, deleting, making folders, and uploads starting and
+  /// finishing. Each looks at what's there and acts on it under it, so no one else's change can
+  /// come in between, and swap what was checked for something else.
+  private let changing = NSLock()
 
   /// The most items a listing holds, so its reply stays a size clients take.
   static let maxListed = 10_000
@@ -104,12 +108,15 @@ public final class HotlineServerShare: Sendable {
     public var encoding: HotlineTextEncoding
     /// Whether how they write is sure, rather than guessed from their client.
     public var isSure: Bool
+    /// Who they are, as uploads they start are marked with: their account, or where they're from.
+    public var person: String
 
-    public init(access: HotlineUserAccessOptions, changesAllowed: Bool, encoding: HotlineTextEncoding = .utf8, isSure: Bool = false) {
+    public init(access: HotlineUserAccessOptions, changesAllowed: Bool, encoding: HotlineTextEncoding = .utf8, isSure: Bool = false, person: String = "") {
       self.access = access
       self.changesAllowed = changesAllowed
       self.encoding = encoding
       self.isSure = isSure
+      self.person = person
     }
 
     var seesDropBoxes: Bool {
@@ -180,9 +187,17 @@ public final class HotlineServerShare: Sendable {
       if let final = Self.uploadName(ofPartial: name) {
         if let opened = self.open(name, in: place.folder.fd), opened.kind == .file,
            var item = self.item(opened.file, kind: .file, named: final) {
-          // One no one's picked up in a week isn't going to be.
+          // One no one's picked up in a week isn't going to be, unless it's being written now.
           if item.modified < staleBefore {
-            unlinkat(place.folder.fd, name, 0)
+            self.changing.withLock {
+              if flock(opened.file.fd, LOCK_EX | LOCK_NB) == 0 {
+                unlinkat(place.folder.fd, name, 0)
+              }
+            }
+            continue
+          }
+          // In a drop box, only whoever started it sees it, to pick it up again.
+          if onlyPartial, Self.uploader(of: opened.file.fd) != asker.person {
             continue
           }
           item.isPartial = true
@@ -199,7 +214,7 @@ public final class HotlineServerShare: Sendable {
             var item = self.item(opened.file, kind: opened.kind, named: name) else {
         continue
       }
-      Self.hideCount(of: &item, named: name, from: asker)
+      Self.hideInside(of: &item, named: name, from: asker)
       items.append(item)
     }
     // An upload that hasn't finished is listed only while nothing else has its name.
@@ -213,15 +228,16 @@ public final class HotlineServerShare: Sendable {
   public func info(of name: [UInt8], in path: Path, as asker: Asker) throws -> (item: Item, comment: String) {
     let found = try self.find(name, in: path, as: asker, partialToo: true)
     var item = found.item
-    Self.hideCount(of: &item, named: found.diskName, from: asker)
+    Self.hideInside(of: &item, named: found.diskName, from: asker)
     return (item, Self.comment(of: found.file.fd))
   }
 
-  /// A drop box shows as empty to someone who can't see into it, as how much is in it is part of
-  /// what's in it.
-  static func hideCount(of item: inout Item, named name: String, from asker: Asker) {
+  /// A drop box shows as empty, and unchanged since it was made, to someone who can't see into it,
+  /// as how much is in it, and when that last changed, is part of what's in it.
+  static func hideInside(of item: inout Item, named name: String, from asker: Asker) {
     if item.isFolder, !asker.seesDropBoxes, Self.isDropBox(name) {
       item.itemCount = 0
+      item.modified = item.created
     }
   }
 
@@ -238,6 +254,12 @@ public final class HotlineServerShare: Sendable {
   /// Renames `name` in the folder at `path` to `newName`, sets its Finder comment to `comment`,
   /// or both, checking that each is allowed before doing either. An empty comment clears it.
   public func change(_ name: [UInt8], in path: Path, newName: String?, comment: String?, as asker: Asker) throws -> Changed {
+    try self.changing.withLock {
+      try self.changeNow(name, in: path, newName: newName, comment: comment, as: asker)
+    }
+  }
+
+  private func changeNow(_ name: [UInt8], in path: Path, newName: String?, comment: String?, as asker: Asker) throws -> Changed {
     let found = try self.find(name, in: path, as: asker, partialToo: false)
     let isFolder = found.item.isFolder
     guard asker.changesAllowed else {
@@ -277,6 +299,12 @@ public final class HotlineServerShare: Sendable {
   /// Moves `name` from the folder at `path` to the Trash, as classic servers did, so nothing's
   /// ever erased by someone connected.
   public func trash(_ name: [UInt8], in path: Path, as asker: Asker) throws -> Changed {
+    try self.changing.withLock {
+      try self.trashNow(name, in: path, as: asker)
+    }
+  }
+
+  private func trashNow(_ name: [UInt8], in path: Path, as asker: Asker) throws -> Changed {
     let found = try self.find(name, in: path, as: asker, partialToo: true)
     let isFolder = found.item.isFolder
     guard asker.changesAllowed else {
@@ -284,6 +312,10 @@ public final class HotlineServerShare: Sendable {
     }
     guard asker.access.contains(isFolder ? .canDeleteFolders : .canDeleteFiles) else {
       throw HotlineServerShareFailure.notAllowed(isFolder ? .deleteFolders : .deleteFiles)
+    }
+    // A drop box with everyone's in it, which someone who can't see in can't take away.
+    if isFolder, Self.isDropBox(found.diskName), !asker.seesDropBoxes {
+      throw HotlineServerShareFailure.dropBox
     }
     guard let folder = Self.path(of: found.folder.fd) else {
       throw HotlineServerShareFailure.notFound
@@ -298,6 +330,12 @@ public final class HotlineServerShare: Sendable {
 
   /// Makes a folder named `name` in the folder at `path`.
   public func makeFolder(named name: String, in path: Path, as asker: Asker) throws -> Changed {
+    try self.changing.withLock {
+      try self.makeFolderNow(named: name, in: path, as: asker)
+    }
+  }
+
+  private func makeFolderNow(named name: String, in path: Path, as asker: Asker) throws -> Changed {
     let place = try self.place(path, as: asker)
     if place.isDropBox || place.isInsideDropBox, !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
@@ -321,12 +359,22 @@ public final class HotlineServerShare: Sendable {
   /// Moves `name` from the folder at `path` into the folder at `destination`, keeping its name,
   /// and never over something already there.
   public func move(_ name: [UInt8], in path: Path, to destination: Path, as asker: Asker) throws -> Changed {
+    try self.changing.withLock {
+      try self.moveNow(name, in: path, to: destination, as: asker)
+    }
+  }
+
+  private func moveNow(_ name: [UInt8], in path: Path, to destination: Path, as asker: Asker) throws -> Changed {
     let found = try self.find(name, in: path, as: asker, partialToo: false)
     let target = try self.place(destination, as: asker)
     if target.isDropBox || target.isInsideDropBox, !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
     }
     let isFolder = found.item.isFolder
+    // A drop box with everyone's in it, which someone who can't see in can't take elsewhere.
+    if isFolder, Self.isDropBox(found.diskName), !asker.seesDropBoxes {
+      throw HotlineServerShareFailure.dropBox
+    }
     guard asker.changesAllowed else {
       throw HotlineServerShareFailure.changesOff
     }
@@ -373,16 +421,18 @@ public final class HotlineServerShare: Sendable {
     let folder: Open
     let diskName: String
     let shownPath: String
-    /// What tells where it goes apart from anywhere else, so two uploads never go to one place.
+    /// What tells where it goes apart from anywhere else, so two uploads never go to one place: as
+    /// the disk tells names apart, in any case, however their accents are typed.
     let key: String
     let resume: HotlineFileResumeData?
+    let isIntoDropBox: Bool
   }
 
   /// Where an upload of `name` into the folder at `path` goes, if it's allowed there: changes
   /// allowed, an account that can upload, and, unless it can upload anywhere, a folder for
   /// uploads, as classic servers have it, which the shared folder itself never is. Into a drop
   /// box is fine, but not anywhere inside one, for someone who can't see into them. Nothing's
-  /// ever replaced. One picked up again, `resuming`, has to have some of it there already.
+  /// ever replaced. One picked up again, `resuming`, has to be theirs, with some of it there.
   func incoming(named name: String, in path: Path, resuming: Bool, folder: Bool = false, merging: Bool = false, as asker: Asker) throws -> Incoming {
     let place = try self.place(path, as: asker)
     if place.isInsideDropBox, !asker.seesDropBoxes {
@@ -391,7 +441,9 @@ public final class HotlineServerShare: Sendable {
     guard asker.changesAllowed else {
       throw HotlineServerShareFailure.changesOff
     }
-    guard asker.access.contains(folder ? .canUploadFolders : .canUploadFiles) else {
+    // A folder's files go with it, so it takes both.
+    let needed: HotlineUserAccessOptions = folder ? [.canUploadFolders, .canUploadFiles] : .canUploadFiles
+    guard asker.access.isSuperset(of: needed) else {
       throw HotlineServerShareFailure.notAllowed(folder ? .uploadFolders : .uploadFiles)
     }
     if !asker.access.contains(.canUploadAnywhere), !(place.names.last.map(Self.takesUploads) ?? false) {
@@ -402,30 +454,43 @@ public final class HotlineServerShare: Sendable {
     }
     var info = stat()
     if fstatat(place.folder.fd, diskName, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-      // Only a folder's added to, and only when that's asked, as classic servers have it.
-      guard folder, merging, info.st_mode & S_IFMT == S_IFDIR else {
+      // In a drop box they can't see into, all anyone's told is that the name's taken.
+      if place.isDropBox, !asker.seesDropBoxes {
         throw HotlineServerShareFailure.exists
       }
-      // Adding to one would tell what's in it, which a drop box doesn't, to someone who can't see in.
-      if !asker.seesDropBoxes, place.isDropBox || Self.isDropBox(diskName) {
+      // Only a folder's added to, and only when that's asked, as classic servers have it, and
+      // never one Finder hides.
+      guard folder, merging, info.st_mode & S_IFMT == S_IFDIR, !Self.isHidden(diskName, in: place.folder.fd) else {
+        throw HotlineServerShareFailure.exists
+      }
+      // Adding to a drop box would tell what's in it.
+      if !asker.seesDropBoxes, Self.isDropBox(diskName) {
         throw HotlineServerShareFailure.dropBox
       }
     }
     guard let folderPath = Self.path(of: place.folder.fd) else {
       throw HotlineServerShareFailure.notFound
     }
+    // Someone else's upload of it that hasn't finished is theirs to pick up again.
+    if !resuming, !folder, let old = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false), !Self.isTheirs(old, asker) {
+      throw HotlineServerShareFailure.exists
+    }
     var resume: HotlineFileResumeData?
     if resuming {
-      guard let partial = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false) else {
+      guard let partial = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false), Self.isTheirs(partial, asker) else {
         throw HotlineServerShareFailure.notFound
       }
-      let sizes = HotlineServerFlattened.sizes(of: partial.fd)
-      resume = HotlineFileResumeData(dataOffset: UInt32(clamping: sizes.data), resourceOffset: UInt32(clamping: sizes.resource))
+      resume = Self.resumeData(of: partial)
     }
     return Incoming(
       folder: place.folder, diskName: diskName, shownPath: Self.shownPath(place.names + [diskName]),
-      key: folderPath + "/" + diskName, resume: resume
+      key: Self.uploadKey(folderPath + "/" + diskName), resume: resume, isIntoDropBox: place.isDropBox
     )
+  }
+
+  /// A place an upload goes, as the disk tells names apart: in any case, however accents are typed.
+  static func uploadKey(_ path: String) -> String {
+    path.decomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil)
   }
 
   /// The file an upload's written to, hidden beside where it goes until it's all in, open, with
@@ -441,37 +506,57 @@ public final class HotlineServerShare: Sendable {
   }
 
   /// Opens the file an upload's written to, once it's checked again that the upload's allowed.
-  /// A new one starts from nothing, letting go of any upload of the same file that didn't finish.
-  /// One picked up again, from `resume`, has to have just what it was said to.
+  /// A new one starts from nothing, letting go of any of theirs that didn't finish, but not of one
+  /// someone else started, or one that's being written. One picked up again, from `resume`, has to
+  /// have just what it was said to.
   func receiving(named name: String, in path: Path, resume: HotlineFileResumeData?, as asker: Asker) throws -> Receiving {
-    let incoming = try self.incoming(named: name, in: path, resuming: resume != nil, as: asker)
-    if resume == nil {
+    try self.changing.withLock {
+      let incoming = try self.incoming(named: name, in: path, resuming: resume != nil, as: asker)
       let partialName = Self.partialName(for: incoming.diskName)
-      if Self.openPartial(partialName, in: incoming.folder.fd, writing: false) != nil {
+      if resume == nil, let old = Self.openPartial(partialName, in: incoming.folder.fd, writing: false) {
+        guard Self.isTheirs(old, asker) else {
+          throw HotlineServerShareFailure.exists
+        }
+        guard flock(old.fd, LOCK_EX | LOCK_NB) == 0 else {
+          throw HotlineServerShareFailure.busy
+        }
         unlinkat(incoming.folder.fd, partialName, 0)
       }
+      return try self.openReceiving(incoming.diskName, in: incoming.folder, shownPath: incoming.shownPath, resume: resume, as: asker)
     }
-    return try Self.receiving(incoming.diskName, in: incoming.folder, shownPath: incoming.shownPath, resume: resume)
   }
 
-  /// Opens the file an upload of `diskName` into `folder` is written to: a new one, or, to pick one
-  /// up again, the one there, if it has just what `resume` says.
-  static func receiving(_ diskName: String, in folder: Open, shownPath: String, resume: HotlineFileResumeData?) throws -> Receiving {
+  /// The same, for a file in a folder being uploaded, into `folder`, which the upload has made, or
+  /// found, as it goes.
+  func receiving(_ diskName: String, in folder: Open, shownPath: String, resume: HotlineFileResumeData?, as asker: Asker) throws -> Receiving {
+    try self.changing.withLock {
+      try self.openReceiving(diskName, in: folder, shownPath: shownPath, resume: resume, as: asker)
+    }
+  }
+
+  /// Opens the file an upload of `diskName` into `folder` is written to, locked while it's
+  /// written, so no other upload writes it at once: a new one, marked as theirs, or, to pick one
+  /// up again, theirs, if it has just what `resume` says.
+  private func openReceiving(_ diskName: String, in folder: Open, shownPath: String, resume: HotlineFileResumeData?, as asker: Asker) throws -> Receiving {
     let partialName = Self.partialName(for: diskName)
     let file: Open
     if let resume {
-      guard let partial = Self.openPartial(partialName, in: folder.fd, writing: true) else {
-        throw HotlineServerShareFailure.notFound
+      let fd = openat(folder.fd, partialName, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_EXLOCK)
+      guard fd >= 0 else {
+        throw errno == EWOULDBLOCK ? HotlineServerShareFailure.busy : HotlineServerShareFailure.notFound
       }
-      let sizes = HotlineServerFlattened.sizes(of: partial.fd)
-      guard sizes.data == UInt64(resume.dataOffset), sizes.resource == UInt64(resume.resourceOffset) else {
+      let partial = Open(fd)
+      var info = stat()
+      guard let partial, fstat(partial.fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+            Self.isTheirs(partial, asker), Self.resumeData(of: partial) == resume else {
         throw HotlineServerShareFailure.notFound
       }
       file = partial
     } else {
-      guard let created = Open(openat(folder.fd, partialName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)) else {
+      guard let created = Open(openat(folder.fd, partialName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_EXLOCK, 0o600)) else {
         throw Self.failure(errno)
       }
+      Self.setUploader(asker.person, on: created.fd)
       file = created
     }
     return Receiving(
@@ -481,11 +566,22 @@ public final class HotlineServerShare: Sendable {
   }
 
   /// Puts an upload that's all in where it goes, with what its info fork says about it, unless
-  /// something's taken its name meanwhile, which is never replaced.
+  /// something's taken its name meanwhile, which is never replaced. It has to be the very file
+  /// that was written, still by the name it was written by.
   func finish(_ receiving: Receiving, info: HotlineFileInfoFork?) throws {
-    HotlineServerFlattened.finish(receiving.file.fd, info: info)
-    guard renameatx_np(receiving.folder.fd, receiving.partialName, receiving.folder.fd, receiving.diskName, UInt32(RENAME_EXCL)) == 0 else {
-      throw Self.failure(errno)
+    try self.changing.withLock {
+      var named = stat()
+      var written = stat()
+      guard fstatat(receiving.folder.fd, receiving.partialName, &named, AT_SYMLINK_NOFOLLOW) == 0, fstat(receiving.file.fd, &written) == 0,
+            named.st_dev == written.st_dev, named.st_ino == written.st_ino else {
+        throw HotlineServerShareFailure.notFound
+      }
+      HotlineServerFlattened.finish(receiving.file.fd, info: info)
+      guard renameatx_np(receiving.folder.fd, receiving.partialName, receiving.folder.fd, receiving.diskName, UInt32(RENAME_EXCL)) == 0 else {
+        throw Self.failure(errno)
+      }
+      // Who started it is only for picking it up again.
+      fremovexattr(receiving.file.fd, Self.uploaderName, 0)
     }
   }
 
@@ -502,15 +598,46 @@ public final class HotlineServerShare: Sendable {
   static let minimumFree: Int64 = 1024 * 1024 * 1024
   /// How long an upload that didn't finish is kept to be picked up again.
   static let partialKeptFor: TimeInterval = 7 * 86_400
+  /// The extended attribute an upload that hasn't finished is marked with, saying who started it.
+  static let uploaderName = "co.goodmake.hotline.uploader"
+
+  /// Who started the upload that hasn't finished open as `fd`, or nil for one no one's marked.
+  static func uploader(of fd: Int32) -> String? {
+    var bytes = [UInt8](repeating: 0, count: 1_024)
+    let size = fgetxattr(fd, Self.uploaderName, &bytes, bytes.count, 0, 0)
+    guard size >= 0 else {
+      return nil
+    }
+    return String(decoding: bytes.prefix(size), as: UTF8.self)
+  }
+
+  static func setUploader(_ person: String, on fd: Int32) {
+    let bytes = Array(person.utf8.prefix(1_024))
+    _ = bytes.withUnsafeBytes { fsetxattr(fd, Self.uploaderName, $0.baseAddress, bytes.count, 0, 0) }
+  }
+
+  /// Whether an upload that hasn't finished is `asker`'s to pick up again, or start over: theirs,
+  /// or one no one's marked, as a classic server's would be.
+  static func isTheirs(_ partial: Open, _ asker: Asker) -> Bool {
+    Self.uploader(of: partial.fd).map { $0 == asker.person } ?? true
+  }
+
+  /// How much of each fork an upload that hasn't finished has.
+  static func resumeData(of partial: Open) -> HotlineFileResumeData {
+    let sizes = HotlineServerFlattened.sizes(of: partial.fd)
+    return HotlineFileResumeData(dataOffset: UInt32(clamping: sizes.data), resourceOffset: UInt32(clamping: sizes.resource))
+  }
 
   // MARK: - Folder Transfers
 
   /// The most a folder transfer can have in it, so neither end takes on more than it can.
   static let maxFolderItems = 10_000
 
-  /// Something in a folder being downloaded: its names on disk, from that folder down.
+  /// Something in a folder being downloaded: its name on disk, and the folder it's in.
   struct FolderItem: Sendable {
-    let names: [String]
+    /// Where the folder it's in is in the list, or -1 for the one being downloaded.
+    let parent: Int32
+    let name: String
     let isFolder: Bool
   }
 
@@ -522,19 +649,31 @@ public final class HotlineServerShare: Sendable {
     let size: UInt64
   }
 
+  /// The names from the folder being downloaded down to the item at `index`.
+  static func names(of index: Int, in items: [FolderItem]) -> [String] {
+    var names: [String] = []
+    var current = index
+    while current >= 0, current < items.count, names.count <= Path.maxDepth {
+      names.append(items[current].name)
+      current = Int(items[current].parent)
+    }
+    return names.reversed()
+  }
+
   /// The folder `name` in the folder at `path`, and what's in it, for someone whose account lets
   /// them download folders. Throws `tooBig` for one with more in it than a transfer can have.
   func outgoingFolder(_ name: [UInt8], in path: Path, as asker: Asker) throws -> OutgoingFolder {
     let folder = try self.outgoingFolderItself(name, in: path, as: asker)
     var items: [FolderItem] = []
     var size: UInt64 = 0
-    try self.walk(folder.file, from: [], as: asker, into: &items, size: &size)
+    try self.walk(folder.file, parent: -1, depth: 0, pathBytes: 0, as: asker, into: &items, size: &size)
     return OutgoingFolder(shownPath: folder.shownPath, items: items, size: size)
   }
 
-  /// The folder a folder download's from, open, and where it is, once it's checked it can be.
+  /// The folder a folder download's from, open, and where it is, once it's checked it can be. Its
+  /// files go with it, so it takes downloading both.
   func outgoingFolderItself(_ name: [UInt8], in path: Path, as asker: Asker) throws -> (file: Open, shownPath: String) {
-    guard asker.access.contains(.canDownloadFolders) else {
+    guard asker.access.isSuperset(of: [.canDownloadFolders, .canDownloadFiles]) else {
       throw HotlineServerShareFailure.notAllowed(.downloadFolders)
     }
     let found = try self.find(name, in: path, as: asker, partialToo: false)
@@ -550,33 +689,39 @@ public final class HotlineServerShare: Sendable {
 
   /// What's in `folder`, and in each folder in it, sorted as Finder sorts, as it's listed. Links to
   /// folders aren't followed, so nothing's sent twice, or forever, and drop boxes aren't gone into
-  /// by someone who can't see into them.
-  private func walk(_ folder: Open, from names: [String], as asker: Asker, into items: inout [FolderItem], size: inout UInt64) throws {
-    let entries = self.names(in: folder.fd).filter(Self.isShown).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    for name in entries {
+  /// by someone who can't see into them. `pathBytes` is how much its path takes in a header.
+  private func walk(_ folder: Open, parent: Int32, depth: Int, pathBytes: Int, as asker: Asker, into items: inout [FolderItem], size: inout UInt64) throws {
+    let shown = self.names(in: folder.fd).filter(Self.isShown)
+    // Too much, found out before it's sorted, however much there is.
+    guard items.count + shown.count <= Self.maxFolderItems else {
+      throw HotlineServerShareFailure.tooBig
+    }
+    for name in shown.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
       var info = stat()
       guard fstatat(folder.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, let opened = self.open(name, in: folder.fd),
             !(opened.viaDropBox && !asker.seesDropBoxes),
             let item = self.item(opened.file, kind: opened.kind, named: name) else {
         continue
       }
-      let itemNames = names + [name]
+      // Its part of a header: two reserved bytes, its length, and its name.
+      let nameBytes = 3 + HotlineTextEncoding.macOSRoman.bytes(Self.shownName(name), limit: 255).count
+      let header = UInt64(6 + pathBytes + nameBytes)
       switch opened.kind {
       case .folder:
-        guard info.st_mode & S_IFMT != S_IFLNK, itemNames.count < Path.maxDepth, asker.seesDropBoxes || !Self.isDropBox(name) else {
+        guard info.st_mode & S_IFMT != S_IFLNK, depth + 1 < Path.maxDepth, asker.seesDropBoxes || !Self.isDropBox(name) else {
           continue
         }
-        size += UInt64(Self.folderItemHeader(itemNames, isFolder: true).count)
+        size += header
       case .file:
         let plan = HotlineServerFlattened.Plan(item: item, comment: Self.comment(of: opened.file.fd), resume: nil)
-        size += UInt64(Self.folderItemHeader(itemNames, isFolder: false).count) + 4 + UInt64(plan.size)
+        size += header + 4 + UInt64(plan.size)
       }
-      items.append(FolderItem(names: itemNames, isFolder: opened.kind == .folder))
+      items.append(FolderItem(parent: parent, name: name, isFolder: opened.kind == .folder))
       guard items.count <= Self.maxFolderItems, size <= UInt64(UInt32.max) else {
         throw HotlineServerShareFailure.tooBig
       }
       if opened.kind == .folder {
-        try self.walk(opened.file, from: itemNames, as: asker, into: &items, size: &size)
+        try self.walk(opened.file, parent: Int32(items.count - 1), depth: depth + 1, pathBytes: pathBytes + nameBytes, as: asker, into: &items, size: &size)
       }
     }
   }
@@ -596,7 +741,7 @@ public final class HotlineServerShare: Sendable {
         }
         return (opened.file, item, Self.comment(of: opened.file.fd))
       }
-      guard opened.kind == .folder else {
+      guard opened.kind == .folder, !Self.isHidden(opened.file) else {
         return nil
       }
       current = opened.file
@@ -623,44 +768,81 @@ public final class HotlineServerShare: Sendable {
   /// Opens the folder a folder upload goes into, once it's checked again that the upload's
   /// allowed, making it if it isn't there yet.
   func receivingFolder(named name: String, in path: Path, merging: Bool, as asker: Asker) throws -> (folder: Open, shownPath: String) {
-    let incoming = try self.incoming(named: name, in: path, resuming: false, folder: true, merging: merging, as: asker)
-    return (try Self.makeFolders([incoming.diskName], in: incoming.folder), incoming.shownPath)
+    try self.changing.withLock {
+      let incoming = try self.incoming(named: name, in: path, resuming: false, folder: true, merging: merging, as: asker)
+      return (try self.makeFoldersNow([incoming.diskName], in: incoming.folder, as: asker).folder, incoming.shownPath)
+    }
   }
 
   /// Makes the folders `names`, from `folder` down, adding to any there already, but never going
-  /// through a link, or anything that isn't a folder, and gives back the last, open.
-  static func makeFolders(_ names: [String], in folder: Open) throws -> Open {
+  /// through a link, anything that isn't a folder, or into a folder that was there that Finder
+  /// hides, or that's a drop box, for someone who can't see into drop boxes. Gives back the last,
+  /// open, and how many it made.
+  func makeFolders(_ names: [String], in folder: Open, as asker: Asker) throws -> (folder: Open, made: Int) {
+    try self.changing.withLock {
+      try self.makeFoldersNow(names, in: folder, as: asker)
+    }
+  }
+
+  private func makeFoldersNow(_ names: [String], in folder: Open, as asker: Asker) throws -> (folder: Open, made: Int) {
     var current = folder
+    var made = 0
     for name in names {
-      if mkdirat(current.fd, name, 0o755) != 0, errno != EEXIST {
+      let isNew = mkdirat(current.fd, name, 0o755) == 0
+      if !isNew, errno != EEXIST {
         throw Self.failure(errno)
       }
       guard let next = Open(openat(current.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) else {
         throw HotlineServerShareFailure.exists
       }
+      if isNew {
+        made += 1
+      } else {
+        if Self.isHidden(next) {
+          throw HotlineServerShareFailure.notFound
+        }
+        if !asker.seesDropBoxes, Self.isDropBox(name) {
+          throw HotlineServerShareFailure.dropBox
+        }
+      }
       current = next
     }
-    return current
+    return (current, made)
   }
 
   /// What a folder upload does about a file in it: passes it by, as it's there already, picks up
-  /// the part of it that's there from an upload that didn't finish, or takes all of it.
+  /// the part of it that's there from an upload of theirs that didn't finish, or takes all of it.
   enum Arrival: Sendable, Equatable {
     case there
     case partly(HotlineFileResumeData)
     case new
   }
 
-  static func arrival(of diskName: String, in folder: Open) -> Arrival {
-    var info = stat()
-    if fstatat(folder.fd, diskName, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-      return .there
+  /// What a folder upload does about `diskName` in `folder`. Someone else's upload that hasn't
+  /// finished, or one being written, is passed by, as one that's there.
+  func arrival(of diskName: String, in folder: Open, as asker: Asker) -> Arrival {
+    self.changing.withLock {
+      var info = stat()
+      if fstatat(folder.fd, diskName, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+        return .there
+      }
+      guard let partial = Self.openPartial(Self.partialName(for: diskName), in: folder.fd, writing: false) else {
+        return .new
+      }
+      guard Self.isTheirs(partial, asker), flock(partial.fd, LOCK_EX | LOCK_NB) == 0 else {
+        return .there
+      }
+      flock(partial.fd, LOCK_UN)
+      return .partly(Self.resumeData(of: partial))
     }
-    if let partial = Self.openPartial(Self.partialName(for: diskName), in: folder.fd, writing: false) {
-      let sizes = HotlineServerFlattened.sizes(of: partial.fd)
-      return .partly(HotlineFileResumeData(dataOffset: UInt32(clamping: sizes.data), resourceOffset: UInt32(clamping: sizes.resource)))
+  }
+
+  /// Whether `name` in `dir` is something Finder hides.
+  static func isHidden(_ name: String, in dir: Int32) -> Bool {
+    guard let opened = Open(openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) else {
+      return false
     }
-    return .new
+    return Self.isHidden(opened)
   }
 
   /// An upload that hasn't finished, `name` in the folder `dir`, open, if it's a plain file, and
@@ -709,11 +891,16 @@ public final class HotlineServerShare: Sendable {
     var insideDropBox = false
     var linkedIntoDropBox = false
     for part in path.components {
-      if let last = names.last, Self.isDropBox(last) {
+      // Past a drop box, someone who can't see in is stopped before anything further is looked
+      // for, so what's in it doesn't show by what can be found.
+      if names.last.map(Self.isDropBox) == true || linkedIntoDropBox {
         insideDropBox = true
+        if !asker.seesDropBoxes {
+          throw HotlineServerShareFailure.dropBox
+        }
       }
       guard let name = self.match(part, in: current.fd, encoding: asker.encoding, partial: false),
-            let opened = self.open(name, in: current.fd), opened.kind == .folder else {
+            let opened = self.open(name, in: current.fd), opened.kind == .folder, !Self.isHidden(opened.file) else {
         throw HotlineServerShareFailure.notFound
       }
       // A link that leads into a drop box counts as going through one.
@@ -788,17 +975,15 @@ public final class HotlineServerShare: Sendable {
   /// The names in a folder as they are on disk, as many as `maxRead`, leaving out any that aren't
   /// UTF-8, which can't be told apart.
   func names(in dir: Int32) -> [String] {
-    let copy = dup(dir)
-    guard copy >= 0 else {
+    let own = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard own >= 0 else {
       return []
     }
-    guard let stream = fdopendir(copy) else {
-      close(copy)
+    guard let stream = fdopendir(own) else {
+      close(own)
       return []
     }
     defer { closedir(stream) }
-    // A copy shares where reading's got to, so it starts from the top.
-    rewinddir(stream)
     var names: [String] = []
     while names.count < Self.maxRead, let entry = readdir(stream) {
       let length = Int(entry.pointee.d_namlen)
@@ -903,8 +1088,8 @@ public final class HotlineServerShare: Sendable {
     var finder = [UInt8](repeating: 0, count: 32)
     let finderSize = fgetxattr(opened.fd, "com.apple.FinderInfo", &finder, 32, 0, 0)
     let flags = finderSize >= 10 ? UInt16(finder[8]) << 8 | UInt16(finder[9]) : 0
-    // Hidden by Finder.
-    if flags & 0x4000 != 0 {
+    // Hidden by Finder, either way it hides things.
+    if flags & 0x4000 != 0 || info.st_flags & UInt32(UF_HIDDEN) != 0 {
       return nil
     }
     let created = Self.date(info.st_birthtimespec)
@@ -941,6 +1126,17 @@ public final class HotlineServerShare: Sendable {
     }
   }
 
+  /// Whether something open is hidden by Finder: with its own flag, or its file system's.
+  static func isHidden(_ opened: Open) -> Bool {
+    var info = stat()
+    if fstat(opened.fd, &info) == 0, info.st_flags & UInt32(UF_HIDDEN) != 0 {
+      return true
+    }
+    var finder = [UInt8](repeating: 0, count: 32)
+    let size = fgetxattr(opened.fd, "com.apple.FinderInfo", &finder, 32, 0, 0)
+    return size >= 10 && (UInt16(finder[8]) << 8 | UInt16(finder[9])) & 0x4000 != 0
+  }
+
   // MARK: - Names
 
   /// The extended attribute macOS keeps a resource fork in.
@@ -972,11 +1168,27 @@ public final class HotlineServerShare: Sendable {
   /// A "/" is kept as ":", as Finder does.
   public static func diskName(for name: String) -> String? {
     guard !name.isEmpty, name != ".", name != "..", !name.hasPrefix("."),
-          !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || $0 == ":" }),
+          !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || $0 == ":" || Self.turnsTextAround($0) }),
           name.utf8.count <= 255 else {
       return nil
     }
+    // Nothing that reads as a path, as some clients join names with "/".
+    let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+    if parts.count > 1, parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) {
+      return nil
+    }
     return name.replacingOccurrences(of: "/", with: ":")
+  }
+
+  /// Characters that change which way text runs, which can make a name read as something else,
+  /// as "gpj.exe" shown as "exe.jpg".
+  static func turnsTextAround(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x200E, 0x200F, 0x061C, 0x202A...0x202E, 0x2066...0x2069:
+      true
+    default:
+      false
+    }
   }
 
   /// The hidden name an upload has while it's coming in.
@@ -1163,6 +1375,8 @@ public enum HotlineServerShareFailure: Error, Equatable {
   case noRoom
   /// It has more in it than one transfer can.
   case tooBig
+  /// Another upload's writing it now.
+  case busy
   /// The system's reason.
   case couldNot(String)
 

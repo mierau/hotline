@@ -210,41 +210,66 @@ extension HotlineServer {
       return
     }
 
-    // Who they are, if they can come in. Every login that names an account takes as long to
+    // Who they are, if they can come in. A guest is someone coming in without an account: no login
+    // at all, as classic clients send for one. Anything typed is signing in to an account, checked
+    // against the accounts there are, and the guest account, which only holds what guests can do,
+    // isn't one anyone signs in to by name. Every login that names an account takes as long to
     // check, whether there's an account by that name or not, so how long it takes says nothing.
-    let isGuest = login.isEmpty || login.caseInsensitiveCompare(Self.guestLogin) == .orderedSame
+    // A login with control characters in it names no account, whatever's stored.
+    let isWellFormed = !login.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    // Counted as a failure before the password's checked, so logins at once can't all get in
+    // before any is counted. It's taken back if it's right.
+    let attempt = ContinuousClock.now
+    if !isHostLogin {
+      for (key, _) in HotlineServerGate.counted(address) {
+        self.failedLogins[key, default: []].append(attempt)
+      }
+    }
     var account: HotlineServerAccount?
     var verdict = Verdict.incorrect
     var isHost = false
-    if isGuest {
-      if self.configuration.allowsGuests {
-        account = try? await self.database.account(login: Self.guestLogin)
-        // Guests come in whatever password their client sends, unless the guest account has one,
-        // or can see or change accounts, which would let everyone do that.
-        if let stored = account?.password {
-          verdict = await Self.verify(password, stored)
-        } else if let account, Self.needsPassword(account) {
-          verdict = .incorrect
-        } else {
-          verdict = .correct
-        }
-      }
-    } else if isHostLogin, let expires = self.oneTimeLogins.removeValue(forKey: password), expires > .now {
+    let isGuest = login.isEmpty
+    // Whether guests can come in now, as the server takes them, with a guest account that says
+    // what they can do.
+    var takesGuests = false
+    if isHostLogin, let expires = self.oneTimeLogins.removeValue(forKey: password), expires > .now {
       let saved = try? await self.database.account(login: Self.adminLogin)
       account = HotlineServerAccount(login: Self.adminLogin, name: saved?.name ?? "Administrator", access: .admin)
       verdict = .correct
       isHost = true
-    } else if let found = try? await self.database.account(login: login) {
+    } else if isGuest {
+      // With whatever password their client sends, unless the guest account has one, or can see
+      // or change accounts, which would let everyone do that.
+      if self.configuration.allowsGuests, let guest = try? await self.database.account(login: Self.guestLogin) {
+        account = guest
+        takesGuests = true
+        if Self.needsPassword(guest) && guest.password == nil {
+          verdict = .incorrect
+        } else if let stored = guest.password {
+          verdict = await Self.verify(password, stored)
+        } else {
+          verdict = .correct
+        }
+      }
+    } else if isWellFormed, let found = try? await self.database.account(login: login), found.id != HotlineServerAccount.key(for: Self.guestLogin) {
       account = found
       // One that can see or change accounts never comes in without a password, however it came
       // to have none, as from an import, and is turned away in as long as checking one would take.
       verdict = Self.needsPassword(found) ? await Self.verifyNoAccount(password) : await Self.verify(password, found.password)
     } else {
+      // No account by that login: turned away, as a wrong password is, in as long.
       verdict = await Self.verifyNoAccount(password)
     }
 
     guard self.sessions[id]?.stage == .loggingIn else {
       return
+    }
+    if verdict != .incorrect || isGuest && !takesGuests {
+      for (key, _) in HotlineServerGate.counted(address) {
+        if let index = self.failedLogins[key]?.firstIndex(of: attempt) {
+          self.failedLogins[key]?.remove(at: index)
+        }
+      }
     }
     switch verdict {
     case .correct:
@@ -255,10 +280,7 @@ extension HotlineServer {
       await self.end(id, closeAtOnce: false)
       return
     case .incorrect:
-      for (key, _) in HotlineServerGate.counted(address) {
-        self.failedLogins[key, default: []].append(.now)
-      }
-      if isGuest, !self.configuration.allowsGuests {
+      if isGuest, !takesGuests {
         self.activity.turnedAway(address, because: .noGuests)
       } else {
         // Counted by what they tried, so a run of guesses at one account shows as one.
@@ -267,7 +289,7 @@ extension HotlineServer {
           entry.address = address
         }
       }
-      self.replyError(to: request, in: id, isGuest && !self.configuration.allowsGuests ? "This server doesn't take guests." : "Incorrect login.")
+      self.replyError(to: request, in: id, isGuest && !takesGuests ? "This server doesn't take guests." : "Incorrect login.")
       await self.end(id, closeAtOnce: false)
       return
     }
@@ -280,14 +302,27 @@ extension HotlineServer {
         return
       }
       // Gone, or its password changed since it was checked.
-      if account == nil && !isGuest || account.map({ $0.password != checked.password }) == true {
-        self.replyError(to: request, in: id, "Incorrect login.")
+      if account == nil || account.map({ $0.password != checked.password }) == true {
+        self.replyError(to: request, in: id, isGuest ? "This server doesn't take guests." : "Incorrect login.")
         await self.end(id, closeAtOnce: false)
         return
       }
     }
+    // Banned, or guests turned away, while the password was being checked.
+    if !isHost, self.banList.contains(address) {
+      self.replyError(to: request, in: id, "You're banned from this server.")
+      self.activity.turnedAway(address, because: .banned)
+      await self.end(id, closeAtOnce: false)
+      return
+    }
+    if isGuest, !self.configuration.allowsGuests {
+      self.replyError(to: request, in: id, "This server doesn't take guests.")
+      self.activity.turnedAway(address, because: .noGuests)
+      await self.end(id, closeAtOnce: false)
+      return
+    }
 
-    let access = account?.access ?? (isGuest ? .guest : [])
+    let access = account?.access ?? []
     let given = access.contains(.canUseAnyName) ? self.givenName(request.getField(type: .userName), from: id) : nil
     let fallback = HotlineServerText.name(account?.name ?? "").isEmpty ? "Guest" : HotlineServerText.name(account?.name ?? "")
 
@@ -475,19 +510,21 @@ extension HotlineServer {
     try await self.loadBans()
   }
 
-  /// Makes the accounts every server starts with, the first time: `admin`, whose password no one
-  /// knows until it's set, and `guest`, with what guests can do.
+  /// Makes the accounts every server starts with: the first time, `admin`, whose password no one
+  /// knows until it's set, and, whenever it isn't there, `guest`, which says what guests can do,
+  /// as guests all come in with it.
   public func prepareAccounts() async throws {
-    guard try await self.database.countAccounts() == 0 else {
-      return
+    if try await self.database.countAccounts() == 0 {
+      var random = SystemRandomNumberGenerator()
+      let unknown = Data((0..<24).map { _ in UInt8.random(in: .min ... .max, using: &random) }).base64EncodedString()
+      try await self.database.insert(HotlineServerAccount(
+        login: Self.adminLogin, name: "Administrator", access: .admin,
+        password: HotlineServerPassword(unknown)
+      ))
     }
-    var random = SystemRandomNumberGenerator()
-    let unknown = Data((0..<24).map { _ in UInt8.random(in: .min ... .max, using: &random) }).base64EncodedString()
-    try await self.database.insert(HotlineServerAccount(
-      login: Self.adminLogin, name: "Administrator", access: .admin,
-      password: HotlineServerPassword(unknown)
-    ))
-    try await self.database.insert(HotlineServerAccount(login: Self.guestLogin, name: "Guest", access: .guest))
+    if try await self.database.account(login: Self.guestLogin) == nil {
+      try await self.database.insert(HotlineServerAccount(login: Self.guestLogin, name: "Guest", access: .guest))
+    }
   }
 
   /// Takes up the bans saved, dropping any that have run out.

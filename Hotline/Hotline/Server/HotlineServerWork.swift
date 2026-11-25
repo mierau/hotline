@@ -33,6 +33,14 @@ public enum HotlineServerWork {
     }
   }
 
+  /// Runs work in a shared folder that someone asked for, a few at a time, so however much is
+  /// asked of it, as listings of huge folders, it can't take every thread the server has.
+  public static func inFolder<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await self.folders.run(work)
+  }
+
+  private static let folders = HotlineServerFolderWork()
+
   /// Works out a password's hash, or checks one, two at a time at most, whoever's asking.
   /// Nil when too many are already waiting, as in a flood of logins, which are then turned away
   /// rather than queued without end.
@@ -82,6 +90,25 @@ final class HotlineServerExecutor: TaskExecutor, @unchecked Sendable {
     let executor = self.asUnownedTaskExecutor()
     self.queue.async {
       job.runSynchronously(on: executor)
+    }
+  }
+}
+
+/// Work in a shared folder, a few at a time.
+final class HotlineServerFolderWork: @unchecked Sendable {
+  private let queue = OperationQueue()
+
+  init(atOnce: Int = 4) {
+    self.queue.name = "Hotline Server Folders"
+    self.queue.maxConcurrentOperationCount = atOnce
+    self.queue.qualityOfService = .utility
+  }
+
+  func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+      self.queue.addOperation {
+        continuation.resume(with: Result { try work() })
+      }
     }
   }
 }
