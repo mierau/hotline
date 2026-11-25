@@ -20,6 +20,8 @@ struct MessageBoardEditorView: View {
   @State private var editor = MarkdownEditor()
   @State private var posting: Bool = false
   @State private var failed: Bool = false
+  /// Why the server turned the post away, when it said, to say so.
+  @State private var refusal: String?
   /// What it opened with, like a quote, which isn't something you've written.
   @State private var openedWith = ""
   @State private var confirmingDiscard = false
@@ -89,6 +91,18 @@ struct MessageBoardEditorView: View {
       self.openedWith = self.model.boardDraft
     }
     .discardConfirmation("Discard this post?", isPresented: self.$confirmingDiscard, discard: self.discard)
+    // Why the server turned it away, as it's for them to put right: shorten it, or wait.
+    .alert("Your post wasn’t posted", isPresented: Binding {
+      self.refusal != nil
+    } set: { shown in
+      if !shown {
+        self.refusal = nil
+      }
+    }) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(self.refusal ?? "")
+    }
     .toolbar {
       if self.posting {
         ToolbarItem {
@@ -139,6 +153,15 @@ struct MessageBoardEditorView: View {
     self.dismiss()
   }
 
+  /// Whether a post that the server never answered for is on the board anyway, as some servers
+  /// post without saying so, and posting it again would put it there twice.
+  private func isOnBoard(_ text: String) async -> Bool {
+    guard (try? await self.model.getMessageBoard()) != nil else {
+      return false
+    }
+    return self.model.messageBoard.contains { $0.body == text }
+  }
+
   /// Posts it, and once it's on the board, goes to it there. If it doesn't go through, it's still
   /// here to try again.
   private func post() {
@@ -156,11 +179,21 @@ struct MessageBoardEditorView: View {
         try await self.model.postToMessageBoard(text: text)
       }
       catch {
-        self.posting = false
-        withAnimation(.easeOut(duration: 0.15)) {
-          self.failed = true
+        // A server that never said may have posted it anyway, and then it went.
+        var wentAnyway = false
+        if case HotlineClientError.timeout = error {
+          wentAnyway = await self.isOnBoard(text)
         }
-        return
+        if !wentAnyway {
+          self.posting = false
+          withAnimation(.easeOut(duration: 0.15)) {
+            self.failed = true
+          }
+          if case HotlineClientError.serverError(_, let message?) = error, !message.isEmpty {
+            self.refusal = message
+          }
+          return
+        }
       }
       self.model.boardDraft = ""
       self.posting = false

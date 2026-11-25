@@ -1816,7 +1816,9 @@ public actor HotlineClient {
     // With the line breaks Hotline has, as messages are sent.
     transaction.setFieldString(type: .data, val: text.convertingLineEndings(to: .cr), encoding: .macOSRoman)
 
-    try await self.send(transaction)
+    // Waited for, as a server can turn a post away, as too long, or too soon after the last, and
+    // says why, which would otherwise be lost, along with the post.
+    try await self.sendTransaction(transaction)
   }
 
   // MARK: - Administration
