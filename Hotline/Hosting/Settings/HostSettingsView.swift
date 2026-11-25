@@ -555,8 +555,8 @@ private struct HostProblemRow: View {
   }
 }
 
-/// The link people connect with, and the ways to give it to them: sending it, copying it, and
-/// going in yourself, as the server's admin.
+/// The link people connect with, on the left, which copies it as it's clicked, and on the right,
+/// sharing it, and going in yourself, as the server's admin.
 private struct HostInviteRow: View {
   let host: ServerHost
   let link: String
@@ -564,38 +564,32 @@ private struct HostInviteRow: View {
   @Environment(\.openWindow) private var openWindow
 
   var body: some View {
-    VStack(spacing: 10) {
-      HostLinkButton(link: self.link, others: self.otherLinks)
-      if let note = self.note {
-        Text(note)
-          .font(.callout)
-          .foregroundStyle(.secondary)
-          .multilineTextAlignment(.center)
-      }
+    VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 8) {
+        // Room for all of it first, before the space between.
+        HostLinkButton(link: self.link, others: self.otherLinks)
+          .layoutPriority(1)
+        Spacer(minLength: 8)
         if let url = URL(string: self.link) {
           let name = self.host.configuration.name
           ShareLink(item: url, subject: Text(name), message: Text("Join me on \(name), in Hotline.")) {
-            Text("Invite…")
-              .frame(minWidth: 64)
+            Image(systemName: "square.and.arrow.up")
           }
-          .buttonStyle(.borderedProminent)
-          .help("Send your link with Messages, Mail or AirDrop")
+          .help("Share your link with Messages, Mail or AirDrop")
+          .accessibilityLabel("Share Link")
         }
         Button("Connect") {
-          Task {
-            if let server = await self.host.adminServer() {
-              self.openWindow(id: "server", value: server)
-            }
-          }
+          HostServerRow.connectAsAdmin(self.host, with: self.openWindow)
         }
         .help("Connect to your server as its admin")
       }
       .buttonBorderShape(.capsule)
-      .fixedSize()
+      if let note = self.note {
+        Text(note)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+      }
     }
-    .frame(maxWidth: .infinity)
-    .padding(.vertical, 6)
   }
 
   /// The other links there are, for the link's menu: the one for this network, while the link's
@@ -621,26 +615,28 @@ private struct HostInviteRow: View {
   }
 }
 
-/// The link people connect with, which copies it when it's clicked, as the icon beside it says, and
-/// says so with a checkmark. The other links it has are in its menu.
+/// The link people connect with, shown as its address, without hotlines://, as Safari shows
+/// addresses, which copies the whole link when it's clicked, as the icon beside it says, and says
+/// so with a checkmark. The other links it has are in its menu.
 private struct HostLinkButton: View {
   let link: String
   let others: [(title: String, link: String)]
 
-  @Environment(\.hostDrawsGlass) private var drawsGlass
   /// When it was last copied, which the checkmark is shown for a moment from.
   @State private var copiedAt: Date?
 
   var body: some View {
     Button(action: self.copy) {
-      HStack(spacing: 8) {
-        Text(self.link)
+      HStack(spacing: 6) {
+        Text(self.address)
           .lineLimit(1)
           .truncationMode(.middle)
-        HostCopyIcon(copied: self.copiedAt != nil, resting: .secondary)
+        HostCopyIcon(copied: self.copiedAt != nil, resting: .tertiary)
+          .imageScale(.small)
       }
+      .contentShape(Rectangle())
     }
-    .modifier(HostGlassButtonStyle(prominent: false, glass: self.drawsGlass))
+    .buttonStyle(.plain)
     .help("Copy Link")
     .accessibilityLabel("Copy link, \(self.link)")
     .contextMenu {
@@ -652,6 +648,14 @@ private struct HostLinkButton: View {
       }
     }
     .modifier(HostCopiedMoment(copiedAt: self.$copiedAt))
+  }
+
+  /// The link without its scheme: the address, and port when it's not the usual one.
+  private var address: String {
+    guard let range = self.link.range(of: "://") else {
+      return self.link
+    }
+    return String(self.link[range.upperBound...])
   }
 
   private func copy() {
