@@ -186,9 +186,22 @@ public actor HotlineServer {
     await self.updateTrackers()
   }
 
-  /// Stops everything at once: everyone connected is told why and disconnected, and nothing more
-  /// is taken until it starts again.
-  public func stop(message: String = "The server is shutting down.") async {
+  /// What everyone connected is told as the server stops, unless its host says something else.
+  public static let defaultStopMessage = "The server is shutting down."
+  /// The most of what its host says that's sent, in bytes, as classic clients show no more.
+  static let stopMessageLimit = 255
+  /// How long stopping waits, at most, for everyone to have been sent why.
+  static let goodbyeDeadline: Duration = .seconds(2)
+
+  /// Stops everything at once: everyone connected is told why, as its host says, or with
+  /// `defaultStopMessage` when that's nothing, and disconnected, and nothing more is taken until
+  /// it starts again.
+  public func stop(message: String = HotlineServer.defaultStopMessage) async {
+    // Room for what tidying leaves out, but no more of it read than that, then cut at a whole
+    // character, which in any client's encoding is no longer than in UTF-8.
+    let tidied = HotlineServerText.text(message, limit: Self.stopMessageLimit * 4).trimmingCharacters(in: .whitespacesAndNewlines)
+    let said = HotlineServerText.fitting(tidied, characters: .max, bytes: Self.stopMessageLimit)
+    let message = said.isEmpty ? Self.defaultStopMessage : said
     await self.lifecycle.take(isolation: self) {
       await self.stopNow(message: message)
     }
@@ -221,14 +234,18 @@ public actor HotlineServer {
     self.status = HotlineServerStatus()
 
     let leaving = Array(self.sessions.keys)
+    var told: [HotlineServerConnection] = []
     for id in leaving {
       if let session = self.sessions[id] {
         var notice = self.newTransaction(.disconnectMessage)
         notice.setFieldText(type: .data, val: message, encoding: session.textEncoding)
         session.connection.send(notice)
+        told.append(session.connection)
       }
       await self.end(id, notify: false, closeAtOnce: false)
     }
+    // So it's only off once everyone's been sent why, which Hotline quitting straight after needs.
+    await HotlineServerConnection.closed(told, within: Self.goodbyeDeadline)
     self.chats.removeAll()
     self.activity.note(HotlineServerActivity(kind: .stopped))
     await self.writeActivity()

@@ -220,4 +220,21 @@ struct ServerLoginTests {
     #expect(try await again.client.getUserList().map(\.name) == ["Ada"])
     await again.disconnect()
   }
+
+  @Test func stoppingTellsEveryoneWhatItsHostSays() async throws {
+    // Tidied, and cut at a whole character to the 255 bytes classic clients show, or the usual
+    // words when there's nothing to say.
+    let cases = [
+      ("  Back in ten minutes!\n", "Back in ten minutes!"),
+      (" \n ", HotlineServer.defaultStopMessage),
+      (String(repeating: "é", count: 200), String(repeating: "é", count: 127)),
+    ]
+    for (said, shown) in cases {
+      let local = try await LocalServer.start()
+      let ada = try await local.connect(name: "Ada")
+      await local.server.stop(message: said)
+      let message = await ada.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } }
+      #expect(message == shown)
+    }
+  }
 }

@@ -56,7 +56,7 @@ struct HostNewsPage: View {
           .disabled(self.host.state != .running)
         } label: {
           Text("Topics and articles")
-          Text(self.host.state == .running ? "Make, delete and moderate them in your server's window, as its admin." : "Turn your server on to open its news.")
+          Text(self.host.state == .running ? "Make, delete and moderate them in your server's window, as its admin." : "Start your server to open its news.")
         }
       } header: {
         Text("News")

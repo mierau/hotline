@@ -104,7 +104,7 @@ private struct HostSettingsHome: View {
           self.host.showMenuBarItem(shows)
         })
       } footer: {
-        HostFootnote("Your server will come back online automatically when Hotline opens, if it was turned on previously.")
+        HostFootnote("Your server will come back online automatically when Hotline opens, if it was running when Hotline quit.")
       }
     }
     .formStyle(.grouped)
@@ -348,6 +348,8 @@ private struct HostPowerButton: View {
 
   @Environment(\.hostDrawsGlass) private var drawsGlass
   @State private var confirmingStop = false
+  /// What everyone on is told as it stops, as the host writes it.
+  @State private var stopMessage = HotlineServer.defaultStopMessage
 
   var body: some View {
     let isOn = self.host.state == .running || self.host.state == .stopping
@@ -367,25 +369,30 @@ private struct HostPowerButton: View {
     .tint(isOn ? Color.red : nil)
     .controlSize(.extraLarge)
     .disabled(self.host.state == .starting || self.host.state == .stopping)
-    .confirmationDialog("Turn off your server?", isPresented: self.$confirmingStop) {
-      Button("Turn Off", role: .destructive) {
-        Task { await self.host.stop() }
+    // What to tell everyone on, as they're disconnected.
+    .alert("Stop your server?", isPresented: self.$confirmingStop) {
+      TextField("Message to everyone", text: self.$stopMessage)
+      Button("Stop Server", role: .destructive) {
+        let message = self.stopMessage
+        Task { await self.host.stop(message: message) }
       }
+      Button("Cancel", role: .cancel) {}
     } message: {
-      Text("^[\(self.host.people.count) person](inflect: true) will be disconnected.")
+      Text("^[\(self.host.people.count) person](inflect: true) will be disconnected and shown this message.")
     }
   }
 
   private var title: String {
     switch self.host.state {
     case .stopped:
-      "Turn On"
+      "Start Server"
     case .starting:
-      "Turning On…"
+      "Starting…"
     case .running:
-      "Turn Off"
+      // With more to come when there are people to tell.
+      self.host.people.isEmpty ? "Stop Server" : "Stop Server…"
     case .stopping:
-      "Turning Off…"
+      "Stopping…"
     }
   }
 
@@ -393,6 +400,7 @@ private struct HostPowerButton: View {
     if self.host.people.isEmpty {
       Task { await self.host.stop() }
     } else {
+      self.stopMessage = HotlineServer.defaultStopMessage
       self.confirmingStop = true
     }
   }

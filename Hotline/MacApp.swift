@@ -86,9 +86,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     let alert = NSAlert()
     alert.messageText = "Quit Hotline?"
     alert.informativeText = losses
+    // What everyone on your server is told, when there's anyone.
+    let field = ServerHost.shared.people.isEmpty ? nil : HostStopMessage.field()
+    alert.accessoryView = field
     alert.addButton(withTitle: "Quit")
     alert.addButton(withTitle: "Cancel")
-    return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    guard alert.runModal() == .alertFirstButtonReturn else {
+      return .terminateCancel
+    }
+    guard let message = field?.stringValue else {
+      return .terminateNow
+    }
+    // Everyone's told before Hotline quits, though it never waits more than a few seconds.
+    Task {
+      await ServerHost.shared.stopForQuitting(message: message)
+      self.replyToQuit()
+    }
+    Task {
+      try? await Task.sleep(for: .seconds(4))
+      self.replyToQuit()
+    }
+    return .terminateLater
+  }
+
+  private var repliedToQuit = false
+
+  /// Quits, once asked to wait, whichever's first: the server stopping, or running out of time.
+  private func replyToQuit() {
+    guard !self.repliedToQuit else {
+      return
+    }
+    self.repliedToQuit = true
+    NSApp.reply(toApplicationShouldTerminate: true)
   }
 
   func applicationWillTerminate(_ notification: Notification) {

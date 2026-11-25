@@ -813,7 +813,7 @@ struct ServerTransfersTests {
     #expect(line(HotlineServerActivity.Transfer(path: "Uploads/Album", size: 4 * mb, status: .withdrawn, isFolder: true), kind: .uploaded).title == "Asked to upload the folder “Album”")
     #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", done: mb, size: 4 * mb, status: .stopped)).subtitle == "Stopped before it finished · In the shared folder · 1 MB of 4 MB")
     #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", size: 4 * mb, status: .expired)).subtitle == "Not picked up in time · In the shared folder")
-    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", done: mb, size: 4 * mb, status: .going)).subtitle == "Ended when your server turned off · In the shared folder · 1 MB of 4 MB")
+    #expect(line(HotlineServerActivity.Transfer(path: "Song.mp3", done: mb, size: 4 * mb, status: .going)).subtitle == "Ended when your server stopped · In the shared folder · 1 MB of 4 MB")
     #expect(line(HotlineServerActivity.Transfer(path: "Cover.jpg", done: 9_000, size: 9_000, status: .finished, isPreview: true)).title == "Previewed “Cover.jpg”")
 
     let refused = HotlineServerActivity.RefusedTransfer(isUpload: false, path: "Private/Secret.txt", isFolder: false, reason: "That file or folder can't be found.")

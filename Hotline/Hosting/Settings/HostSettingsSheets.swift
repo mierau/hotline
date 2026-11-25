@@ -359,7 +359,7 @@ struct HostImportSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      HostSheetHeader(title: "Import a Server", explanation: "The server you import takes the place of this one: its settings, accounts, bans, activity, banners, key, board and news. What's here now is kept beside it in its folder. Your server turns off while it's imported.")
+      HostSheetHeader(title: "Import a Server", explanation: "The server you import takes the place of this one: its settings, accounts, bans, activity, banners, key, board and news. What's here now is kept beside it in its folder. Your server stops while it's imported.")
       LabeledContent("File") {
         HStack {
           Text(self.file?.lastPathComponent ?? "None")
@@ -407,7 +407,7 @@ struct HostImportSheet: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Its settings, accounts, bans, activity, banners, key, board and news take the place of this server’s. Your server turns off while it’s imported, and what’s here now is kept beside it in its folder.")
+      Text("Its settings, accounts, bans, activity, banners, key, board and news take the place of this server’s. Your server stops while it’s imported, and what’s here now is kept beside it in its folder.")
     }
   }
 

@@ -29,6 +29,25 @@ struct ServerHostTests {
     }
   }
 
+  @Test func turningOffTellsEveryoneWhatYouWrite() async throws {
+    try await withHost { host in
+      await host.start()
+      let ada = try await self.connect(to: host, name: "Ada")
+      #expect(await eventually { @MainActor in host.people.isEmpty ? nil : true } == true)
+      await host.stop(message: "Back after the update!")
+      #expect(host.state == .stopped)
+      #expect(await ada.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "Back after the update!")
+
+      // Quitting tells them too, and leaves it to start again as Hotline next opens.
+      await host.start()
+      let grace = try await self.connect(to: host, name: "Grace")
+      #expect(await eventually { @MainActor in host.people.isEmpty ? nil : true } == true)
+      await host.stopForQuitting(message: "Quitting for now.")
+      #expect(await grace.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "Quitting for now.")
+      #expect(host.state == .running)
+    }
+  }
+
   @Test func howItListensOnlyChangesWhileItsStopped() async throws {
     try await withHost { host in
       let port = host.configuration.port

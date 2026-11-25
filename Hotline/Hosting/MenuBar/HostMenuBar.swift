@@ -155,8 +155,8 @@ struct HostMenuBarPanel: View {
       } set: { on in
         if on {
           Task { await self.host.start() }
-        } else if self.confirmTurningOff() {
-          Task { await self.host.stop() }
+        } else if let message = self.askStopping() {
+          Task { await self.host.stop(message: message) }
         }
       })
       .labelsHidden()
@@ -171,7 +171,7 @@ struct HostMenuBarPanel: View {
     VStack(alignment: .leading, spacing: 2) {
       HostMenuBarHeading("People")
       if people.isEmpty {
-        Text(self.host.isRunning ? "No one's connected." : "Turn on your server to let people connect.")
+        Text(self.host.isRunning ? "No one's connected." : "Start your server to let people connect.")
           .foregroundStyle(.secondary)
           .padding(.horizontal, 12)
           .padding(.vertical, 4)
@@ -256,19 +256,35 @@ struct HostMenuBarPanel: View {
     self.openWindow(id: id)
   }
 
-  /// Whether to turn it off, asking first when anyone's on, who'd be disconnected.
-  private func confirmTurningOff() -> Bool {
+  /// Asks first, when there are people on, and what to tell them, giving back what they're told,
+  /// or nil when it's cancelled. With nobody on, it's the usual words, and nothing's asked.
+  private func askStopping() -> String? {
     let count = self.host.people.count
     guard count > 0 else {
-      return true
+      return HotlineServer.defaultStopMessage
     }
     NSApp.activate()
     let alert = NSAlert()
-    alert.messageText = "Turn off your server?"
-    alert.informativeText = count == 1 ? "1 person will be disconnected." : "\(count) people will be disconnected."
-    alert.addButton(withTitle: "Turn Off")
+    alert.messageText = "Stop your server?"
+    alert.informativeText = count == 1 ? "1 person will be disconnected and shown this message." : "\(count) people will be disconnected and shown this message."
+    let field = HostStopMessage.field()
+    alert.accessoryView = field
+    // Red, as in Settings, as it ends everyone's visit.
+    alert.addButton(withTitle: "Stop Server").hasDestructiveAction = true
     alert.addButton(withTitle: "Cancel")
-    return alert.runModal() == .alertFirstButtonReturn
+    alert.window.initialFirstResponder = field
+    return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+  }
+}
+
+/// The field for what everyone on your server is told as it stops, under an alert's text,
+/// filled in with the usual words to change.
+enum HostStopMessage {
+  static func field() -> NSTextField {
+    let field = NSTextField(string: HotlineServer.defaultStopMessage)
+    field.placeholderString = "Message to everyone"
+    field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+    return field
   }
 }
 

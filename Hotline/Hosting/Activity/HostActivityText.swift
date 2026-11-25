@@ -34,9 +34,9 @@ enum HostActivityText {
 
     switch entry.kind {
     case .started:
-      return HostActivityLine(symbol: "power", tone: .good, title: "Your server turned on")
+      return HostActivityLine(symbol: "power", tone: .good, title: "Your server started")
     case .stopped:
-      return HostActivityLine(symbol: "power", title: "Your server turned off")
+      return HostActivityLine(symbol: "power", title: "Your server stopped")
 
     case .visit:
       var title = "Connected"
@@ -262,7 +262,7 @@ enum HostActivityText {
       (.plain, "Ended when file sharing changed")
     case .serverStopped, .asked, .going, .finished:
       // Still going on as the server stopped, however it did.
-      (.plain, "Ended when your server turned off")
+      (.plain, "Ended when your server stopped")
     }
     return (symbol, tone, title, false, outcome, amount)
   }

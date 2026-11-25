@@ -194,13 +194,14 @@ final class ServerHost {
     }
   }
 
-  /// Stops it at once: everyone's disconnected, and every transfer ends.
-  func stop() async {
+  /// Stops it at once: everyone's disconnected, told `message`, or the usual words for nil, and
+  /// every transfer ends.
+  func stop(message: String? = nil) async {
     guard self.state == .running, let server = self.server else {
       return
     }
     self.state = .stopping
-    await server.stop()
+    await server.stop(message: message ?? HotlineServer.defaultStopMessage)
     self.people = []
     self.transfers = []
     self.status = HotlineServerStatus()
@@ -822,10 +823,19 @@ final class ServerHost {
     case 0:
       nil
     case 1:
-      "1 person is connected to your server and will be disconnected."
+      "1 person is connected to your server, and will be disconnected with the message below."
     case let count:
-      "\(count) people are connected to your server and will be disconnected."
+      "\(count) people are connected to your server, and will be disconnected with the message below."
     }
+  }
+
+  /// Tells everyone on `message`, and disconnects them, as Hotline quits, leaving the server to
+  /// start again as Hotline opens, as it was on when it quit.
+  func stopForQuitting(message: String) async {
+    guard self.state == .running, let server = self.server else {
+      return
+    }
+    await server.stop(message: message)
   }
 }
 

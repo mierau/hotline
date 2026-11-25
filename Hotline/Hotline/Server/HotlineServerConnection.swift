@@ -154,6 +154,39 @@ final class HotlineServerConnection: Sendable {
     }
   }
 
+  /// Waits until it's closed, after `finish`, with everything queued gone out, or as much as
+  /// could go.
+  func closed() async {
+    await self.writer.value
+  }
+
+  /// Waits until every one of `connections` has closed, after `finish`, closing any still open at
+  /// `deadline` at once, as a client that's stopped reading would otherwise hold it up.
+  static func closed(_ connections: [HotlineServerConnection], within deadline: Duration) async {
+    guard !connections.isEmpty else {
+      return
+    }
+    await withTaskGroup(of: Bool.self) { group in
+      group.addTask {
+        for connection in connections {
+          await connection.closed()
+        }
+        return true
+      }
+      group.addTask {
+        try? await Task.sleep(for: deadline)
+        return false
+      }
+      // Whichever's first; at the deadline, what's left is closed, which ends its writing.
+      if await group.next() == false {
+        for connection in connections {
+          await connection.close()
+        }
+      }
+      group.cancelAll()
+    }
+  }
+
   /// Closes at once, without sending what's queued.
   func close() async {
     self.outbox.finish()

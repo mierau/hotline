@@ -606,7 +606,7 @@ struct HostAdvancedPage: View {
       Section {
         Toggle(isOn: self.host.binding(\.allowsOlderApps)) {
           Text("Allow classic Hotline users")
-          Text(self.host.canChangeListening ? "Classic Hotline connections are not secure and all chat, news, and files are sent to them in plain text." : "Turn off your server to change this.")
+          Text(self.host.canChangeListening ? "Classic Hotline connections are not secure and all chat, news, and files are sent to them in plain text." : "Stop your server to change this.")
         }
         .disabled(!self.host.canChangeListening)
         LabeledContent {
@@ -640,7 +640,7 @@ struct HostAdvancedPage: View {
       } footer: {
         HostFootnote(self.host.canChangeListening
           ? "File transfers use the port after each of these."
-          : "Turn off your server to change its ports. File transfers use the port after each of these.")
+          : "Stop your server to change its ports. File transfers use the port after each of these.")
       }
       .disabled(!self.host.canChangeListening)
 
