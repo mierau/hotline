@@ -217,6 +217,7 @@ public actor HotlineServer {
     self.log("Started on port \(self.status.port.map(String.init) ?? "?")" + (self.status.encryptedPort.map { ", encrypted on \($0)" } ?? ""))
     self.restartBannerRotation()
     self.startCheckingFeeds()
+    self.indexSharedFolder()
     await self.updateTrackers()
   }
 
@@ -267,6 +268,7 @@ public actor HotlineServer {
     self.bannerRotation?.cancel()
     self.bannerRotation = nil
     self.stopCheckingFeeds()
+    self.sharedFolder?.stopIndexing()
     self.status = HotlineServerStatus()
 
     let leaving = Array(self.sessions.keys)

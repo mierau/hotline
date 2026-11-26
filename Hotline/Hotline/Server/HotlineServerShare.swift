@@ -24,13 +24,14 @@ public final class HotlineServerShare: Sendable {
   /// finishing. Each looks at what's there and acts on it under it, so no one else's change can
   /// come in between, and swap what was checked for something else.
   private let changing = ChangeLock()
-  /// Folders' listings, as they were just read, so many asking at once, as people coming in do,
-  /// read a folder once. Each is for a folder as it was last changed, by anyone, and as the server
-  /// had changed the share, and for whether drop boxes can be seen into, and is kept for
-  /// `listingKeptFor`, as a file changed where it is doesn't change its folder.
-  private let listings = Mutex<[ListingKey: (items: [Item], at: ContinuousClock.Instant)]>([:])
-  static let listingKeptFor: Duration = .seconds(10)
-  static let listingsKept = 64
+  /// Its path with every symlink on the way followed, for where it was last, which is worked out
+  /// again once it's moved.
+  private let realRootPath = Mutex<(path: String, real: String)?>(nil)
+  /// What's been read of its folders, kept until they change, so listing a folder again, or
+  /// finding a name in it, reads nothing from the disk, and what watches for changes, while it's
+  /// shared.
+  let index: HotlineServerShareIndex
+  private let watcher: HotlineServerShareWatcher
 
   /// The most items a listing holds, so its reply stays a size clients take.
   static let maxListed = 10_000
@@ -54,10 +55,48 @@ public final class HotlineServerShare: Sendable {
     self.root = fd
     self.freeSpace = freeSpace ?? { Self.freeSpace(on: fd) }
     self.moveToTrash = trash ?? { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    let index = HotlineServerShareIndex()
+    self.index = index
+    self.watcher = HotlineServerShareWatcher(root: fd, index: index)
   }
 
   deinit {
+    self.watcher.stop()
     close(self.root)
+  }
+
+  /// Watches the folder for changes, so what's read of it is kept until it changes, and reads all
+  /// of it into the index, from the top down, in the background, as a server starts sharing it.
+  /// A folder that isn't on this Mac's own disks isn't watched, and what's read of it is kept for a
+  /// moment, as before.
+  public func startIndexing() {
+    self.watcher.start(self)
+  }
+
+  /// Stops watching for changes, as a server stops sharing it, and forgets what's kept.
+  public func stopIndexing() {
+    self.watcher.stop()
+  }
+
+  /// Whether changes to it are being watched.
+  public var isWatched: Bool {
+    self.watcher.isWatching
+  }
+
+  /// Where the shared folder is now, with every symlink on the way followed, as links inside it
+  /// are checked against.
+  func realRoot() -> String? {
+    guard let path = Self.path(of: self.root) else {
+      return nil
+    }
+    if let kept = self.realRootPath.withLock({ $0 }), kept.path == path {
+      return kept.real
+    }
+    guard let real = Self.realPath(path) else {
+      return nil
+    }
+    self.realRootPath.withLock { $0 = (path, real) }
+    return real
   }
 
   /// Where the shared folder is now, as it may have been moved since it was chosen.
@@ -184,18 +223,150 @@ public final class HotlineServerShare: Sendable {
     if place.isInsideDropBox, !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
     }
-    let onlyPartial = place.isDropBox && !asker.seesDropBoxes
-    // What's in a drop box for someone who can't see into it is theirs alone.
-    let key = onlyPartial ? nil : self.listingKey(of: place.folder.fd, seesDropBoxes: asker.seesDropBoxes)
-    if let key, let kept = self.keptListing(key) {
-      return kept
+    // What's in a drop box for someone who can't see into it is theirs alone, so it's read for them.
+    if place.isDropBox, !asker.seesDropBoxes {
+      return self.items(in: place.folder, as: asker, onlyPartial: true).items
     }
-    let read = self.items(in: place.folder, as: asker, onlyPartial: onlyPartial)
-    // Not while uploads are going into it, which grow as they're listed.
-    if let key, !read.isChanging {
-      self.keep(read.items, as: key)
+    if let contents = self.contents(of: place.folder) {
+      return self.listing(contents, in: place.folder, as: asker)
     }
-    return read.items
+    return self.items(in: place.folder, as: asker, onlyPartial: false).items
+  }
+
+  /// What's in a folder, as the index keeps it: everything shown in it, apart from links, as it's
+  /// shown to someone who can see into drop boxes, sorted as Finder sorts, and the names of links,
+  /// which are followed as each listing's made, as where they lead can change apart from it.
+  struct Contents: Sendable, Equatable {
+    var items: [Item]
+    var links: [String]
+  }
+
+  /// What's in `folder`, kept by the index, read and kept when it isn't, or nil when it's read as
+  /// each listing's made: while uploads are going into it, which grow as they're listed, as before,
+  /// or on a disk that can't be read many at a time.
+  func contents(of folder: Open) -> Contents? {
+    if let kept = self.index.folder(folder.fd) {
+      return kept.contents
+    }
+    guard let identity = self.index.willRead(folder.fd) else {
+      return nil
+    }
+    guard let entries = self.entries(in: folder.fd) else {
+      self.index.didntKeep(identity)
+      return nil
+    }
+    var contents: Contents? = Contents(items: [], links: [])
+    var folders: [UInt64] = []
+    var subfolders: [String] = []
+    for entry in entries {
+      if Self.uploadName(ofPartial: entry.name) != nil {
+        contents = nil
+      }
+      if entry.kind == .folder {
+        folders.append(entry.fileID)
+      }
+      guard Self.isShown(entry.name) else {
+        continue
+      }
+      switch entry.kind {
+      case .file:
+        if let item = Self.item(entry, kind: .file) {
+          contents?.items.append(item)
+        }
+      case .folder:
+        if let item = Self.item(entry, kind: .folder) {
+          contents?.items.append(item)
+          subfolders.append(entry.name)
+        }
+      case .link:
+        contents?.links.append(entry.name)
+      case .unreadable, .other:
+        continue
+      }
+    }
+    contents?.items.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    self.index.keep(
+      identity, names: entries.map(\.name), contents: contents, folders: folders, subfolders: subfolders,
+      isLocal: HotlineServerShareWatcher.isLocal(folder.fd)
+    )
+    return contents
+  }
+
+  /// Reads every folder in it that the index doesn't keep into the index, from the top down, a
+  /// level at a time, while `going` says to, and the index has room. Links, folders Finder hides,
+  /// and anything past `Path.maxDepth` are passed by, as they're never listed.
+  func readAhead(while going: () -> Bool) {
+    var waiting: [[String]] = [[]]
+    var next = 0
+    while next < waiting.count, going(), self.index.hasRoom {
+      let names = waiting[next]
+      next += 1
+      if next >= 1_024 {
+        waiting.removeFirst(next)
+        next = 0
+      }
+      guard let folder = self.folder(at: names) else {
+        continue
+      }
+      _ = self.contents(of: folder)
+      guard names.count + 1 < Path.maxDepth, let kept = self.index.folder(folder.fd) else {
+        continue
+      }
+      waiting += kept.subfolders.map { names + [$0] }
+    }
+  }
+
+  /// The folder at `names`, from the shared folder down, opened a level at a time, never through a
+  /// link, or into a folder Finder hides, or nil.
+  func folder(at names: [String]) -> Open? {
+    guard var current = Open(dup(self.root)) else {
+      return nil
+    }
+    for name in names {
+      guard Self.isShown(name), let next = Open(openat(current.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)), !Self.isHidden(next) else {
+        return nil
+      }
+      current = next
+    }
+    return current
+  }
+
+  /// A listing for `asker` from what the index keeps: a drop box shown as empty to someone who
+  /// can't see into it, and links followed now, put where Finder sorts them, unless they lead into
+  /// a drop box they can't see into, or outside.
+  func listing(_ contents: Contents, in folder: Open, as asker: Asker) -> [Item] {
+    var items = contents.items
+    if !asker.seesDropBoxes {
+      for index in items.indices where items[index].isFolder {
+        Self.hideInside(of: &items[index], named: items[index].name, from: asker)
+      }
+    }
+    guard !contents.links.isEmpty else {
+      return Array(items.prefix(Self.maxListed))
+    }
+    // Followed, then sorted, then put among the rest, each after anything it sorts with.
+    var linked: [Item] = []
+    for name in contents.links {
+      guard let opened = self.open(name, in: folder.fd), !(opened.viaDropBox && !asker.seesDropBoxes),
+            var item = self.item(opened.file, kind: opened.kind, named: name) else {
+        continue
+      }
+      Self.hideInside(of: &item, named: name, from: asker)
+      linked.append(item)
+    }
+    linked.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    var merged: [Item] = []
+    merged.reserveCapacity(items.count + linked.count)
+    var next = 0
+    for link in linked {
+      while next < items.count, items[next].name.localizedStandardCompare(link.name) != .orderedDescending {
+        merged.append(items[next])
+        next += 1
+      }
+      merged.append(link)
+    }
+    merged += items[next...]
+    return Array(merged.prefix(Self.maxListed))
   }
 
   /// What's in `folder`, as a listing has it for `asker`, read from the disk, with whether uploads
@@ -217,6 +388,7 @@ public final class HotlineServerShare: Sendable {
         self.changing.withLock {
           if flock(opened.file.fd, LOCK_EX | LOCK_NB) == 0 {
             unlinkat(folder.fd, name, 0)
+            self.index.changed(folder.fd)
           }
         }
         return
@@ -284,64 +456,15 @@ public final class HotlineServerShare: Sendable {
     return (Array(items.prefix(Self.maxListed)), !partial.isEmpty)
   }
 
-  /// What a folder's listing is kept by: the folder, as it was last changed, the changes the
-  /// server's made, and whether drop boxes are seen into. Nil when the folder can't be looked at.
-  private struct ListingKey: Hashable {
-    let device: Int32
-    let inode: UInt64
-    let changed: Int
-    let changes: Int
-    let seesDropBoxes: Bool
-  }
-
-  private func listingKey(of folder: Int32, seesDropBoxes: Bool) -> ListingKey? {
-    var info = stat()
-    guard fstat(folder, &info) == 0 else {
-      return nil
-    }
-    return ListingKey(
-      device: info.st_dev, inode: info.st_ino,
-      changed: info.st_mtimespec.tv_sec &* 1_000_000_000 &+ info.st_mtimespec.tv_nsec,
-      changes: self.changing.changes, seesDropBoxes: seesDropBoxes
-    )
-  }
-
-  private func keptListing(_ key: ListingKey) -> [Item]? {
-    self.listings.withLock { listings in
-      guard let kept = listings[key], ContinuousClock.now - kept.at < Self.listingKeptFor else {
-        return nil
-      }
-      return kept.items
-    }
-  }
-
-  private func keep(_ items: [Item], as key: ListingKey) {
-    let now = ContinuousClock.now
-    self.listings.withLock { listings in
-      listings = listings.filter { now - $0.value.at < Self.listingKeptFor }
-      if listings.count >= Self.listingsKept {
-        listings.removeAll()
-      }
-      listings[key] = (items, now)
-    }
-  }
-
-  /// A lock held while names change, which counts each time it's taken, so a listing read before
-  /// a change isn't used after it.
+  /// A lock held while names change.
   final class ChangeLock: Sendable {
     private let lock = NSLock()
-    private let count = Atomic<Int>(0)
-
-    var changes: Int {
-      self.count.load(ordering: .acquiring)
-    }
 
     func withLock<T>(_ body: () throws -> T) rethrows -> T {
       self.lock.lock()
       defer {
         self.lock.unlock()
       }
-      self.count.add(1, ordering: .releasing)
       return try body()
     }
   }
@@ -407,6 +530,7 @@ public final class HotlineServerShare: Sendable {
       guard renameatx_np(found.folder.fd, found.diskName, found.folder.fd, diskName, UInt32(RENAME_EXCL)) == 0 else {
         throw Self.failure(errno)
       }
+      self.index.changed(found.folder.fd)
       changed.to = Self.shownPath(found.folderNames + [diskName])
     }
     if let comment {
@@ -441,6 +565,7 @@ public final class HotlineServerShare: Sendable {
     } catch {
       throw HotlineServerShareFailure.couldNot(error.localizedDescription)
     }
+    self.index.changed(found.folder.fd)
     return Changed(isFolder: isFolder, from: found.shownPath, to: found.shownPath)
   }
 
@@ -465,6 +590,7 @@ public final class HotlineServerShare: Sendable {
     guard mkdirat(place.folder.fd, diskName, 0o755) == 0 else {
       throw Self.failure(errno)
     }
+    self.index.changed(place.folder.fd)
     let shown = Self.shownPath(place.names + [diskName])
     return Changed(isFolder: true, from: shown, to: shown)
   }
@@ -499,6 +625,8 @@ public final class HotlineServerShare: Sendable {
     guard renameatx_np(found.folder.fd, found.diskName, target.folder.fd, found.diskName, UInt32(RENAME_EXCL)) == 0 else {
       throw Self.failure(errno)
     }
+    self.index.changed(found.folder.fd)
+    self.index.changed(target.folder.fd)
     return Changed(isFolder: isFolder, from: found.shownPath, to: Self.shownPath(target.names + [found.diskName]))
   }
 
@@ -664,6 +792,7 @@ public final class HotlineServerShare: Sendable {
         throw Self.failure(errno)
       }
       Self.setUploader(asker.person, on: created.fd)
+      self.index.changed(folder.fd)
       file = created
     }
     return Receiving(
@@ -687,6 +816,7 @@ public final class HotlineServerShare: Sendable {
       guard renameatx_np(receiving.folder.fd, receiving.partialName, receiving.folder.fd, receiving.diskName, UInt32(RENAME_EXCL)) == 0 else {
         throw Self.failure(errno)
       }
+      self.index.changed(receiving.folder.fd)
       // Who started it is only for picking it up again.
       fremovexattr(receiving.file.fd, Self.uploaderName, 0)
     }
@@ -899,6 +1029,9 @@ public final class HotlineServerShare: Sendable {
       if !isNew, errno != EEXIST {
         throw Self.failure(errno)
       }
+      if isNew {
+        self.index.changed(current.fd)
+      }
       guard let next = Open(openat(current.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) else {
         throw HotlineServerShareFailure.exists
       }
@@ -1056,13 +1189,21 @@ public final class HotlineServerShare: Sendable {
   func match(_ part: [UInt8], in dir: Int32, encoding: HotlineTextEncoding, partial: Bool) -> String? {
     let readings = Self.readings(of: part, encoding: encoding)
     var lossy: String?
-    for name in self.names(in: dir) {
+    // From what the index keeps, while the folder's as it was read, or from the disk.
+    let kept = self.index.folder(dir)
+    let names = kept?.names ?? self.names(in: dir)
+    for (index, name) in names.enumerated() {
       let shown: String
       if partial {
         guard let final = Self.uploadName(ofPartial: name) else {
           continue
         }
         shown = Self.shownName(final)
+      } else if let kept {
+        guard let keptShown = kept.shown[index] else {
+          continue
+        }
+        shown = keptShown
       } else {
         guard Self.isShown(name) else {
           continue
@@ -1424,9 +1565,8 @@ public final class HotlineServerShare: Sendable {
       return nil
     }
     let target = String(decoding: buffer[..<count].map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    guard let folder = Self.path(of: dir), let rootPath = Self.path(of: self.root),
-          let real = Self.realPath(target.hasPrefix("/") ? target : folder + "/" + target),
-          let root = Self.realPath(rootPath), root != "/", real.hasPrefix(root + "/") else {
+    guard let folder = Self.path(of: dir), let real = Self.realPath(target.hasPrefix("/") ? target : folder + "/" + target),
+          let root = self.realRoot(), root != "/", real.hasPrefix(root + "/") else {
       return nil
     }
     return real.dropFirst(root.count + 1).split(separator: "/").map(String.init)
@@ -1509,7 +1649,8 @@ public final class HotlineServerShare: Sendable {
   /// A name on disk as it's shown, with ":" as "/", as Finder shows it, since a classic Mac's names
   /// had "/" in them and never ":".
   static func shownName(_ name: String) -> String {
-    name.replacingOccurrences(of: ":", with: "/")
+    // The same string, kept once, for the many names without one.
+    name.contains(":") ? name.replacingOccurrences(of: ":", with: "/") : name
   }
 
   /// A path from the shared folder, as names are shown, as the server's activity says it.

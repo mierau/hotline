@@ -385,6 +385,7 @@ extension HotlineServer {
     if !files.isOn {
       self.dropFileOffers()
     }
+    self.indexSharedFolder()
     if old.downloads != files.downloads {
       self.moveLine()
     }

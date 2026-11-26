@@ -20,9 +20,23 @@ extension HotlineServer {
   /// uploads from one that was shared before, and isn't now, end.
   func share(_ share: HotlineServerShare?) {
     let before = self.sharedFolder?.location
+    if self.sharedFolder !== share {
+      self.sharedFolder?.stopIndexing()
+    }
     self.sharedFolder = share
     if share?.location != before {
       self.dropFileOffers()
+    }
+    self.indexSharedFolder()
+  }
+
+  /// Watches the shared folder, and reads it into its index, while the server's on and shares
+  /// files, and not otherwise.
+  func indexSharedFolder() {
+    if self.status.isRunning, self.configuration.files.isOn {
+      self.sharedFolder?.startIndexing()
+    } else {
+      self.sharedFolder?.stopIndexing()
     }
   }
 

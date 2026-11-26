@@ -202,7 +202,7 @@ struct ServerFilesTests {
     await raw.close()
   }
 
-  @Test func listingsKeptForAMomentShowEveryChange() async throws {
+  @Test func listingsShowEveryChangeAtOnce() async throws {
     let shared = try SharedFolder()
     try shared.file("Read Me.txt", "Hello")
     let local = try await Self.serve(shared)
