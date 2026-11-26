@@ -101,10 +101,18 @@ enum HostActivityText {
 
     case .disconnected:
       guard let actor else {
-        let why = entry.reason == .accountDeleted ? "as their account was deleted" : "as they'd stopped reading what was sent"
+        let why = switch entry.reason {
+        case .accountDeleted: "as their account was deleted"
+        case .flooding: "as they kept sending too much, too fast"
+        default: "as they'd stopped reading what was sent"
+        }
         return HostActivityLine(symbol: "xmark.circle", title: everyone ? "\(subject) was disconnected" : "Disconnected", subtitle: self.capitalized(why))
       }
       return self.moderation("xmark.circle", .plain, done: "disconnected", by: actor, to: subject, everyone: everyone, byThem: byThem)
+    case .bannedForNow where entry.reason == .flooding:
+      // By the server itself, for a while.
+      let kept = "Disconnected and kept out for \(HotlineServer.floodBan.components.seconds / 60) minutes"
+      return HostActivityLine(symbol: "nosign", tone: .serious, title: everyone ? "\(subject) was \(self.lowercasedFirst(kept))" : kept, subtitle: "As they kept sending too much, too fast")
     case .bannedForNow:
       return self.moderation("nosign", .serious, done: "banned", until: "until the server stops", by: actor ?? "you", to: subject, everyone: everyone, byThem: byThem)
     case .bannedForGood:
@@ -465,6 +473,8 @@ enum HostActivityText {
       "Their account was deleted"
     case .outsideNetwork:
       "Not on your network"
+    case .flooding:
+      "Sending too much, too fast"
     case nil:
       "For no reason given"
     }

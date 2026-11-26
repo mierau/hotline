@@ -669,6 +669,36 @@ public actor HotlineServer {
     }
   }
 
+  /// How many times what someone says to others can be refused within `floodWindow` before
+  /// they're taken to be flooding, and how long where they're from is kept out then, as classic
+  /// servers had it.
+  static let floodRefusals = 10
+  static let floodWindow: Duration = .seconds(60)
+  public static let floodBan: Duration = .seconds(30 * 60)
+
+  /// Counts something someone said to others that was refused, as they'd said more than they're
+  /// allowed. Refused `floodRefusals` times within `floodWindow`, they're flooding, and they're
+  /// disconnected, unless they can't be.
+  func noteRefused(_ session: Session) {
+    self.noteSlowedDown(session)
+    let id = session.connection.id
+    guard !session.isHost, !session.access.contains(.cantBeDisconnected), var refusals = self.sessions[id]?.refusals else {
+      return
+    }
+    let now = ContinuousClock.now
+    refusals.removeAll { now - $0 >= Self.floodWindow }
+    refusals.append(now)
+    guard refusals.count >= Self.floodRefusals else {
+      self.sessions[id]?.refusals = refusals
+      return
+    }
+    // Counted afresh, so they're only removed once.
+    self.sessions[id]?.refusals = []
+    HotlineServerWork.task {
+      await self.removeForFlooding(id)
+    }
+  }
+
   /// The most someone can send in one transaction before they've come in.
   static let maxTransactionBeforeJoining = 8 * 1024
 
@@ -1313,6 +1343,8 @@ extension HotlineServer {
     var announcementPending = false
     /// The same for requests of every kind, which a flood runs out of.
     var requestAllowance = HotlineServerAllowance(burst: 0)
+    /// When what they said to others was refused lately, to tell when they're flooding.
+    var refusals: [ContinuousClock.Instant] = []
 
     init(connection: HotlineServerConnection) {
       self.connection = connection
@@ -1424,28 +1456,73 @@ public struct HotlineServerTLSIdentity: @unchecked Sendable {
   }
 }
 
-/// Banned addresses: those saved, and those banned until the server stops. An IPv6 address is
-/// banned by its /64 network, as `HotlineServerGate.group(of:)` has it, which one machine usually
-/// has the whole of.
+/// Banned addresses: those saved, those banned until the server stops, and those kept out for a
+/// while, as for flooding. An IPv6 address is banned by its /64 network, as
+/// `HotlineServerGate.group(of:)` has it, which one machine usually has the whole of.
 final class HotlineServerBanList: Sendable {
-  private let addresses = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+  private struct Bans {
+    var addresses: Set<String> = []
+    /// Those kept out for a while, with when each can come back.
+    var until: [String: ContinuousClock.Instant] = [:]
+  }
+
+  private let bans = OSAllocatedUnfairLock(initialState: Bans())
 
   /// Whether `address` is banned, itself or by its network.
-  func contains(_ address: String) -> Bool {
+  func contains(_ address: String, now: ContinuousClock.Instant = .now) -> Bool {
     let group = HotlineServerGate.group(of: address)
-    return self.addresses.withLock { $0.contains(address) || $0.contains(group) }
+    return self.bans.withLock { bans in
+      bans.addresses.contains(address) || bans.addresses.contains(group) || Self.end(of: [address, group], in: &bans, now: now) != nil
+    }
+  }
+
+  /// When `address` can come back, when it's only kept out for a while, or nil when it isn't, or
+  /// it's banned for longer.
+  func ends(_ address: String, now: ContinuousClock.Instant = .now) -> ContinuousClock.Instant? {
+    let group = HotlineServerGate.group(of: address)
+    return self.bans.withLock { bans in
+      bans.addresses.contains(address) || bans.addresses.contains(group) ? nil : Self.end(of: [address, group], in: &bans, now: now)
+    }
   }
 
   func replace(with addresses: Set<String>) {
-    self.addresses.withLock { $0 = addresses }
+    self.bans.withLock { $0.addresses = addresses }
   }
 
   func insert(_ address: String) {
-    self.addresses.withLock { _ = $0.insert(address) }
+    self.bans.withLock { _ = $0.addresses.insert(address) }
+  }
+
+  /// Keeps `address` out until `until`, or for longer, if it's kept out already, forgetting those
+  /// whose time is up.
+  func insert(_ address: String, until: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) {
+    self.bans.withLock { bans in
+      bans.until = bans.until.filter { $0.value > now }
+      bans.until[address] = max(bans.until[address] ?? until, until)
+    }
   }
 
   func remove(_ address: String) {
-    self.addresses.withLock { _ = $0.remove(address) }
+    self.bans.withLock { bans in
+      bans.addresses.remove(address)
+      bans.until[address] = nil
+    }
+  }
+
+  /// The latest that any of `keys` is kept out until, forgetting those whose time is up.
+  private static func end(of keys: [String], in bans: inout Bans, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+    var latest: ContinuousClock.Instant?
+    for key in keys {
+      guard let until = bans.until[key] else {
+        continue
+      }
+      if until <= now {
+        bans.until[key] = nil
+      } else {
+        latest = max(latest ?? until, until)
+      }
+    }
+    return latest
   }
 }
 #endif

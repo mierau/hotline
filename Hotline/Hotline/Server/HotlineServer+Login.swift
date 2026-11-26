@@ -215,7 +215,7 @@ extension HotlineServer {
     let isHostLogin = connection.isLoopback && login == Self.adminLogin && self.oneTimeLogins[password].map { $0 > .now } == true
 
     if !isHostLogin, self.banList.contains(address) {
-      self.replyError(to: request, in: id, "You're banned from this server.")
+      self.replyError(to: request, in: id, self.bannedMessage(for: address))
       self.activity.turnedAway(address, because: .banned)
       await self.end(id, closeAtOnce: false)
       return
@@ -327,7 +327,7 @@ extension HotlineServer {
     }
     // Banned, or guests turned away, while the password was being checked.
     if !isHost, self.banList.contains(address) {
-      self.replyError(to: request, in: id, "You're banned from this server.")
+      self.replyError(to: request, in: id, self.bannedMessage(for: address))
       self.activity.turnedAway(address, because: .banned)
       await self.end(id, closeAtOnce: false)
       return

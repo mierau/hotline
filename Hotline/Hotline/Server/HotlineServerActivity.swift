@@ -282,6 +282,8 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case accountDeleted
     /// It came from outside the networks this Mac is on, while the server's only for them.
     case outsideNetwork
+    /// It kept saying more than the server allows, after being refused for it.
+    case flooding
   }
 
   public let id: Int64

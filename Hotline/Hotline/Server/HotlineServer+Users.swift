@@ -111,7 +111,7 @@ extension HotlineServer {
     let sent = (request.getField(type: .data)?.data.count ?? 0) + (request.getField(type: .quotingMessage)?.data.count ?? 0)
     guard self.takeText(min(sent, limit), from: id) else {
       self.replyError(to: request, in: id, "Slow down: you're sending messages faster than this server allows.")
-      self.noteSlowedDown(session)
+      self.noteRefused(session)
       return
     }
     let text = self.hidingWords(HotlineServerText.text(self.said(request.getField(type: .data), limit: limit, from: id) ?? HotlineServerText.Said(""), limit: limit))
@@ -162,7 +162,7 @@ extension HotlineServer {
     let limit = HotlineServerText.messageLimit
     guard self.takeText(min(request.getField(type: .data)?.data.count ?? 0, limit), from: id) else {
       self.replyError(to: request, in: id, "Slow down: you're sending broadcasts faster than this server allows.")
-      self.noteSlowedDown(session)
+      self.noteRefused(session)
       return
     }
     let text = HotlineServerText.text(self.said(request.getField(type: .data), limit: limit, from: id) ?? HotlineServerText.Said(""), limit: limit)
@@ -293,6 +293,54 @@ extension HotlineServer {
     for session in leaving {
       await self.end(session.connection.id, closeAtOnce: false)
     }
+  }
+
+  /// Disconnects someone who's flooding, and everyone else from where they are, keeping it out for
+  /// `floodBan`, as classic servers did. Not this Mac, which is never banned, nor where someone
+  /// who can't be disconnected is too, who'd be shut out: then only they're disconnected.
+  func removeForFlooding(_ id: Int) async {
+    guard let target = self.sessions[id] else {
+      return
+    }
+    let banned = HotlineServerGate.group(of: target.connection.address)
+    let isShared = self.sessions.values.contains { other in
+      other.connection.id != id && other.access.contains(.cantBeDisconnected) && HotlineServerGate.group(of: other.connection.address) == banned
+    }
+    let banning = !target.connection.isLoopback && !isShared
+    if banning {
+      self.banList.insert(banned, until: .now + Self.floodBan)
+    }
+    let leaving = !banning ? [target] : self.sessions.values.filter { other in
+      other.connection.id == id || !other.isHost && !other.connection.isLoopback && HotlineServerGate.group(of: other.connection.address) == banned
+    }
+    let told = banning ? "\(Self.floodedMessage) You can connect again in \(Self.minutes(Self.floodBan))." : Self.floodedMessage
+    for session in leaving {
+      var notice = self.newTransaction(.disconnectMessage)
+      notice.setFieldText(type: .data, val: told, encoding: session.textEncoding)
+      session.connection.send(notice)
+    }
+    self.activity.note(self.entry(banning ? .bannedForNow : .disconnected, about: target, detail: HotlineServerActivity.Reason.flooding.rawValue))
+    for session in leaving {
+      await self.end(session.connection.id, closeAtOnce: false)
+    }
+  }
+
+  static let floodedMessage = "You were disconnected for sending too much, too fast."
+
+  /// Why someone from `address` can't come in: they're banned, or kept out for a while for
+  /// flooding, until they can come back.
+  func bannedMessage(for address: String) -> String {
+    guard let ends = self.banList.ends(address) else {
+      return "You're banned from this server."
+    }
+    return "You were sending too much, too fast. You can connect again in \(Self.minutes(ends - .now))."
+  }
+
+  /// A while, in whole minutes, as in "30 minutes", and never less than a minute.
+  static func minutes(_ duration: Duration) -> String {
+    let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+    let minutes = max(1, Int((seconds / 60).rounded(.up)))
+    return minutes == 1 ? "a minute" : "\(minutes) minutes"
   }
 
   /// Lets an address in again, itself and its network, noting it as `visitor`'s, if one's given.

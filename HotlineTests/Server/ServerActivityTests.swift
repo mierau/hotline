@@ -476,6 +476,16 @@ struct ServerActivityTests {
     #expect(HostActivityText.line(for: messages, shownFor: ada).title == "Sent 40 private messages")
     #expect(HostActivityText.line(for: messages, shownFor: ada).subtitle == "In under a minute")
 
+    // Kept out for flooding, by the server itself, and only disconnected on this Mac.
+    let flooded = HotlineServerActivity(id: 5, kind: .bannedForNow, visitor: ada, name: "Ada", address: "203.0.113.20", detail: "flooding")
+    #expect(HostActivityText.line(for: flooded, shownFor: nil).title == "Ada was disconnected and kept out for 30 minutes")
+    #expect(HostActivityText.line(for: flooded, shownFor: ada).title == "Disconnected and kept out for 30 minutes")
+    #expect(HostActivityText.line(for: flooded, shownFor: ada).subtitle == "As they kept sending too much, too fast")
+    var here = flooded
+    here.kind = .disconnected
+    #expect(HostActivityText.line(for: here, shownFor: nil).title == "Ada was disconnected")
+    #expect(HostActivityText.line(for: here, shownFor: nil).subtitle == "As they kept sending too much, too fast")
+
     let seen = HotlineServerVisitor(id: ada, name: "Bea", otherNames: ["Bee", "B"], address: "192.168.1.31", lastSeen: .now, visits: 3)
     #expect(HostActivityText.summary(of: seen) == "Guest · also “Bee” and “B”")
     #expect(HostActivityText.details(of: seen, isOn: true) == "Guest · 192.168.1.31 · 3 visits · on now")

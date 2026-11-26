@@ -76,7 +76,7 @@ extension HotlineServer {
   /// and counts it.
   private func slowDown(_ session: Session) {
     self.tellSparingly(session.connection.id, "Slow down: you're chatting faster than this server allows.")
-    self.noteSlowedDown(session)
+    self.noteRefused(session)
   }
 
   // MARK: - Private Chat
@@ -148,7 +148,7 @@ extension HotlineServer {
     }
     guard self.takeText(from: id) else {
       self.tellSparingly(id, "Slow down: you're inviting people faster than this server allows.")
-      self.noteSlowedDown(inviter)
+      self.noteRefused(inviter)
       return
     }
     self.chats[chatID]?.invited.insert(userID)
@@ -237,7 +237,7 @@ extension HotlineServer {
     }
     guard self.takeText(subject.text.utf8.count, from: id) else {
       self.tellSparingly(id, "Slow down: you're changing the subject faster than this server allows.")
-      self.noteSlowedDown(session)
+      self.noteRefused(session)
       return
     }
     self.chats[chatID]?.subject = subject

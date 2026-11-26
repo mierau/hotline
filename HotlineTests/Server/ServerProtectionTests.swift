@@ -294,8 +294,11 @@ struct ServerProtectionTests {
     defer { Task { for flooder in flooders { await flooder.disconnect() } } }
     let lines = String(repeating: "a\r", count: HotlineServerText.chatLines)
     for flooder in flooders {
+      // Until they're refused so often that they're disconnected for flooding.
       for _ in 0..<70 {
-        try await flooder.client.sendChat(lines)
+        guard (try? await flooder.client.sendChat(lines)) != nil else {
+          break
+        }
       }
     }
     for flooder in flooders {
@@ -304,6 +307,95 @@ struct ServerProtectionTests {
     }
     try await Task.sleep(for: .milliseconds(300))
     #expect(await local.server.people().contains { $0.id == slowID })
+  }
+
+  @Test func someoneWhoKeepsFloodingIsDisconnectedAndKeptOutForAWhile() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) {
+      // Two short lines' worth, and no more.
+      $0.limits.textBurst = 256
+      $0.limits.textPerSecond = 0
+    }
+    defer { Task { await local.stop() } }
+    let watcher = try await local.connect(name: "Watcher")
+    defer { Task { await watcher.disconnect() } }
+    addresses.current = "203.0.113.9"
+    let flooder = try await local.connect(name: "Flooder")
+    defer { Task { await flooder.disconnect() } }
+
+    // Two that fit, then refused one time fewer than it takes.
+    for line in 0..<(1 + HotlineServer.floodRefusals) {
+      try await flooder.client.sendChat("line \(line)")
+    }
+    _ = try await flooder.client.getUserList()
+    #expect(await local.server.people().contains { $0.name == "Flooder" })
+
+    // Once more is flooding.
+    try await flooder.client.sendChat("once more")
+    let told = await flooder.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } }
+    #expect(told == "You were disconnected for sending too much, too fast. You can connect again in 30 minutes.")
+    #expect(local.server.isBanned("203.0.113.9"))
+    #expect(await local.server.people().contains { $0.name == "Watcher" })
+
+    // Coming back before then is turned away, saying when they can.
+    await #expect {
+      _ = try await local.connect(name: "Flooder")
+    } throws: { error in
+      guard case HotlineClientError.serverError(_, let message) = error else { return false }
+      return message == "You were sending too much, too fast. You can connect again in 30 minutes."
+    }
+    let noted = await eventually {
+      await local.server.writeActivity()
+      return try? await local.database.activity(of: nil, limit: 1_000).first { $0.kind == .bannedForNow && $0.reason == .flooding }
+    }
+    #expect(noted?.name == "Flooder")
+
+    // The host can let them back in sooner.
+    await local.server.liftBan(address: "203.0.113.9")
+    let back = try await local.connect(name: "Flooder")
+    await back.disconnect()
+  }
+
+  @Test func someoneWhoCantBeDisconnectedIsntForFlooding() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses) {
+      $0.limits.textBurst = 256
+      $0.limits.textPerSecond = 0
+    }
+    defer { Task { await local.stop() } }
+    let host = try await local.connectAsAdmin()
+    defer { Task { await host.disconnect() } }
+    try await host.client.createUser(name: "Protected", login: "vip", password: "pw", access: HotlineUserAccessOptions.guest.union(.cantBeDisconnected).rawValue)
+    addresses.current = "203.0.113.10"
+    let vip = try await local.connect(name: "Protected", login: "vip", password: "pw")
+    defer { Task { await vip.disconnect() } }
+
+    for line in 0..<(2 + 2 * HotlineServer.floodRefusals) {
+      try await vip.client.sendChat("line \(line)")
+    }
+    _ = try await vip.client.getUserList()
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(await local.server.people().contains { $0.name == "Protected" })
+    #expect(!local.server.isBanned("203.0.113.10"))
+  }
+
+  @Test func floodingFromThisMacOnlyDisconnects() async throws {
+    let local = try await LocalServer.start {
+      $0.limits.textBurst = 256
+      $0.limits.textPerSecond = 0
+    }
+    defer { Task { await local.stop() } }
+    let flooder = try await local.connect(name: "Flooder")
+    defer { Task { await flooder.disconnect() } }
+
+    for line in 0..<(2 + HotlineServer.floodRefusals) {
+      try await flooder.client.sendChat("line \(line)")
+    }
+    let told = await flooder.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } }
+    #expect(told == "You were disconnected for sending too much, too fast.")
+    #expect(!local.server.isBanned("127.0.0.1"))
+    let back = try await local.connect(name: "Flooder")
+    await back.disconnect()
   }
 
   // MARK: - Doing More Than Allowed
@@ -381,6 +473,25 @@ struct ServerProtectionTests {
     #expect(!bans.contains("2001:db8:1:3::1"))
     #expect(bans.contains("192.168.1.20"))
     #expect(!bans.contains("192.168.1.21"))
+  }
+
+  @Test func bansForAWhileEndOnTheirOwn() {
+    let bans = HotlineServerBanList()
+    let now = ContinuousClock.now
+    bans.insert(HotlineServerGate.group(of: "2001:db8:1:2::1"), until: now + .seconds(1_800), now: now)
+    #expect(bans.contains("2001:db8:1:2::99", now: now + .seconds(1_799)))
+    #expect(bans.ends("2001:db8:1:2::99", now: now) == now + .seconds(1_800))
+    #expect(!bans.contains("2001:db8:1:2::99", now: now + .seconds(1_800)))
+    #expect(bans.ends("2001:db8:1:2::99", now: now + .seconds(1_800)) == nil)
+    // One for good outlasts it, and says no end.
+    bans.insert("192.168.1.20", until: now + .seconds(60), now: now)
+    bans.insert("192.168.1.20")
+    #expect(bans.ends("192.168.1.20", now: now) == nil)
+    #expect(bans.contains("192.168.1.20", now: now + .seconds(120)))
+    // Lifting one lifts it either way.
+    bans.insert("192.168.1.21", until: now + .seconds(60), now: now)
+    bans.remove("192.168.1.21")
+    #expect(!bans.contains("192.168.1.21", now: now))
   }
 
   @Test func thisMacIsNeverBanned() async throws {

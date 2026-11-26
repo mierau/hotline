@@ -114,7 +114,7 @@ extension HotlineServer {
     // Paid for as anything said to everyone is, as it goes to everyone who reads the board.
     guard self.takeText(min(field?.data.count ?? 0, Self.boardPostLimit), from: id) else {
       self.replyError(to: request, in: id, "Slow down: you're posting faster than this server allows.")
-      self.noteSlowedDown(session)
+      self.noteRefused(session)
       return
     }
     guard self.takePost(said.text, from: id, request: request) else {
@@ -277,7 +277,7 @@ extension HotlineServer {
           posting.allowance.take(burst: Self.postBurst, perSecond: Self.postsPerSecond, now: now) else {
       self.posting[session.person] = posting
       self.replyError(to: request, in: id, "Slow down: you're posting faster than this server allows.")
-      self.noteSlowedDown(session)
+      self.noteRefused(session)
       return false
     }
     posting.last = (text, now)
