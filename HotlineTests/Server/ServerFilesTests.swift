@@ -184,12 +184,12 @@ struct ServerFilesTests {
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
 
-    await Self.expect("You aren't allowed to delete files.") { try await guest.client.deleteFile(name: "Keep.txt", path: []) }
-    await Self.expect("You aren't allowed to delete folders.") { try await guest.client.deleteFile(name: "Folder", path: []) }
-    await Self.expect("You aren't allowed to rename files.") { try await guest.client.setFileInfo(name: "Keep.txt", path: [], newName: "New.txt") }
-    await Self.expect("You aren't allowed to set comments on files.") { try await guest.client.setFileInfo(name: "Keep.txt", path: [], comment: "Hi") }
-    await Self.expect("You aren't allowed to move files.") { try await guest.client.moveFile(name: "Keep.txt", path: [], to: ["Folder"]) }
-    await Self.expect("You aren't allowed to make folders.") { try await guest.client.newFolder(name: "New", path: []) }
+    await Self.expect("You can't delete files on this server.") { try await guest.client.deleteFile(name: "Keep.txt", path: []) }
+    await Self.expect("You can't delete folders on this server.") { try await guest.client.deleteFile(name: "Folder", path: []) }
+    await Self.expect("You can't rename files on this server.") { try await guest.client.setFileInfo(name: "Keep.txt", path: [], newName: "New.txt") }
+    await Self.expect("You can't set file comments on this server.") { try await guest.client.setFileInfo(name: "Keep.txt", path: [], comment: "Hi") }
+    await Self.expect("You can't move files on this server.") { try await guest.client.moveFile(name: "Keep.txt", path: [], to: ["Folder"]) }
+    await Self.expect("You can't make folders on this server.") { try await guest.client.newFolder(name: "New", path: []) }
 
     // Hotline's own client never asks to make an alias, so it's asked for by hand.
     let raw = try await RawClient.connect(to: local.port)

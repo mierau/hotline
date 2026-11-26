@@ -62,7 +62,7 @@ struct ServerLoginTests {
       _ = try await local.connect(name: "Bea", login: "bea", password: "wrong")
     } throws: { error in
       guard case HotlineClientError.serverError(_, let message) = error else { return false }
-      return message == "Incorrect login."
+      return message == "The login or password is incorrect."
     }
   }
 
@@ -90,7 +90,7 @@ struct ServerLoginTests {
       _ = try await local.connect()
     } throws: { error in
       guard case HotlineClientError.serverError(_, let message) = error else { return false }
-      return message == "This server doesn't take guests."
+      return message == "This server doesn't allow guests."
     }
   }
 

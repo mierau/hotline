@@ -33,7 +33,7 @@ extension HotlineServer {
         // what's shared can't be read by someone who never shows up as on.
         self.reply(to: transaction, in: id)
       default:
-        self.replyError(to: transaction, in: id, "Agree to the agreement first.")
+        self.replyError(to: transaction, in: id, "Agree to the server's agreement first.")
       }
     case .active:
       if transaction.type != .connectionKeepAlive {
@@ -132,7 +132,7 @@ extension HotlineServer {
     case .downloadBanner:
       self.offerBanner(transaction, from: id)
     default:
-      self.replyError(to: transaction, in: id, "This server can't do that yet.")
+      self.replyError(to: transaction, in: id, "This server can't do that.")
     }
   }
 
@@ -306,7 +306,7 @@ extension HotlineServer {
           entry.address = address
         }
       }
-      self.replyError(to: request, in: id, isGuest && !takesGuests ? "This server doesn't take guests." : "Incorrect login.")
+      self.replyError(to: request, in: id, isGuest && !takesGuests ? "This server doesn't allow guests." : "The login or password is incorrect.")
       await self.end(id, closeAtOnce: false)
       return
     }
@@ -320,7 +320,7 @@ extension HotlineServer {
       }
       // Gone, or its password changed since it was checked.
       if account == nil || account.map({ $0.password != checked.password }) == true {
-        self.replyError(to: request, in: id, isGuest ? "This server doesn't take guests." : "Incorrect login.")
+        self.replyError(to: request, in: id, isGuest ? "This server doesn't allow guests." : "The login or password is incorrect.")
         await self.end(id, closeAtOnce: false)
         return
       }
@@ -333,7 +333,7 @@ extension HotlineServer {
       return
     }
     if isGuest, !self.configuration.allowsGuests {
-      self.replyError(to: request, in: id, "This server doesn't take guests.")
+      self.replyError(to: request, in: id, "This server doesn't allow guests.")
       self.activity.turnedAway(address, because: .noGuests)
       await self.end(id, closeAtOnce: false)
       return

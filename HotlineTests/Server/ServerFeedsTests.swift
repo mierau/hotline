@@ -221,11 +221,11 @@ struct ServerFeedsTests {
     // People reply, but don't start threads, nor reply to what isn't there, which would.
     let ada = try await local.connect(name: "Ada")
     defer { Task { await ada.disconnect() } }
-    let onlyReplies = "Articles in “Releases” come from a feed. You can reply to them."
+    let onlyReplies = "Articles in “Releases” come from a feed, so you can only reply to them."
     await ServerFilesTests.expect(onlyReplies) {
       try await ada.client.postNewsArticle(title: "Mine", text: "Hello", path: ["Releases"])
     }
-    await ServerFilesTests.expect(onlyReplies) {
+    await ServerFilesTests.expect("The article you're replying to isn't there anymore.") {
       try await ada.client.postNewsArticle(title: "Re: Two", text: "Hello", path: ["Releases"], parentID: 2)
     }
     try await ada.client.postNewsArticle(title: "Re: One", text: "Nice", path: ["Releases"], parentID: 1)

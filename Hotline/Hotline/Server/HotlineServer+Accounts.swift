@@ -214,7 +214,7 @@ extension HotlineServer {
       return
     }
     if account.managesAccounts, await self.isLastAccountManager(account) {
-      self.replyError(to: request, in: id, "That's the last account that can manage accounts.")
+      self.replyError(to: request, in: id, "That's the last account that can manage accounts, so it can't be deleted.")
       return
     }
     do {

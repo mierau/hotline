@@ -103,7 +103,7 @@ extension HotlineServer {
       return
     }
     guard !target.options.contains(.refusePrivateMessages) else {
-      self.replyError(to: request, in: id, "\(target.shownName) doesn't take private messages.")
+      self.replyError(to: request, in: id, "\(target.shownName) isn't accepting private messages.")
       return
     }
     // Paid for by what was sent, before any work's done with it.
@@ -205,12 +205,12 @@ extension HotlineServer {
       other.connection.id != target.connection.id && other.access.contains(.cantBeDisconnected)
         && HotlineServerGate.group(of: other.connection.address) == group
     }) {
-      self.replyError(to: request, in: id, "Someone else where \(target.shownName) is can't be disconnected, so \(target.shownName) can't be banned.")
+      self.replyError(to: request, in: id, "\(target.shownName) can't be banned, because someone else at the same address can't be disconnected.")
       return
     }
     self.reply(to: request, in: id)
     if banning != nil, target.connection.isLoopback {
-      self.tell(id, "\(target.shownName) is connected from the server's own Mac, which can't be banned, so they were only disconnected.")
+      self.tell(id, "\(target.shownName) is on the server's own Mac, which can't be banned, so they were only disconnected.")
     }
     await self.remove(target, by: session, banning: banning)
   }

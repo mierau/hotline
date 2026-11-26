@@ -57,7 +57,7 @@ struct ServerUsersTests {
       try await ada.client.sendInstantMessage("hi", to: beaID)
     } throws: { error in
       guard case HotlineClientError.serverError(_, let message) = error else { return false }
-      return message == "Bea doesn't take private messages."
+      return message == "Bea isn't accepting private messages."
     }
   }
 

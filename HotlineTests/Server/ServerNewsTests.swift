@@ -22,10 +22,10 @@ struct ServerNewsTests {
     #expect(top.first?.count == 1)
     #expect(try await admin.client.getNewsCategories(path: ["Games"]).map(\.name) == ["Chess"])
 
-    await ServerFilesTests.expect("Cannot create news bundle “games” because there is already an item or bundle with that name.") {
+    await ServerFilesTests.expect("Something named “games” is already there.") {
       try await admin.client.newNewsFolder(name: "games")
     }
-    await ServerFilesTests.expect("Cannot create news category “Openings” because the enclosing bundle could not be found.") {
+    await ServerFilesTests.expect("The category it goes in isn't there anymore.") {
       try await admin.client.newNewsCategory(name: "Openings", path: ["General"])
     }
     // Everything in a bundle goes with it.
@@ -138,7 +138,7 @@ struct ServerNewsTests {
     try await admin.client.postNewsArticle(title: "Again", text: "New", path: ["General"])
     articles = try await admin.client.getNewsArticles(path: ["General"])
     #expect(articles.map(\.id) == [5])
-    await ServerFilesTests.expect("Cannot delete article because an invalid category or item was specified.") {
+    await ServerFilesTests.expect("That article isn't there anymore.") {
       try await admin.client.deleteNewsArticle(id: 1, path: ["General"])
     }
   }
@@ -185,7 +185,7 @@ struct ServerNewsTests {
     try await admin.client.postNewsArticle(title: "Hot", text: "Coffee", path: ["Café ☕"])
     #expect(try await admin.client.getNewsArticles(path: ["Café ☕"]).map(\.title) == ["Hot"])
 
-    await ServerFilesTests.expect("Cannot create news category “BadName” because its name is too long or has characters that can't be used.") {
+    await ServerFilesTests.expect("That name is too long or has characters that can't be used. Names can be up to 64 characters.") {
       try await admin.client.newNewsCategory(name: "Bad\u{7}Name")
     }
     let long = String(repeating: "a", count: HotlineServer.newsNameLimit + 1)
@@ -199,7 +199,7 @@ struct ServerNewsTests {
       path.append("Level \(level)")
     }
     let deepest = path
-    await ServerFilesTests.expect("Cannot create news category “Deeper” because news can't go any deeper there.") {
+    await ServerFilesTests.expect("News can't go any deeper there.") {
       try await admin.client.newNewsCategory(name: "Deeper", path: deepest)
     }
   }
@@ -319,7 +319,7 @@ struct ServerNewsTests {
     let admin = try await local.connectAsAdmin()
     defer { Task { await admin.disconnect() } }
     try await admin.client.newNewsCategory(name: "日本")
-    await ServerFilesTests.expect("Cannot create news category “??” because it would be mistaken for “日本”.") {
+    await ServerFilesTests.expect("“??” would be mixed up with “日本”, which is already there.") {
       try await admin.client.newNewsCategory(name: "??")
     }
     // Ids are never used again, so one found before a delete can't name what's made after it.

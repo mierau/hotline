@@ -34,6 +34,8 @@ struct NewsEditorView: View {
   @State private var editor = MarkdownEditor()
   @State private var posting = false
   @State private var failed = false
+  /// Why the server didn't take it, when it said.
+  @State private var refusal: String?
   /// How big it opens: as big as it was last made, or else as it's meant to be.
   @State private var opening: CGSize = {
     let saved = NSSizeFromString(Prefs.shared.newsArticleSize)
@@ -199,6 +201,17 @@ struct NewsEditorView: View {
       }
     }
     .discardConfirmation(self.isReply ? "Discard this reply?" : "Discard this article?", isPresented: self.$confirmingDiscard, discard: self.discard)
+    .alert(self.isReply ? "Your reply wasn’t posted" : "Your article wasn’t posted", isPresented: Binding {
+      self.refusal != nil
+    } set: { shown in
+      if !shown {
+        self.refusal = nil
+      }
+    }) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(self.refusal ?? "")
+    }
     .onDisappear {
       // Nothing written isn't kept, so a reply opens with the article's title again.
       if let draft = self.model.newsDrafts[self.place], draft.text.isBlank, draft.title == self.title || draft.title.isBlank {
@@ -242,6 +255,13 @@ struct NewsEditorView: View {
         self.posting = false
         withAnimation(.easeOut(duration: 0.15)) {
           self.failed = true
+        }
+        // Why, when the server said, as the board's post sheet says it.
+        if case HotlineClientError.serverError(_, let message?) = error, !message.isBlank {
+          self.refusal = message
+        }
+        else if let reason = (error as? LocalizedError)?.errorDescription, !reason.isBlank {
+          self.refusal = reason
         }
       }
     }

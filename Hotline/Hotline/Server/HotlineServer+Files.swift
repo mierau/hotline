@@ -245,7 +245,7 @@ extension HotlineServer {
     case .dropBox:
       "You can't see inside drop boxes."
     case .notAllowed(let action):
-      "You aren't allowed to \(Self.phrase(action))."
+      "You can't \(Self.phrase(action)) on this server."
     case .exists:
       "Something with that name is already there."
     case .badName:
@@ -271,8 +271,8 @@ extension HotlineServer {
     switch action {
     case .renameFiles: "rename files"
     case .renameFolders: "rename folders"
-    case .commentFiles: "set comments on files"
-    case .commentFolders: "set comments on folders"
+    case .commentFiles: "set file comments"
+    case .commentFolders: "set folder comments"
     case .deleteFiles: "delete files"
     case .deleteFolders: "delete folders"
     case .moveFiles: "move files"

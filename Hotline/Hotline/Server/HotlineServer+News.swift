@@ -37,7 +37,7 @@ extension HotlineServer {
     case .item(let item, _) where item.kind == .bundle:
       parent = item.id
     default:
-      self.replyError(to: request, in: id, "Cannot get news list because the specified folder could not be found.")
+      self.replyError(to: request, in: id, "That category isn't there anymore.")
       return
     }
     let items = (try? await self.database.newsItems(in: parent)) ?? []
@@ -60,7 +60,7 @@ extension HotlineServer {
       return
     }
     guard case .item(let category, _) = await self.newsTarget(request.getField(type: .newsPath), from: id), category.kind == .category else {
-      self.replyError(to: request, in: id, "Cannot get article list because the specified category could not be found.")
+      self.replyError(to: request, in: id, "That topic isn't there anymore.")
       return
     }
     let articles = ((try? await self.database.newsArticles(in: category.id)) ?? []).map { self.hidingWords($0) }
@@ -84,7 +84,7 @@ extension HotlineServer {
       return
     }
     guard case .item(let category, _) = await self.newsTarget(request.getField(type: .newsPath), from: id), category.kind == .category else {
-      self.replyError(to: request, in: id, "Cannot get article data because the specified category could not be found.")
+      self.replyError(to: request, in: id, "That topic isn't there anymore.")
       return
     }
     let number = Int64(request.getField(type: .newsArticleID)?.getInteger() ?? 0)
@@ -92,7 +92,7 @@ extension HotlineServer {
     guard flavor == HotlineServerNewsWire.flavor,
           let article = (try? await self.database.newsArticle(in: category.id, number: number)).map({ self.hidingWords($0) }),
           let body = article.body else {
-      self.replyError(to: request, in: id, "Cannot get article data because an invalid category was specified.")
+      self.replyError(to: request, in: id, "That article isn't there anymore.")
       return
     }
     let found = try? await self.database.newsLinks(in: category.id, number: number, parent: article.parent)
@@ -131,7 +131,7 @@ extension HotlineServer {
       return
     }
     guard case .item(let category, let names) = await self.newsTarget(request.getField(type: .newsPath), from: id), category.kind == .category else {
-      self.replyError(to: request, in: id, "Cannot post article because the specified category could not be found.")
+      self.replyError(to: request, in: id, "That topic isn't there anymore.")
       return
     }
     // As they can now, after finding it.
@@ -143,8 +143,12 @@ extension HotlineServer {
     // thread.
     if category.hasFeed {
       let replyingTo = Int64(request.getField(type: .newsArticleID)?.getInteger() ?? 0)
-      guard replyingTo != 0, (try? await self.database.hasNewsArticle(in: category.id, number: replyingTo)) == true else {
-        self.replyError(to: request, in: id, "Articles in “\(category.name)” come from a feed. You can reply to them.")
+      guard replyingTo != 0 else {
+        self.replyError(to: request, in: id, "Articles in “\(category.name)” come from a feed, so you can only reply to them.")
+        return
+      }
+      guard (try? await self.database.hasNewsArticle(in: category.id, number: replyingTo)) == true else {
+        self.replyError(to: request, in: id, "The article you're replying to isn't there anymore.")
         return
       }
     }
@@ -155,7 +159,7 @@ extension HotlineServer {
     }
     guard let body = self.said(bodyField, limit: Self.newsArticleLimit, from: id).map({ HotlineServerText.text($0, limit: Self.newsArticleLimit) }),
           !body.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      self.replyError(to: request, in: id, "Cannot post article because invalid data was specified.")
+      self.replyError(to: request, in: id, "There's nothing in that article.")
       return
     }
     let title = HotlineServerText.fitting(
@@ -176,7 +180,7 @@ extension HotlineServer {
       self.replyError(to: request, in: id, "That topic has as many articles as this server keeps. Ask an admin to make room.")
       return
     } catch {
-      self.replyError(to: request, in: id, "Cannot post article because the specified category could not be found.")
+      self.replyError(to: request, in: id, "That topic isn't there anymore.")
       return
     }
     self.reply(to: request, in: id)
@@ -196,7 +200,7 @@ extension HotlineServer {
       return
     }
     guard case .item(let category, let names) = await self.newsTarget(request.getField(type: .newsPath), from: id), category.kind == .category else {
-      self.replyError(to: request, in: id, "Cannot delete article because the specified category could not be found.")
+      self.replyError(to: request, in: id, "That topic isn't there anymore.")
       return
     }
     guard self.sessions[id]?.access.contains(.canDeleteNewsArticles) == true else {
@@ -207,7 +211,7 @@ extension HotlineServer {
     let withReplies = (request.getField(type: .newsArticleRecursiveDelete)?.getInteger() ?? 0) != 0
     let title = (try? await self.database.newsArticle(in: category.id, number: number))?.title.text
     guard let title, (try? await self.database.deleteNewsArticle(in: category.id, number: number, withReplies: withReplies)) == true else {
-      self.replyError(to: request, in: id, "Cannot delete article because an invalid category or item was specified.")
+      self.replyError(to: request, in: id, "That article isn't there anymore.")
       return
     }
     self.reply(to: request, in: id)
@@ -226,7 +230,7 @@ extension HotlineServer {
     guard let session = self.sessions[id] else {
       return
     }
-    let what = kind == .bundle ? "news bundle" : "news category"
+    let what = kind == .bundle ? "category" : "topic"
     guard session.access.contains(kind == .bundle ? .canCreateNewsFolders : .canCreateNewsCategories) else {
       self.replyError(to: request, in: id, kind == .bundle ? "You can't make news categories on this server." : "You can't make news topics on this server.")
       return
@@ -236,11 +240,11 @@ extension HotlineServer {
     switch Self.newsName(self.said(field, limit: 1_024, from: id)?.text ?? "") {
     case .success(let named):
       name = named
-    case .failure(.unusableName(let named)):
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(named)” because its name is too long or has characters that can't be used.")
+    case .failure(.unusableName):
+      self.replyError(to: request, in: id, "That name is too long or has characters that can't be used. Names can be up to \(Self.newsNameLimit) characters.")
       return
     case .failure:
-      self.replyError(to: request, in: id, "Cannot create \(what) because it has no name.")
+      self.replyError(to: request, in: id, "A \(what) needs a name.")
       return
     }
     let path = HotlineServerShare.Path(field: request.getField(type: .newsPath))
@@ -252,11 +256,11 @@ extension HotlineServer {
     case .item(let item, let names) where item.kind == .bundle:
       (parent, parentNames) = (item.id, names)
     default:
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because the enclosing bundle could not be found.")
+      self.replyError(to: request, in: id, "The category it goes in isn't there anymore.")
       return
     }
     guard (path?.components.count ?? 0) + 1 <= Self.newsDepthLimit else {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because news can't go any deeper there.")
+      self.replyError(to: request, in: id, "News can't go any deeper there.")
       return
     }
     // As they can now, after finding where it goes.
@@ -265,22 +269,22 @@ extension HotlineServer {
       return
     }
     if let twin = Self.newsTwin(of: name, among: (try? await self.database.newsItems(in: parent)) ?? []) {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because it would be mistaken for “\(twin.name)”.")
+      self.replyError(to: request, in: id, "“\(name)” would be mixed up with “\(twin.name)”, which is already there.")
       return
     }
     do {
       _ = try await self.database.makeNewsItem(kind, named: name, in: parent)
     } catch HotlineServerDatabase.Failure.newsItemExists {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because there is already an item or bundle with that name.")
+      self.replyError(to: request, in: id, "Something named “\(name)” is already there.")
       return
     } catch HotlineServerDatabase.Failure.newsFull {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because this server has as many as it keeps.")
+      self.replyError(to: request, in: id, "This server has as many categories and topics as it can keep.")
       return
     } catch HotlineServerDatabase.Failure.noSuchNewsItem {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because the enclosing bundle could not be found.")
+      self.replyError(to: request, in: id, "The category it goes in isn't there anymore.")
       return
     } catch {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)”.")
+      self.replyError(to: request, in: id, "“\(name)” couldn't be made.")
       return
     }
     self.reply(to: request, in: id)
@@ -303,7 +307,7 @@ extension HotlineServer {
       return
     }
     guard case .item(let item, let names) = await self.newsTarget(request.getField(type: .newsPath), from: id) else {
-      self.replyError(to: request, in: id, "Cannot delete news item because it could not be found.")
+      self.replyError(to: request, in: id, "That category or topic isn't there anymore.")
       return
     }
     guard self.sessions[id]?.access.contains(item.kind == .bundle ? .canDeleteNewsFolders : .canDeleteNewsCategories) == true else {
@@ -313,7 +317,7 @@ extension HotlineServer {
     do {
       try await self.database.deleteNewsItem(id: item.id)
     } catch {
-      self.replyError(to: request, in: id, "News item could not be deleted.")
+      self.replyError(to: request, in: id, "“\(item.name)” couldn't be deleted.")
       return
     }
     self.reply(to: request, in: id)

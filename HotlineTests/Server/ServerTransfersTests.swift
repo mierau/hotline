@@ -102,7 +102,7 @@ struct ServerTransfersTests {
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
 
-    await ServerFilesTests.expect("You aren't allowed to download files.") { _ = try await looker.client.downloadFile(name: "Read Me.txt", path: []) }
+    await ServerFilesTests.expect("You can't download files on this server.") { _ = try await looker.client.downloadFile(name: "Read Me.txt", path: []) }
     await ServerFilesTests.expect("That file or folder can't be found.") { _ = try await guest.client.downloadFile(name: "Missing.txt", path: []) }
     await ServerFilesTests.expect("That file or folder can't be found.") { _ = try await guest.client.downloadFile(name: "Folder", path: []) }
     await ServerFilesTests.expect("You can't see inside drop boxes.") { _ = try await guest.client.downloadFile(name: "Secret.txt", path: ["Drop Box"]) }

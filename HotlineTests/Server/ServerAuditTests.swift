@@ -40,7 +40,7 @@ struct ServerAuditTests {
     defer { Task { await guest.disconnect() } }
     // Anything typed is signing in to an account, and there's no account to sign in to by that name.
     for login in ["guest", "Guest", "ｇｕｅｓｔ"] {
-      await ServerFilesTests.expect("Incorrect login.") {
+      await ServerFilesTests.expect("The login or password is incorrect.") {
         _ = try await local.connect(name: "Typist", login: login, password: "")
       }
     }
@@ -53,7 +53,7 @@ struct ServerAuditTests {
     defer { Task { await admin.disconnect() } }
     // Only from the database itself, as the server won't delete it.
     try await local.database.deleteAccount(login: "guest")
-    await ServerFilesTests.expect("This server doesn't take guests.") {
+    await ServerFilesTests.expect("This server doesn't allow guests.") {
       _ = try await local.connect(name: "Visitor")
     }
   }
@@ -131,7 +131,7 @@ struct ServerAuditTests {
     defer { Task { await mod.disconnect() } }
 
     let patID = try await local.userID(of: "Pat")
-    await ServerFilesTests.expect("Someone else where Pat is can't be disconnected, so Pat can't be banned.") {
+    await ServerFilesTests.expect("Pat can't be banned, because someone else at the same address can't be disconnected.") {
       try await mod.client.disconnectUser(userID: patID, options: .permanentlyBan)
     }
     #expect(!local.server.isBanned("10.0.0.5"))
@@ -347,7 +347,7 @@ struct ServerAuditTests {
     try await admin.client.createUser(name: "Folders", login: "folders", password: "pw", access: HotlineUserAccessOptions.guest.subtracting(.canDownloadFiles).rawValue)
     let folders = try await local.connect(name: "Folders", login: "folders", password: "pw")
     defer { Task { await folders.disconnect() } }
-    await ServerFilesTests.expect("You aren't allowed to download folders.") { _ = try await folders.client.downloadFolder(name: "Stuff", path: []) }
+    await ServerFilesTests.expect("You can't download folders on this server.") { _ = try await folders.client.downloadFolder(name: "Stuff", path: []) }
   }
 
   // MARK: - Transfers
