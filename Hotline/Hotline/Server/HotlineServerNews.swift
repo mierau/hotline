@@ -29,21 +29,35 @@ public struct HotlineServerNewsItem: Sendable, Equatable, Identifiable {
 }
 
 /// An article in a news category.
-struct HotlineServerNewsArticle: Sendable, Equatable {
+public struct HotlineServerNewsArticle: Sendable, Equatable, Identifiable {
   /// Its number in its category, from 1, never used again once it's deleted.
-  let number: Int64
+  public let number: Int64
   /// The article it replies to, or 0 for none.
-  let parent: Int64
+  public let parent: Int64
   let title: HotlineServerText.Said
   /// Who posted it, by the name they showed then.
-  let poster: String
-  let login: String?
-  let address: String?
-  let posted: Date
+  public let poster: String
+  public let login: String?
+  public let address: String?
+  public let posted: Date
   let flags: Int64
   /// What it says, which is only read when it's asked for, and how long it is.
   let body: HotlineServerText.Said?
-  let size: Int
+  public let size: Int
+
+  public var id: Int64 {
+    self.number
+  }
+
+  /// Its title, as the host's shown it.
+  public var titleText: String {
+    self.title.text
+  }
+
+  /// What it says, as the host's shown it, once it's been read, with newlines for its line breaks.
+  public var text: String? {
+    self.body.map { $0.text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") }
+  }
 }
 
 /// News as clients read it: the 323 entries of a bundle's list, and a category's 321 list.

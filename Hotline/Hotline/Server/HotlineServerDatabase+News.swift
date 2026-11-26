@@ -78,10 +78,125 @@ extension HotlineServerDatabase {
     try self.rows("SELECT COUNT(*) FROM news_items") { $0.int(0) }.first ?? 0
   }
 
+  /// The names of the bundles a bundle or category is in, from the top, then its own, or nil when
+  /// it's gone.
+  public func newsPath(of id: Int64) throws -> [String]? {
+    // No deeper than any could be, so nothing made by hand can loop it.
+    let names = try self.rows(
+      "WITH RECURSIVE up(id, parent, name, depth) AS (SELECT id, parent, name, 0 FROM news_items WHERE id = ?1 UNION ALL SELECT n.id, n.parent, n.name, up.depth + 1 FROM news_items n JOIN up ON n.id = up.parent WHERE up.depth < 64) SELECT name FROM up ORDER BY depth DESC",
+      [.integer(id)]
+    ) { $0.text(0) ?? "" }
+    return names.isEmpty ? nil : names
+  }
+
+  /// Every bundle, with the names of those it's in, from the top, then its own, in order by them.
+  public func newsBundles() throws -> [(id: Int64, path: [String])] {
+    let rows = try self.rows("SELECT id, parent, name FROM news_items WHERE kind = 2") { row in
+      (id: row.int64(0), parent: row.int64(1), name: row.text(2) ?? "")
+    }
+    let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    // No more steps up than news goes, so nothing made by hand can loop it.
+    func path(of id: Int64) -> [String]? {
+      var names: [String] = []
+      var current = id
+      while current != 0 {
+        guard let row = byID[current], names.count < 64 else {
+          return nil
+        }
+        names.append(row.name)
+        current = row.parent
+      }
+      return names.reversed()
+    }
+    return rows.compactMap { row in path(of: row.id).map { (id: row.id, path: $0) } }
+      .sorted { $0.path.lexicographicallyPrecedes($1.path) { $0.localizedStandardCompare($1) == .orderedAscending } }
+  }
+
+  /// How many levels down a bundle or category is, counting it, or 0 for the top: what's made in
+  /// it goes one deeper.
+  func newsDepth(of id: Int64) throws -> Int {
+    id == 0 ? 0 : try self.newsPath(of: id)?.count ?? 0
+  }
+
+  /// How many levels a bundle or category takes, with everything in it, counting it.
+  func newsHeight(of id: Int64) throws -> Int {
+    try self.rows(
+      "WITH RECURSIVE down(id, depth) AS (SELECT ?1, 1 UNION ALL SELECT n.id, down.depth + 1 FROM news_items n JOIN down ON n.parent = down.id WHERE down.depth < 64) SELECT MAX(depth) FROM down",
+      [.integer(id)]
+    ) { $0.int(0) }.first ?? 1
+  }
+
+  /// Whether `id` is `outer`, or anything in it.
+  func newsItem(_ id: Int64, isWithin outer: Int64) throws -> Bool {
+    try !self.rows(
+      "WITH RECURSIVE up(id, depth) AS (SELECT ?1, 0 UNION ALL SELECT n.parent, up.depth + 1 FROM news_items n JOIN up ON n.id = up.id WHERE up.id != 0 AND up.depth < 64) SELECT 1 FROM up WHERE id = ?2 LIMIT 1",
+      [.integer(id), .integer(outer)]
+    ) { $0.int(0) }.isEmpty
+  }
+
+  /// Renames a bundle or category, giving it back as it is now. Throws `newsItemExists` when
+  /// something else in its bundle has that name, in any case, and `noSuchNewsItem` when it's gone.
+  func renameNewsItem(id: Int64, to name: String) throws -> HotlineServerNewsItem {
+    do {
+      try self.run("UPDATE news_items SET name = ?2, name_key = ?3 WHERE id = ?1", [.integer(id), .text(name), .text(Self.newsKey(for: name))])
+    } catch Failure.sqlite(let code, _) where code & 0xFF == 19 {
+      // SQLITE_CONSTRAINT: the name's taken.
+      throw Failure.newsItemExists
+    }
+    guard let item = try self.newsItem(id: id) else {
+      throw Failure.noSuchNewsItem
+    }
+    return item
+  }
+
+  /// Moves a bundle or category, with everything in it, into a bundle, or to the top for 0, giving
+  /// it back as it is now. Throws `noSuchNewsItem` when either's gone, or where it's going isn't a
+  /// bundle, `newsMoveInside` for a bundle going into itself or what's in it, `newsTooDeep` when
+  /// what's in it would go deeper than news goes, `newsFull` when there's no room there, and
+  /// `newsItemExists` when something there has its name, in any case, all as it's moved, so
+  /// nothing done meanwhile can get past them.
+  func moveNewsItem(id: Int64, into parent: Int64) throws -> HotlineServerNewsItem {
+    var moved: HotlineServerNewsItem?
+    try self.transaction {
+      guard let item = try self.newsItem(id: id) else {
+        throw Failure.noSuchNewsItem
+      }
+      guard item.parent != parent else {
+        moved = item
+        return
+      }
+      if parent != 0 {
+        guard try self.newsItem(id: parent)?.kind == .bundle else {
+          throw Failure.noSuchNewsItem
+        }
+        guard try !self.newsItem(parent, isWithin: id) else {
+          throw Failure.newsMoveInside
+        }
+      }
+      guard try self.newsDepth(of: parent) + self.newsHeight(of: id) <= HotlineServer.newsDepthLimit else {
+        throw Failure.newsTooDeep
+      }
+      let inParent = try self.rows("SELECT COUNT(*) FROM news_items WHERE parent = ?1", [.integer(parent)]) { $0.int(0) }.first ?? 0
+      guard inParent < HotlineServer.newsItemsPerBundle else {
+        throw Failure.newsFull
+      }
+      do {
+        try self.run("UPDATE news_items SET parent = ?2 WHERE id = ?1", [.integer(id), .integer(parent)])
+      } catch Failure.sqlite(let code, _) where code & 0xFF == 19 {
+        throw Failure.newsItemExists
+      }
+      moved = try self.newsItem(id: id)
+    }
+    guard let moved else {
+      throw Failure.noSuchNewsItem
+    }
+    return moved
+  }
+
   // MARK: - Articles
 
   /// A category's articles, without what they say, by number.
-  func newsArticles(in category: Int64) throws -> [HotlineServerNewsArticle] {
+  public func newsArticles(in category: Int64) throws -> [HotlineServerNewsArticle] {
     try self.rows(
       "SELECT number, parent, title, title_original, original_encoding, poster, login, address, posted, flags, size FROM news_articles WHERE topic = ?1 ORDER BY number",
       [.integer(category)]
@@ -96,7 +211,7 @@ extension HotlineServerDatabase {
   }
 
   /// An article, with what it says.
-  func newsArticle(in category: Int64, number: Int64) throws -> HotlineServerNewsArticle? {
+  public func newsArticle(in category: Int64, number: Int64) throws -> HotlineServerNewsArticle? {
     try self.rows(
       "SELECT number, parent, title, title_original, original_encoding, poster, login, address, posted, flags, body, body_original, size FROM news_articles WHERE topic = ?1 AND number = ?2",
       [.integer(category), .integer(number)]

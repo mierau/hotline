@@ -620,6 +620,37 @@ enum HostGuestAccess {
     }
   }
 
+  /// With news: "Can read and post articles", or "Can read articles, but not post", and anything
+  /// more they can do, as deleting articles, or making and deleting topics.
+  static func news(_ access: HotlineUserAccessOptions) -> String {
+    let reads = access.contains(.canReadMessageBoard)
+    let posts = access.contains(.canPostMessageBoard)
+    var verbs: [String] = []
+    if reads {
+      verbs.append("read")
+    }
+    if posts {
+      verbs.append("post")
+    }
+    if access.contains(.canDeleteNewsArticles) {
+      verbs.append("delete")
+    }
+    var can: [String] = verbs.isEmpty ? [] : [Self.list(verbs) + " articles"]
+    if !access.isDisjoint(with: [.canCreateNewsCategories, .canCreateNewsFolders, .canDeleteNewsCategories, .canDeleteNewsFolders]) {
+      can.append("make and delete topics")
+    }
+    let cannot = [reads ? nil : "read", posts ? nil : "post"].compactMap { $0 }
+    guard !can.isEmpty else {
+      return "Can't read or post articles"
+    }
+    var line = "Can " + can.joined(separator: ", and ")
+    if !cannot.isEmpty {
+      // Articles, as they're what's read and posted, named when nothing's been said of them yet.
+      line += ", but not " + cannot.joined(separator: " or ") + (verbs.isEmpty ? " articles" : reads ? "" : " them")
+    }
+    return line
+  }
+
   /// "a", "a and b", "a, b and c".
   private static func list(_ items: [String]) -> String {
     guard items.count > 1 else {

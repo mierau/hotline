@@ -348,6 +348,125 @@ struct ServerNewsTests {
     #expect(contents.newsArticles.map(\.article.parent) == [0, 1, 0, 0])
   }
 
+  @Test func newsTurnedOffListsNothingRefusesTheRestAndKeepsItAll() async throws {
+    let local = try await LocalServer.start { $0.hasNews = false }
+    defer { Task { await local.stop() } }
+    let admin = try await local.connectAsAdmin()
+    defer { Task { await admin.disconnect() } }
+
+    // The top lists nothing, rather than refusing, as Hotline waits for good on a refusal there.
+    #expect(try await admin.client.getNewsCategories().isEmpty)
+    let off = "This server's news is off."
+    await ServerFilesTests.expect(off) { _ = try await admin.client.getNewsArticles(path: ["General"]) }
+    await ServerFilesTests.expect(off) { _ = try await admin.client.getNewsArticle(id: 1, path: ["General"]) }
+    await ServerFilesTests.expect(off) { try await admin.client.postNewsArticle(title: "Hi", text: "Hello", path: ["General"]) }
+    await ServerFilesTests.expect(off) { try await admin.client.deleteNewsArticle(id: 1, path: ["General"]) }
+    await ServerFilesTests.expect(off) { try await admin.client.newNewsFolder(name: "Games") }
+    await ServerFilesTests.expect(off) { try await admin.client.newNewsCategory(name: "Chess") }
+    await ServerFilesTests.expect(off) { try await admin.client.deleteNewsItem(path: ["General"]) }
+
+    // On again, all of it's there, as it was.
+    var configuration = local.configuration
+    configuration.hasNews = true
+    try await local.server.update(configuration)
+    #expect(try await admin.client.getNewsCategories().map(\.name) == ["General"])
+    try await admin.client.postNewsArticle(title: "Hi", text: "Hello", path: ["General"])
+    #expect(try await admin.client.getNewsArticles(path: ["General"]).map(\.title) == ["Hi"])
+  }
+
+  // MARK: - The Host, from the App
+
+  @Test func theHostMakesRenamesMovesAndDeletesWhatsInTheNews() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let database = local.database
+    typealias Failure = HotlineServer.NewsEditFailure
+    func names(in parent: Int64) async throws -> [String] {
+      try await database.newsItems(in: parent).map(\.name)
+    }
+
+    // Made as anyone's are, tidied, with every rule of 381 and 382.
+    let games = try await server.makeNewsItem(.bundle, named: "  Games ", in: 0)
+    #expect(games.name == "Games")
+    let chess = try await server.makeNewsItem(.category, named: "Chess", in: games.id)
+    #expect(try await names(in: games.id) == ["Chess"])
+    await #expect(throws: Failure.nameTaken("general")) { try await server.makeNewsItem(.category, named: "general", in: 0) }
+    await #expect(throws: Failure.noName) { try await server.makeNewsItem(.category, named: "   ", in: 0) }
+    await #expect(throws: Failure.unusableName("ab")) { try await server.makeNewsItem(.category, named: "a\u{7}b", in: 0) }
+    await #expect(throws: Failure.unusableName(String(repeating: "x", count: 64))) {
+      try await server.makeNewsItem(.category, named: String(repeating: "x", count: 65), in: 0)
+    }
+    // Only in a category, not a topic.
+    await #expect(throws: Failure.gone) { try await server.makeNewsItem(.category, named: "Openings", in: chess.id) }
+    // Not one classic Hotline couldn't tell from what's there, as "✓" is "?" in Mac OS Roman.
+    _ = try await server.makeNewsItem(.category, named: "Puzzles ?", in: games.id)
+    await #expect(throws: Failure.mistakenFor("Puzzles ✓", "Puzzles ?")) { try await server.makeNewsItem(.category, named: "Puzzles ✓", in: games.id) }
+
+    // Renamed, in any case but another's, and as clients then list it.
+    let renamed = try await server.renameNewsItem(chess, to: "Chess Club")
+    #expect(renamed.name == "Chess Club")
+    #expect(try await server.renameNewsItem(renamed, to: "chess club").name == "chess club")
+    await #expect(throws: Failure.nameTaken("Puzzles ?")) { try await server.renameNewsItem(renamed, to: "Puzzles ?") }
+    await #expect(throws: Failure.mistakenFor("Puzzles ✓", "Puzzles ?")) { try await server.renameNewsItem(renamed, to: "Puzzles ✓") }
+    let admin = try await local.connectAsAdmin()
+    defer { Task { await admin.disconnect() } }
+    #expect(try await admin.client.getNewsCategories(path: ["Games"]).map(\.name) == ["chess club", "Puzzles ?"])
+
+    // Moved with everything in it, to the top, or into a category, but not into a topic, itself,
+    // what's in it, or beside something with its name.
+    let board = try await server.makeNewsItem(.bundle, named: "Board", in: games.id)
+    _ = try await server.makeNewsItem(.category, named: "Go", in: board.id)
+    try await server.moveNewsItems([board], into: 0)
+    #expect(try await names(in: 0) == ["Board", "Games", "General"])
+    #expect(try await names(in: board.id) == ["Go"])
+    await #expect(throws: Failure.gone) { try await server.moveNewsItems([games], into: chess.id) }
+    await #expect(throws: Failure.intoItself) { try await server.moveNewsItems([games], into: games.id) }
+    let deep = try await server.makeNewsItem(.bundle, named: "Deep", in: games.id)
+    await #expect(throws: Failure.intoItself) { try await server.moveNewsItems([games], into: deep.id) }
+    let general = try #require(try await database.newsItems(in: 0).first { $0.name == "General" })
+    _ = try await server.makeNewsItem(.category, named: "General", in: board.id)
+    await #expect(throws: Failure.nameTaken("General")) { try await server.moveNewsItems([general], into: board.id) }
+    #expect(try await names(in: 0) == ["Board", "Games", "General"])
+
+    // No deeper than news goes: eight levels, counting the topic at the bottom. Board and its
+    // topic take two, so they fit in the sixth level down, and not the seventh.
+    var levels: [Int64] = []
+    for level in 1...7 {
+      levels.append(try await server.makeNewsItem(.bundle, named: "Level \(level)", in: levels.last ?? 0).id)
+    }
+    await #expect(throws: Failure.tooDeep) { try await server.moveNewsItems([board], into: levels[6]) }
+    try await server.moveNewsItems([board], into: levels[5])
+    #expect(try await database.newsPath(of: board.id)?.count == 7)
+    try await server.moveNewsItems([board], into: levels[1])
+    #expect(try await database.newsPath(of: board.id) == ["Level 1", "Level 2", "Board"])
+
+    // Deleted with everything in it, and an article with its replies.
+    try await admin.client.postNewsArticle(title: "Opening", text: "e4", path: ["Games", "chess club"])
+    try await admin.client.postNewsArticle(title: "Re: Opening", text: "e5", path: ["Games", "chess club"], parentID: 1)
+    try await admin.client.postNewsArticle(title: "Endgame", text: "Kd6", path: ["Games", "chess club"])
+    try await server.deleteNewsArticles([(chess.id, 1), (chess.id, 2)])
+    #expect(try await database.newsArticles(in: chess.id).map(\.titleText) == ["Endgame"])
+    // Deep's in Games, so it's gone by the time it's reached.
+    try await server.deleteNewsItems([games, deep])
+    #expect(try await names(in: 0) == ["General", "Level 1"])
+    #expect(try await database.newsItem(id: chess.id) == nil)
+
+    // All of it as yours, in Activity.
+    await server.writeActivity()
+    let lines = try await database.activity(of: nil, limit: 100).filter { $0.actor == HotlineServerVisitor.host }.map { HostActivityText.line(for: $0, shownFor: nil) }
+    let titles = lines.map(\.title)
+    #expect(titles.contains("You made the category “Games”"))
+    #expect(titles.contains("You renamed the topic “Chess” to “Chess Club”"))
+    #expect(titles.contains("You moved the category “Board” to the top of News"))
+    #expect(titles.contains("You moved the category “Board” into “Level 1/Level 2”"))
+    #expect(titles.filter { $0 == "You deleted the category “Deep”" }.isEmpty)
+    #expect(titles.contains("You deleted the article “Opening”"))
+    #expect(titles.contains("You deleted the category “Games”"))
+    #expect(lines.first { $0.title == "You moved the category “Board” to the top of News" }?.subtitle == "From “Games”")
+    #expect(lines.first { $0.title == "You renamed the topic “Chess” to “Chess Club”" }?.subtitle == "In “Games”")
+  }
+
   // MARK: -
 
   /// A news path, as clients send one.

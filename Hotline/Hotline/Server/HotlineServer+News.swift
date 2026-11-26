@@ -15,16 +15,18 @@ extension HotlineServer {
   /// The most articles a category holds, and the most one says, in bytes.
   static let newsArticlesPerCategory = 5_000
   static let newsArticleLimit = HotlineTransactionField.maximumDataSize
+  /// What anyone who asks for anything in the news but its top is told while it's off.
+  static let newsIsOff = "This server's news is off."
 
   // MARK: - Reading
 
   /// 370: what's in a bundle, or at the top: a 323 field for each. Without access to read news,
-  /// it's empty, rather than refused, as Hotline waits for good on a refusal.
+  /// or while it's off, it's empty, rather than refused, as Hotline waits for good on a refusal.
   func listNews(_ request: HotlineTransaction, from id: Int) async {
     guard let session = self.sessions[id] else {
       return
     }
-    guard session.access.contains(.canReadMessageBoard) else {
+    guard self.configuration.hasNews, session.access.contains(.canReadMessageBoard) else {
       self.reply(to: request, in: id)
       return
     }
@@ -51,6 +53,9 @@ extension HotlineServer {
 
   /// 371: a category's articles, as one 321 field.
   func listArticles(_ request: HotlineTransaction, from id: Int) async {
+    guard self.newsIsOn(request, from: id) else {
+      return
+    }
     guard self.canReadNews(request, from: id) else {
       return
     }
@@ -70,6 +75,9 @@ extension HotlineServer {
   /// 400: an article: what it says, as plain text, its title, poster and date, and where it is
   /// among the rest.
   func readArticle(_ request: HotlineTransaction, from id: Int) async {
+    guard self.newsIsOn(request, from: id) else {
+      return
+    }
     guard self.canReadNews(request, from: id) else {
       return
     }
@@ -110,6 +118,9 @@ extension HotlineServer {
 
   /// 410: an article, in a category, replying to another, or starting a thread of its own.
   func postArticle(_ request: HotlineTransaction, from id: Int) async {
+    guard self.newsIsOn(request, from: id) else {
+      return
+    }
     guard let session = self.sessions[id] else {
       return
     }
@@ -163,6 +174,9 @@ extension HotlineServer {
 
   /// 411: an article, with its replies, or without, as asked.
   func deleteArticle(_ request: HotlineTransaction, from id: Int) async {
+    guard self.newsIsOn(request, from: id) else {
+      return
+    }
     guard let session = self.sessions[id] else {
       return
     }
@@ -195,6 +209,9 @@ extension HotlineServer {
 
   /// 381: a bundle, named in 201, in another, or at the top. 382: a category, named in 322.
   func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, _ request: HotlineTransaction, from id: Int) async {
+    guard self.newsIsOn(request, from: id) else {
+      return
+    }
     guard let session = self.sessions[id] else {
       return
     }
@@ -204,14 +221,15 @@ extension HotlineServer {
       return
     }
     let field = request.getField(type: kind == .bundle ? .fileName : .newsCategoryName)
-    let said = self.said(field, limit: 1_024, from: id)
-    let name = HotlineServerText.name(said?.text ?? "", limit: (characters: Self.newsNameLimit, bytes: HotlineServerNewsWire.stringLimit))
-    guard let said, !name.isEmpty else {
-      self.replyError(to: request, in: id, "Cannot create \(what) because it has no name.")
+    let name: String
+    switch Self.newsName(self.said(field, limit: 1_024, from: id)?.text ?? "") {
+    case .success(let named):
+      name = named
+    case .failure(.unusableName(let named)):
+      self.replyError(to: request, in: id, "Cannot create \(what) “\(named)” because its name is too long or has characters that can't be used.")
       return
-    }
-    guard name == said.text.trimmingCharacters(in: .whitespaces) else {
-      self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because its name is too long or has characters that can't be used.")
+    case .failure:
+      self.replyError(to: request, in: id, "Cannot create \(what) because it has no name.")
       return
     }
     let path = HotlineServerShare.Path(field: request.getField(type: .newsPath))
@@ -235,10 +253,7 @@ extension HotlineServer {
       self.replyError(to: request, in: id, kind == .bundle ? "You can't make news categories on this server." : "You can't make news topics on this server.")
       return
     }
-    // Not one that classic clients, and Hotline's own paths, couldn't tell from what's there, as
-    // both write names in Mac OS Roman, with "?" for what it can't spell.
-    let roman = HotlineTextEncoding.macOSRoman.bytes(name)
-    if let twin = ((try? await self.database.newsItems(in: parent)) ?? []).first(where: { HotlineTextEncoding.macOSRoman.bytes($0.name) == roman && Self.newsKey($0.name) != Self.newsKey(name) }) {
+    if let twin = Self.newsTwin(of: name, among: (try? await self.database.newsItems(in: parent)) ?? []) {
       self.replyError(to: request, in: id, "Cannot create \(what) “\(name)” because it would be mistaken for “\(twin.name)”.")
       return
     }
@@ -266,6 +281,9 @@ extension HotlineServer {
   /// 380: a bundle or category, with everything in it, by its path. Whether it's there isn't
   /// said to someone who can delete neither.
   func deleteNewsItem(_ request: HotlineTransaction, from id: Int) async {
+    guard self.newsIsOn(request, from: id) else {
+      return
+    }
     guard let session = self.sessions[id] else {
       return
     }
@@ -293,7 +311,209 @@ extension HotlineServer {
     }
   }
 
+  // MARK: - For the App
+
+  /// Makes a category, which the protocol calls a bundle, or a topic, which it calls a category,
+  /// in a bundle, or at the top for 0, as the server's host can, by a name tidied as anyone's is,
+  /// noting it, and gives it back.
+  @discardableResult
+  public func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named typed: String, in parent: Int64) async throws -> HotlineServerNewsItem {
+    let name = try Self.newsName(typed).get()
+    let place = try await self.newsBundlePath(parent)
+    guard place.count + 1 <= Self.newsDepthLimit else {
+      throw NewsEditFailure.tooDeep
+    }
+    if let twin = Self.newsTwin(of: name, among: try await self.database.newsItems(in: parent)) {
+      throw NewsEditFailure.mistakenFor(name, twin.name)
+    }
+    let item: HotlineServerNewsItem
+    do {
+      item = try await self.database.makeNewsItem(kind, named: name, in: parent)
+    } catch {
+      throw Self.newsEditFailure(error, name: name)
+    }
+    self.noteNewsEdit(.newsItemMade, (place + [name]).joined(separator: "/"), Self.newsWord(for: kind))
+    return item
+  }
+
+  /// Renames a category or topic, as the server's host can, by a name tidied as anyone's is,
+  /// noting it, and gives it back as it is now. Clients see the new name when they next list it.
+  @discardableResult
+  public func renameNewsItem(_ item: HotlineServerNewsItem, to typed: String) async throws -> HotlineServerNewsItem {
+    let name = try Self.newsName(typed).get()
+    guard let current = try await self.database.newsItem(id: item.id), let path = try await self.database.newsPath(of: item.id) else {
+      throw NewsEditFailure.gone
+    }
+    guard name != current.name else {
+      return current
+    }
+    if let twin = Self.newsTwin(of: name, among: try await self.database.newsItems(in: current.parent), except: current.id) {
+      throw NewsEditFailure.mistakenFor(name, twin.name)
+    }
+    let renamed: HotlineServerNewsItem
+    do {
+      renamed = try await self.database.renameNewsItem(id: current.id, to: name)
+    } catch {
+      throw Self.newsEditFailure(error, name: name)
+    }
+    self.noteNewsEdit(.newsItemRenamed, path.joined(separator: "/"), name, Self.newsWord(for: current.kind))
+    return renamed
+  }
+
+  /// Moves categories and topics, with everything in them, into a category, or to the top for 0,
+  /// as the server's host can, noting each. It stops at the first that can't go, saying why, with
+  /// those before it moved. Clients see them where they are when they next list them.
+  public func moveNewsItems(_ items: [HotlineServerNewsItem], into parent: Int64) async throws {
+    let place = try await self.newsBundlePath(parent)
+    for item in items {
+      guard let current = try await self.database.newsItem(id: item.id), let path = try await self.database.newsPath(of: item.id) else {
+        throw NewsEditFailure.gone
+      }
+      guard current.parent != parent else {
+        continue
+      }
+      if let twin = Self.newsTwin(of: current.name, among: try await self.database.newsItems(in: parent), except: current.id) {
+        throw NewsEditFailure.mistakenFor(current.name, twin.name)
+      }
+      do {
+        _ = try await self.database.moveNewsItem(id: current.id, into: parent)
+      } catch {
+        throw Self.newsEditFailure(error, name: current.name)
+      }
+      self.noteNewsEdit(.newsItemMoved, path.joined(separator: "/"), place.joined(separator: "/"), Self.newsWord(for: current.kind))
+    }
+  }
+
+  /// Deletes categories and topics, with everything in them, as the server's host can, noting
+  /// each. One that's already gone, as it was in one deleted before it, is passed over.
+  public func deleteNewsItems(_ items: [HotlineServerNewsItem]) async throws {
+    for item in items {
+      guard let path = try await self.database.newsPath(of: item.id) else {
+        continue
+      }
+      try await self.database.deleteNewsItem(id: item.id)
+      self.noteNewsEdit(.newsItemDeleted, path.joined(separator: "/"), Self.newsWord(for: item.kind))
+    }
+  }
+
+  /// Deletes articles from topics, each with its replies, as Hotline's own delete does, as the
+  /// server's host can, noting each. One that's already gone, as it replied to one deleted before
+  /// it, is passed over.
+  public func deleteNewsArticles(_ articles: [(topic: Int64, number: Int64)]) async throws {
+    for (topic, number) in articles {
+      guard let path = try await self.database.newsPath(of: topic),
+            let article = try await self.database.newsArticle(in: topic, number: number),
+            try await self.database.deleteNewsArticle(in: topic, number: number, withReplies: true) else {
+        continue
+      }
+      self.noteNewsEdit(.articleDeleted, path.joined(separator: "/"), article.title.text, "replies")
+    }
+  }
+
+  /// Why something in the news couldn't be made, renamed, moved or deleted from the app.
+  public enum NewsEditFailure: LocalizedError, Equatable {
+    /// There's no name.
+    case noName
+    /// It's too long, or has characters that can't be used, tidied as it would have been kept.
+    case unusableName(String)
+    /// Something there already has that name, in any case.
+    case nameTaken(String)
+    /// It would be mistaken for something there, as classic Hotline writes names.
+    case mistakenFor(String, String)
+    /// News can't go any deeper there.
+    case tooDeep
+    /// There's no room for more there, or in all.
+    case full
+    /// A category can't go into itself, or into what's in it.
+    case intoItself
+    /// It, or where it was going, is no longer in the news.
+    case gone
+
+    public var errorDescription: String? {
+      switch self {
+      case .noName:
+        "Give it a name."
+      case .unusableName(let name):
+        "“\(name)” is too long, or has characters that can't be used."
+      case .nameTaken(let name):
+        "There's already something called “\(name)” there."
+      case .mistakenFor(let name, let twin):
+        "“\(name)” would look the same as “\(twin)” in classic Hotline."
+      case .tooDeep:
+        "News can't go any deeper there."
+      case .full:
+        "There's no room for more there."
+      case .intoItself:
+        "A category can't go inside itself."
+      case .gone:
+        "It's no longer in your server's news."
+      }
+    }
+  }
+
   // MARK: -
+
+  /// A name for a category or topic as it's typed, tidied as names in the news are kept, or why
+  /// it can't be one: there's none, or tidying takes more out than spaces around it, as it's too
+  /// long or has characters that can't be used.
+  static func newsName(_ typed: String) -> Result<String, NewsEditFailure> {
+    let name = HotlineServerText.name(typed, limit: (characters: Self.newsNameLimit, bytes: HotlineServerNewsWire.stringLimit))
+    guard !name.isEmpty else {
+      return .failure(.noName)
+    }
+    guard name == typed.trimmingCharacters(in: .whitespaces) else {
+      return .failure(.unusableName(name))
+    }
+    return .success(name)
+  }
+
+  /// Something among `items`, but `except`, that classic clients, and Hotline's own paths,
+  /// couldn't tell from `name`, as both write names in Mac OS Roman, with "?" for what it can't
+  /// spell, when it isn't the same name.
+  static func newsTwin(of name: String, among items: [HotlineServerNewsItem], except: Int64? = nil) -> HotlineServerNewsItem? {
+    let roman = HotlineTextEncoding.macOSRoman.bytes(name)
+    return items.first { $0.id != except && HotlineTextEncoding.macOSRoman.bytes($0.name) == roman && Self.newsKey($0.name) != Self.newsKey(name) }
+  }
+
+  /// The names on the way to a bundle, its own last, or none for the top. Throws `gone` when it's
+  /// not a bundle in the news.
+  private func newsBundlePath(_ id: Int64) async throws -> [String] {
+    guard id != 0 else {
+      return []
+    }
+    guard try await self.database.newsItem(id: id)?.kind == .bundle, let path = try await self.database.newsPath(of: id) else {
+      throw NewsEditFailure.gone
+    }
+    return path
+  }
+
+  /// What the database said, as the host's told it.
+  private static func newsEditFailure(_ error: any Error, name: String) -> any Error {
+    switch error as? HotlineServerDatabase.Failure {
+    case .newsItemExists:
+      NewsEditFailure.nameTaken(name)
+    case .noSuchNewsItem:
+      NewsEditFailure.gone
+    case .newsFull:
+      NewsEditFailure.full
+    case .newsMoveInside:
+      NewsEditFailure.intoItself
+    case .newsTooDeep:
+      NewsEditFailure.tooDeep
+    default:
+      error
+    }
+  }
+
+  /// What the host did to the news, for the activity, as theirs.
+  private func noteNewsEdit(_ kind: HotlineServerActivity.Kind, _ parts: String...) {
+    self.activity.note(HotlineServerActivity(kind: kind, detail: HotlineServerActivity.detail(parts), actor: HotlineServerVisitor.host))
+  }
+
+  /// What Hotline calls each kind: a bundle's a category, and a category a topic.
+  static func newsWord(for kind: HotlineServerNewsItem.Kind) -> String {
+    kind == .bundle ? "category" : "topic"
+  }
 
   /// What a news path in a request leads to.
   enum NewsTarget {
@@ -334,6 +554,15 @@ extension HotlineServer {
   /// How names are told apart in news, as the database does.
   static func newsKey(_ name: String) -> String {
     HotlineServerDatabase.newsKey(for: name)
+  }
+
+  /// Whether there's news, saying it's off when there isn't.
+  private func newsIsOn(_ request: HotlineTransaction, from id: Int) -> Bool {
+    guard self.configuration.hasNews else {
+      self.replyError(to: request, in: id, Self.newsIsOff)
+      return false
+    }
+    return true
   }
 
   /// Whether someone can read news, saying why not when they can't.

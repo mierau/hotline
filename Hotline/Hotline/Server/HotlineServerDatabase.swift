@@ -27,6 +27,10 @@ public actor HotlineServerDatabase {
     case noSuchNewsItem
     /// The news has as much as a server keeps, there or in all.
     case newsFull
+    /// A bundle can't go into itself, or into what's in it.
+    case newsMoveInside
+    /// What's in it would go deeper than news goes.
+    case newsTooDeep
   }
 
   /// The version the tables are at, as `user_version`.

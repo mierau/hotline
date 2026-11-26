@@ -38,6 +38,10 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   /// Whether there's a message board. Off, nothing's read from it or posted to it, and its posts are
   /// kept for when it's on again.
   public var hasMessageBoard: Bool = true
+  /// Whether there's news. Off, the top of it lists nothing, nothing else in it's read, posted or
+  /// changed by anyone connected, its feeds aren't checked, and it's all kept for when it's on
+  /// again.
+  public var hasNews: Bool = true
   /// Whether swearing and slurs are hidden from everyone, in what the server sends: chat, private
   /// messages, names, and the board's posts and news's articles. What's kept stays as written.
   public var hidesOffensiveWords: Bool = false
@@ -438,6 +442,7 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
     self.allowsGuests = try container.decodeIfPresent(Bool.self, forKey: .allowsGuests) ?? defaults.allowsGuests
     self.hidesOffensiveWords = try container.decodeIfPresent(Bool.self, forKey: .hidesOffensiveWords) ?? defaults.hidesOffensiveWords
     self.hasMessageBoard = try container.decodeIfPresent(Bool.self, forKey: .hasMessageBoard) ?? defaults.hasMessageBoard
+    self.hasNews = try container.decodeIfPresent(Bool.self, forKey: .hasNews) ?? defaults.hasNews
     self.advertisesOnNetwork = try container.decodeIfPresent(Bool.self, forKey: .advertisesOnNetwork) ?? defaults.advertisesOnNetwork
     self.listsOnTrackers = try container.decodeIfPresent(Bool.self, forKey: .listsOnTrackers) ?? defaults.listsOnTrackers
     self.trackers = Array((try container.decodeIfPresent([Tracker].self, forKey: .trackers) ?? defaults.trackers).prefix(Self.maxTrackers))

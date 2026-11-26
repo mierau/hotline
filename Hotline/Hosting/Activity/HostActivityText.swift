@@ -192,7 +192,7 @@ enum HostActivityText {
       let replies = entry.kind == .articleDeleted && parts.count > 2 && parts[2] == "replies" ? "with its replies" : nil
       return HostActivityLine(
         symbol: entry.kind == .articlePosted ? "newspaper" : "trash",
-        title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
+        title: everyone ? "\(self.newsDoer(of: entry, subject)) \(self.lowercasedFirst(line))" : line,
         subtitle: self.joined(self.newsPlace(parts.first ?? ""), replies)
       )
     case .newsItemMade, .newsItemDeleted:
@@ -204,9 +204,21 @@ enum HostActivityText {
       let inside = path.split(separator: "/").dropLast().joined(separator: "/")
       return HostActivityLine(
         symbol: entry.kind == .newsItemMade ? (what == "category" ? "folder.badge.plus" : "newspaper") : "trash",
-        title: everyone ? "\(subject) \(self.lowercasedFirst(line))" : line,
+        title: everyone ? "\(self.newsDoer(of: entry, subject)) \(self.lowercasedFirst(line))" : line,
         subtitle: self.joined(inside.isEmpty ? "In News" : "In “\(inside)”", entry.kind == .newsItemDeleted ? "with everything in it" : nil)
       )
+    case .newsItemRenamed, .newsItemMoved:
+      // The path before, then the new name, or where it went, then which it is.
+      let parts = entry.parts
+      let path = parts.first ?? ""
+      let name = path.split(separator: "/").last.map(String.init) ?? path
+      let inside = path.split(separator: "/").dropLast().joined(separator: "/")
+      let what = parts.count > 2 && parts[2] == "category" ? "category" : "topic"
+      let to = parts.count > 1 ? parts[1] : ""
+      let (symbol, line, subtitle) = entry.kind == .newsItemRenamed
+        ? ("pencil", "Renamed the \(what) “\(name)” to “\(to)”", inside.isEmpty ? "In News" : "In “\(inside)”")
+        : ("folder", "Moved the \(what) “\(name)” " + (to.isEmpty ? "to the top of News" : "into “\(to)”"), inside.isEmpty ? "From the top of News" : "From “\(inside)”")
+      return HostActivityLine(symbol: symbol, title: everyone ? "\(self.newsDoer(of: entry, subject)) \(self.lowercasedFirst(line))" : line, subtitle: subtitle)
 
     case .fileDeleted, .fileRenamed, .fileMoved, .folderMade:
       let parts = entry.parts
@@ -284,6 +296,12 @@ enum HostActivityText {
   /// Where an article is in the news, by its topic's path.
   private static func newsPlace(_ path: String) -> String {
     path.isEmpty ? "In News" : "In “\(path)”"
+  }
+
+  /// Who did something to the news: "You", for what the host did in Settings, which is noted
+  /// about no one, and otherwise whoever's it's about.
+  private static func newsDoer(of entry: HotlineServerActivity, _ subject: String) -> String {
+    entry.visitor == nil && entry.actor == HotlineServerVisitor.host ? "You" : subject
   }
 
   /// The first line of what someone wrote with something in it, as a glimpse of it.

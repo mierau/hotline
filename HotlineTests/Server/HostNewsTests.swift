@@ -23,27 +23,28 @@ struct HostNewsTests {
 
     await host.countNews()
     #expect(host.boardSummary == "No posts yet")
-    #expect(host.newsSummary == "No board posts, 1 topic")
+    #expect(host.newsSummary == "1 topic, no articles")
     let server = try await host.prepare()
     for text in ["First", "Second", "Third"] {
       _ = try await server.database.addBoardPost(name: "Ada", login: nil, address: nil, said: HotlineServerText.Said(text))
     }
     await host.countNews()
     #expect(host.boardSummary == "3 posts")
-    #expect(host.newsSummary == "3 board posts, 1 topic")
 
     let posts = await host.boardPosts(limit: 2)
     #expect(posts.map(\.text) == ["Third", "Second"])
     let version = host.activityVersion
     try await host.deleteBoardPost(try #require(posts.last))
     #expect(host.boardSummary == "2 posts")
-    #expect(host.newsSummary == "2 board posts, 1 topic")
     #expect(host.activityVersion != version)
     try await host.clearBoard()
     #expect(host.boardSummary == "No posts yet")
-    #expect(host.newsSummary == "No board posts, 1 topic")
     host.update { $0.hasMessageBoard = false }
     #expect(host.boardSummary == "Off")
+    host.update { $0.hasNews = false }
+    #expect(host.newsSummary == "Off")
+    host.update { $0.hasNews = true }
+    #expect(host.newsSummary == "1 topic, no articles")
 
     let activity = try await server.database.activity(of: nil, limit: 10)
     #expect(activity.contains { $0.kind == .boardPostDeleted && $0.parts == ["Ada", "Second"] })
@@ -108,6 +109,36 @@ struct HostNewsTests {
     await host.closeForTesting()
   }
 
+  @Test func guestsRowsSayWhatGuestsCanDoOnEachPage() {
+    let read: HotlineUserAccessOptions = .canReadMessageBoard
+    let post: HotlineUserAccessOptions = .canPostMessageBoard
+    #expect(HostGuestAccess.board([read, post]) == "Can read and post to the board")
+    #expect(HostGuestAccess.board(read) == "Can read the board, but not post")
+    #expect(HostGuestAccess.board(post) == "Can post to the board, but not read it")
+    #expect(HostGuestAccess.board([]) == "Can't read or post to the board")
+
+    // News has the same two permissions, said the same way, and says what more there is to do.
+    #expect(HostGuestAccess.news([read, post]) == "Can read and post articles")
+    #expect(HostGuestAccess.news(read) == "Can read articles, but not post")
+    #expect(HostGuestAccess.news(post) == "Can post articles, but not read them")
+    #expect(HostGuestAccess.news([]) == "Can't read or post articles")
+    #expect(HostGuestAccess.news([read, post, .canDeleteNewsArticles]) == "Can read, post and delete articles")
+    #expect(HostGuestAccess.news([read, post, .canDeleteNewsArticles, .canCreateNewsFolders]) == "Can read, post and delete articles, and make and delete topics")
+    #expect(HostGuestAccess.news([read, .canDeleteNewsArticles]) == "Can read and delete articles, but not post")
+    #expect(HostGuestAccess.news(.canDeleteNewsArticles) == "Can delete articles, but not read or post them")
+    #expect(HostGuestAccess.news(.canCreateNewsCategories) == "Can make and delete topics, but not read or post articles")
+
+    // Files, the same way, of downloading and uploading.
+    #expect(HostGuestAccess.files([.canDownloadFiles, .canUploadFiles]) == "Can download files and upload to upload folders")
+    #expect(HostGuestAccess.files([.canDownloadFiles, .canUploadAnywhere]) == "Can download files and upload anywhere")
+    #expect(HostGuestAccess.files(.canDownloadFiles) == "Can download files, but not upload")
+    #expect(HostGuestAccess.files(.canUploadFiles) == "Can upload to upload folders, but not download")
+    #expect(HostGuestAccess.files([]) == "Can browse files, but not download or upload")
+    #expect(HostGuestAccess.files([.canDownloadFiles, .canDeleteFiles]) == "Can download and delete files, but not upload")
+    #expect(HostGuestAccess.files([.canDownloadFiles, .canRenameFiles, .canMoveFolders, .canDeleteFiles, .canUploadAnywhere, .canViewDropBoxes]) == "Can download, rename, move and delete files, upload anywhere and see inside drop boxes")
+    #expect(HostGuestAccess.files(.canViewDropBoxes) == "Can see inside drop boxes, but not download or upload")
+  }
+
   @Test func theHostPostsToTheBoardAsTheirServer() async throws {
     let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
     let label = "Hotline News Test \(UUID())"
@@ -152,4 +183,86 @@ struct HostNewsTests {
     await host.closeForTesting()
   }
 
+  @Test func theNewsPageBrowsesAndTidiesNewsWhileTheServerIsOff() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
+    let label = "Hotline News Test \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: url)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: url), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    let server = try await host.prepare()
+    #expect(!host.isRunning)
+
+    // Made while it's off, as yours.
+    let version = host.activityVersion
+    let games = try await host.makeNewsItem(.bundle, named: "Games", in: 0)
+    let chess = try await host.makeNewsItem(.category, named: "Chess", in: games.id)
+    #expect(host.activityVersion != version)
+    #expect(host.newsSummary == "2 topics, no articles")
+    for (number, parent) in [(1, 0), (2, 1), (3, 0), (4, 2)] {
+      _ = try await server.database.postNewsArticle(
+        in: chess.id, replyingTo: Int64(parent), title: HotlineServerText.Said("Move \(number)"), poster: "Ada",
+        login: nil, address: nil, flags: 0, body: HotlineServerText.Said("e\(number)")
+      )
+    }
+
+    // A level at a time, as each opens: the top, sorted by name, then what's in Games, then
+    // Chess's threads, newest first, each with its replies under it once it's open.
+    let browser = HostNewsBrowser()
+    await browser.reload(host)
+    func shown() -> [String] {
+      browser.rows.map { row in
+        String(repeating: "  ", count: row.depth) + (row.item?.name ?? row.article?.article.titleText ?? "?")
+      }
+    }
+    #expect(shown() == ["Games", "General"])
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(games.id))), host: host)
+    #expect(shown() == ["Games", "  Chess", "General"])
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(chess.id))), host: host)
+    #expect(shown() == ["Games", "  Chess", "    Move 3", "    Move 1", "General"])
+    let first = try #require(browser.rows.first { $0.article?.article.number == 1 })
+    #expect(first.opens)
+    await browser.toggle(first, host: host)
+    #expect(shown() == ["Games", "  Chess", "    Move 3", "    Move 1", "      Move 2", "General"])
+    await browser.toggle(try #require(browser.rows.first { $0.article?.article.number == 2 }), host: host)
+    #expect(shown().suffix(3) == ["      Move 2", "        Move 4", "General"])
+
+    // Every category, for Move To, and what's in what.
+    #expect(browser.categories.map(\.path) == [["Games"]])
+    #expect(browser.category(games.id, isWithin: games))
+    #expect(!browser.category(games.id, isWithin: chess))
+    // Something made goes in the category that's selected, or beside what is.
+    #expect(browser.placeForNew(in: [HostNewsRow.itemID(games.id)]) == games.id)
+    #expect(browser.placeForNew(in: [HostNewsRow.itemID(chess.id)]) == games.id)
+    #expect(browser.placeForNew(in: [first.id]) == games.id)
+    #expect(browser.placeForNew(in: []) == 0)
+
+    // What's open stays open as it's renamed, and moved.
+    let renamed = try await host.renameNewsItem(chess, to: "Chess Club")
+    await browser.reload(host)
+    #expect(shown().prefix(3) == ["Games", "  Chess Club", "    Move 3"])
+    try await host.moveNewsItems([renamed], into: 0)
+    await browser.reload(host)
+    #expect(shown().first == "Chess Club")
+    #expect(shown().contains("Games"))
+    #expect(browser.rows.first { $0.item?.id == games.id }?.opens == false)
+
+    // An article goes with its replies, and a category with what's in it.
+    try await host.deleteNewsArticles([(renamed.id, 1)])
+    await browser.reload(host)
+    #expect(shown() == ["Chess Club", "  Move 3", "Games", "General"])
+    try await host.deleteNewsItems([games])
+    await browser.reload(host)
+    #expect(shown() == ["Chess Club", "  Move 3", "General"])
+    #expect(browser.categories.isEmpty)
+
+    await host.closeForTesting()
+  }
 }

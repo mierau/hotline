@@ -2,7 +2,7 @@
 import SwiftUI
 
 /// Your server's message board and news, as Settings shows them: how much there is, the board's
-/// posts, to take off any that shouldn't be there, and the way into news, as its admin.
+/// posts, to take off any that shouldn't be there, and everything in the news, to tidy.
 extension ServerHost {
   /// How many posts the board has, and topics and articles the news has.
   struct NewsCounts: Equatable {
@@ -39,18 +39,21 @@ extension ServerHost {
     }
   }
 
-  /// How much there is, as the News row says it: "12 board posts, 3 topics".
+  /// Whether it's on, and how much news there is, as the News row says it: "3 topics, 12 articles".
   var newsSummary: String {
-    guard let counts = self.newsCounts else {
-      return "Message board and news"
+    guard self.configuration.hasNews else {
+      return "Off"
     }
-    let posts = switch counts.posts {
-    case 0: "No board posts"
-    case 1: "1 board post"
-    default: "\(counts.posts.formatted()) board posts"
+    guard let counts = self.newsCounts else {
+      return "Topics and articles"
     }
     let topics = counts.topics == 1 ? "1 topic" : "\(counts.topics.formatted()) topics"
-    return "\(posts), \(topics)"
+    let articles = switch counts.articles {
+    case 0: "no articles"
+    case 1: "1 article"
+    default: "\(counts.articles.formatted()) articles"
+    }
+    return "\(topics), \(articles)"
   }
 
   /// The board's posts, the newest first, as many as `limit`, from before the post `before`, for
@@ -120,15 +123,88 @@ extension ServerHost {
     await self.noteNewsChanged(on: server)
   }
 
-  /// Opens your server's window on its news, logged in as its admin, where topics are made,
-  /// deleted and moderated, or nothing while it's off.
-  func openNews(with openWindow: OpenWindowAction) {
-    Task {
-      guard var server = await self.adminServer() else {
-        return
-      }
-      server.initialSection = .news
-      openWindow(id: "server", value: server)
+  // MARK: - News
+
+  /// What's in a category, or at the top for 0, sorted by name, for the News page's browser.
+  func newsItems(in parent: Int64) async -> [HotlineServerNewsItem] {
+    guard let server = try? await self.prepare() else {
+      return []
+    }
+    return (try? await server.database.newsItems(in: parent)) ?? []
+  }
+
+  /// A topic's articles, by number, without what they say.
+  func newsArticles(in topic: Int64) async -> [HotlineServerNewsArticle] {
+    guard let server = try? await self.prepare() else {
+      return []
+    }
+    return (try? await server.database.newsArticles(in: topic)) ?? []
+  }
+
+  /// An article, with what it says.
+  func newsArticle(in topic: Int64, number: Int64) async -> HotlineServerNewsArticle? {
+    guard let server = try? await self.prepare() else {
+      return nil
+    }
+    return try? await server.database.newsArticle(in: topic, number: number)
+  }
+
+  /// Every category, with the names on the way to it, for moving things into.
+  func newsCategories() async -> [(id: Int64, path: [String])] {
+    guard let server = try? await self.prepare() else {
+      return []
+    }
+    return (try? await server.database.newsBundles()) ?? []
+  }
+
+  /// Makes a category, which the protocol calls a bundle, or a topic, in a category, or at the
+  /// top for 0.
+  @discardableResult
+  func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64) async throws -> HotlineServerNewsItem {
+    return try await self.changingNews { server in
+      try await server.makeNewsItem(kind, named: name, in: parent)
+    }
+  }
+
+  /// Renames a category or topic.
+  @discardableResult
+  func renameNewsItem(_ item: HotlineServerNewsItem, to name: String) async throws -> HotlineServerNewsItem {
+    return try await self.changingNews { server in
+      try await server.renameNewsItem(item, to: name)
+    }
+  }
+
+  /// Moves categories and topics, with everything in them, into a category, or to the top for 0.
+  func moveNewsItems(_ items: [HotlineServerNewsItem], into parent: Int64) async throws {
+    try await self.changingNews { server in
+      try await server.moveNewsItems(items, into: parent)
+    }
+  }
+
+  /// Deletes categories and topics, with everything in them.
+  func deleteNewsItems(_ items: [HotlineServerNewsItem]) async throws {
+    try await self.changingNews { server in
+      try await server.deleteNewsItems(items)
+    }
+  }
+
+  /// Deletes articles, each with its replies.
+  func deleteNewsArticles(_ articles: [(topic: Int64, number: Int64)]) async throws {
+    try await self.changingNews { server in
+      try await server.deleteNewsArticles(articles)
+    }
+  }
+
+  /// Changes the news, then notes what changed, whether or not all of it could be.
+  private func changingNews<Result>(_ change: (HotlineServer) async throws -> Result) async throws -> Result {
+    let server = try await self.prepare()
+    do {
+      let result = try await change(server)
+      await self.noteNewsChanged(on: server)
+      return result
+    } catch {
+      await self.noteNewsChanged(on: server)
+      throw error
     }
   }
 

@@ -72,6 +72,11 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     /// or "topic", in `detail`'s parts.
     case newsItemMade
     case newsItemDeleted
+    /// A news category or topic the host renamed, or moved with everything in it: its path before,
+    /// then its new name, or the path of where it went, empty for the top, then "category" or
+    /// "topic", in `detail`'s parts.
+    case newsItemRenamed
+    case newsItemMoved
     /// Something shared that someone moved to the Trash, renamed or moved, as its path, then for a
     /// rename or move the path it has now, in `detail`'s `parts`, or a folder they made.
     case fileDeleted
@@ -237,6 +242,10 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
   /// A detail of several parts, each tidied and kept short on its own, as tidying would take out
   /// what separates them.
   static func detail(_ parts: String...) -> String {
+    Self.detail(parts)
+  }
+
+  static func detail(_ parts: [String]) -> String {
     let each = (Self.maxDetailBytes - parts.count) / max(parts.count, 1)
     return parts.map { part in
       HotlineServerText.fitting(HotlineServerText.text(part, limit: each * 2), characters: each, bytes: each)

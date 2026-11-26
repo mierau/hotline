@@ -1,90 +1,73 @@
 #if os(macOS)
 import SwiftUI
 
-/// The message board and news: the board's latest posts, to take off any that shouldn't be there,
-/// as nothing else can, and how much news there is, with the way into it, as your server's admin.
+/// News: whether there's any, and what guests can do with it, then all of it, to browse and tidy
+/// as its admin, whether or not your server's on: categories, topics and their threads, which open
+/// as the server window's do, to read, make, rename, move and delete. Laid out as the message
+/// board's page is: its card, then a heading, then what's in it.
 struct HostNewsPage: View {
   let host: ServerHost
 
-  @Environment(\.openWindow) private var openWindow
-  @State private var posts: [HotlineServerBoardPost] = []
-  @State private var confirmingClear = false
-  /// Why posts couldn't be taken off, to say so.
-  @State private var problem: String?
+  @State private var browser = HostNewsBrowser()
+  @State private var selection: Set<String> = []
+  /// What's being renamed where it's shown, and the name it's being given.
+  @State private var renaming: String?
+  @State private var name = ""
+  /// What's being made, from New Category or New Topic, and the category it goes in, or 0.
+  @State private var making: HotlineServerNewsItem.Kind?
+  @State private var makingIn: Int64 = 0
+  /// What's being asked about deleting.
+  @State private var deleting: [HostNewsRow] = []
+  /// The article being read.
+  @State private var reading: HostNewsRow?
+  /// What couldn't be done, and why, to say so.
+  @State private var problem: (title: String, reason: String)?
 
-  /// The most posts listed, newest first.
-  static let shown = 50
+  /// Your server's news, or with what's open in it, as a test has it.
+  init(host: ServerHost, browser: HostNewsBrowser? = nil) {
+    self.host = host
+    self._browser = State(initialValue: browser ?? HostNewsBrowser())
+  }
 
   var body: some View {
-    Form {
-      Section {
-        if self.posts.isEmpty {
-          Text("No posts yet")
-            .foregroundStyle(.secondary)
-        }
-        ForEach(self.posts) { post in
-          HostBoardPostRow(post: post) {
-            Task {
-              await self.delete(post)
-            }
-          }
-        }
-        let older = (self.host.newsCounts?.posts ?? 0) - self.posts.count
-        if !self.posts.isEmpty, older > 0 {
-          Text(older == 1 ? "And 1 older post" : "And \(older.formatted()) older posts")
-            .foregroundStyle(.secondary)
-        }
-      } header: {
-        Text("Message Board")
-      } footer: {
-        HStack {
-          Spacer()
-          Button("Clear Board…", role: .destructive) {
-            self.confirmingClear = true
-          }
-          .disabled(self.posts.isEmpty)
-        }
-      }
-
-      Section {
-        LabeledContent("Topics", value: (self.host.newsCounts?.topics ?? 0).formatted())
-        LabeledContent("Articles", value: (self.host.newsCounts?.articles ?? 0).formatted())
-        HostControlRow {
-          Text("Topics and articles")
-          Text(self.host.state == .running ? "Make, delete and moderate them in your server's window, as its admin." : "Start your server to open its news.")
-        } controls: {
-          Button("Open News…") {
-            self.host.openNews(with: self.openWindow)
-          }
-          .disabled(self.host.state != .running)
-        }
-      } header: {
-        Text("News")
-      } footer: {
-        HostFootnote("Who can read, post and delete is set for each account, and for guests with Allow guests ▸ Edit… in Accounts.")
+    VStack(alignment: .leading, spacing: 16) {
+      // Off, it's all still here, to tidy before it's on again.
+      HostSpaceCard(
+        host: self.host, title: "News", line: "Articles and discussions, organized into topics.",
+        isOn: self.host.binding(\.hasNews), guests: HostGuestAccess.news
+      )
+      VStack(alignment: .leading, spacing: 8) {
+        self.heading
+        self.list
       }
     }
-    .formStyle(.grouped)
+    .padding(20)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    .serverBackground(.page)
     .navigationTitle("News")
-    // Read again every few seconds while it's open, as posts come in.
+    // Read again as anything's changed, and every few seconds while it's open, as articles come in.
     .task(id: self.host.activityVersion) {
       while !Task.isCancelled {
-        await self.refresh()
+        await self.browser.reload(self.host)
+        await self.host.countNews()
         try? await Task.sleep(for: .seconds(5))
       }
     }
-    .alert("Clear the message board?", isPresented: self.$confirmingClear) {
-      Button("Clear Board", role: .destructive) {
-        Task {
-          await self.clear()
-        }
+    .alert(self.deleteTitle, isPresented: Binding {
+      !self.deleting.isEmpty
+    } set: { shown in
+      if !shown {
+        self.deleting = []
+      }
+    }) {
+      Button("Delete", role: .destructive) {
+        self.delete(self.deleting)
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      let count = self.host.newsCounts?.posts ?? self.posts.count
-      Text(count == 1 ? "The post will be taken off. This can't be undone." : "All \(count.formatted()) posts will be taken off. This can't be undone.")
+      Text(self.deleteMessage)
     }
-    .alert("Posts couldn't be taken off", isPresented: Binding {
+    .alert(self.problem?.title ?? "", isPresented: Binding {
       self.problem != nil
     } set: { shown in
       if !shown {
@@ -93,68 +76,687 @@ struct HostNewsPage: View {
     }) {
       Button("OK", role: .cancel) {}
     } message: {
-      Text(self.problem ?? "")
+      Text(self.problem?.reason ?? "")
+    }
+    .sheet(item: self.$reading) { row in
+      if let place = row.article {
+        HostNewsArticleSheet(host: self.host, topic: place.topic, article: place.article) {
+          self.delete([row])
+        }
+      }
     }
   }
 
-  private func refresh() async {
-    let posts = await self.host.boardPosts(limit: Self.shown)
-    if posts != self.posts {
-      self.posts = posts
+  // MARK: - Heading
+
+  /// Headed as the board's posts are, with how many topics there are, beside small capsules for
+  /// making a category or topic, which ask for its name as the server window does.
+  private var heading: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      let topics = self.host.newsCounts?.topics ?? 0
+      Text(topics == 0 ? "Topics" : topics == 1 ? "1 Topic" : "\(topics.formatted()) Topics")
+        .font(.headline)
+        .accessibilityAddTraits(.isHeader)
+      Spacer(minLength: 8)
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Button("New Category") {
+          self.startMaking(.bundle)
+        }
+        .help("Make a category, to put topics in")
+        .popover(isPresented: self.isMaking(.bundle), arrowEdge: .bottom) {
+          NewNewsItemPopover(title: "New Category", placeholder: "Category Name", defaultName: "Untitled Category") { name in
+            self.make(.bundle, named: name)
+          }
+        }
+        Button("New Topic") {
+          self.startMaking(.category)
+        }
+        .help("Make a topic, for articles")
+        .popover(isPresented: self.isMaking(.category), arrowEdge: .bottom) {
+          NewNewsItemPopover(title: "New Topic", placeholder: "Topic Name", defaultName: "Untitled Topic") { name in
+            self.make(.category, named: name)
+          }
+        }
+      }
+      .buttonStyle(.bordered)
+      .buttonBorderShape(.capsule)
+      .controlSize(.small)
     }
-    await self.host.countNews()
+    .padding(.horizontal, 10)
   }
 
-  private func delete(_ post: HotlineServerBoardPost) async {
-    do {
-      try await self.host.deleteBoardPost(post)
-      self.posts.removeAll { $0.id == post.id }
-    } catch {
-      self.problem = error.localizedDescription
+  // MARK: - Browser
+
+  /// Everything in the news, a level at a time, as each is opened, on a card, as the board's posts
+  /// are. Something dropped on its empty space goes to the top.
+  private var list: some View {
+    List(selection: self.$selection) {
+      ForEach(self.browser.rows) { row in
+        HostNewsRowView(row: row, isRenaming: self.renaming == row.id, name: self.$name) {
+          self.toggle(row)
+        } finishRenaming: {
+          self.finishRenaming(row)
+        } cancelRenaming: {
+          self.renaming = nil
+        } drop: { ids in
+          self.drop(ids, into: row.dropTarget)
+        }
+        .tag(row.id)
+        // Without lines between them, as an outline in the Finder and the server window has.
+        .listRowSeparator(.hidden)
+      }
+    }
+    .listStyle(.plain)
+    .scrollContentBackground(.hidden)
+    .background(.serverSurface(.post))
+    .clipShape(.rect(cornerRadius: 12))
+    .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
+    .overlay {
+      if self.browser.isLoaded, self.browser.rows.isEmpty {
+        Text("No topics yet")
+          .foregroundStyle(.secondary)
+      }
+    }
+    .contextMenu(forSelectionType: String.self) { ids in
+      self.menu(for: ids)
+    } primaryAction: { ids in
+      self.open(ids)
+    }
+    .onDeleteCommand {
+      self.askToDelete(self.selection)
+    }
+    // Return renames what's selected, as in the Finder, when it's one category or topic.
+    .onKeyPress(.return) {
+      self.startRenaming() ? .handled : .ignored
+    }
+    .dropDestination(for: String.self) { ids, _ in
+      _ = self.drop(ids, into: 0)
     }
   }
 
-  private func clear() async {
-    do {
-      try await self.host.clearBoard()
-      self.posts = []
-    } catch {
-      self.problem = error.localizedDescription
+  /// What can be done with what's right-clicked: making something in it, for a category, renaming
+  /// and moving categories and topics, reading an article, and deleting any of it. On nothing,
+  /// making something at the top.
+  @ViewBuilder
+  private func menu(for ids: Set<String>) -> some View {
+    let rows = self.browser.rows(ids)
+    let items = rows.compactMap(\.item)
+    if rows.isEmpty {
+      Button("New Category") {
+        self.startMaking(.bundle, in: 0)
+      }
+      Button("New Topic") {
+        self.startMaking(.category, in: 0)
+      }
+    } else {
+      if rows.count == 1, let row = rows.first {
+        if let item = row.item {
+          if item.kind == .bundle {
+            Button("New Category") {
+              self.startMaking(.bundle, in: item.id)
+            }
+            Button("New Topic") {
+              self.startMaking(.category, in: item.id)
+            }
+            Divider()
+          }
+          Button("Rename") {
+            self.startRenaming(row)
+          }
+        } else {
+          Button("Open") {
+            self.reading = row
+          }
+        }
+      }
+      if !items.isEmpty, items.count == rows.count {
+        self.moveMenu(for: items)
+      }
+      Divider()
+      Button("Delete…", role: .destructive) {
+        self.askToDelete(ids)
+      }
+    }
+  }
+
+  /// Where categories and topics can go: the top, and every category but those, and what's in
+  /// them, each by the names on the way to it.
+  private func moveMenu(for items: [HotlineServerNewsItem]) -> some View {
+    Menu("Move To") {
+      Button("Top of News") {
+        self.move(items, into: 0)
+      }
+      .disabled(items.allSatisfy { $0.parent == 0 })
+      let categories = self.browser.categories.filter { category in
+        !items.contains { self.browser.category(category.id, isWithin: $0) }
+      }
+      if !categories.isEmpty {
+        Divider()
+      }
+      ForEach(categories) { category in
+        Button(category.path.joined(separator: " ▸ ")) {
+          self.move(items, into: category.id)
+        }
+        .disabled(items.allSatisfy { $0.parent == category.id })
+      }
+    }
+  }
+
+  // MARK: - Doing
+
+  /// A double click: a category or topic opens or closes, and an article's read.
+  private func open(_ ids: Set<String>) {
+    guard ids.count == 1, let id = ids.first, let row = self.browser.row(id) else {
+      return
+    }
+    if row.item != nil {
+      self.toggle(row)
+    } else {
+      self.reading = row
+    }
+  }
+
+  private func toggle(_ row: HostNewsRow) {
+    Task {
+      await self.browser.toggle(row, host: self.host)
+    }
+  }
+
+  /// Making a category or topic, in `parent`, or for nil, where what's selected is: in it, for a
+  /// category, and beside it, for anything else, or at the top.
+  private func startMaking(_ kind: HotlineServerNewsItem.Kind, in parent: Int64? = nil) {
+    self.makingIn = parent ?? self.browser.placeForNew(in: self.selection)
+    self.making = kind
+  }
+
+  private func isMaking(_ kind: HotlineServerNewsItem.Kind) -> Binding<Bool> {
+    Binding {
+      self.making == kind
+    } set: { shown in
+      if !shown, self.making == kind {
+        self.making = nil
+      }
+    }
+  }
+
+  private func make(_ kind: HotlineServerNewsItem.Kind, named name: String) {
+    let parent = self.makingIn
+    Task {
+      do {
+        let item = try await self.host.makeNewsItem(kind, named: name, in: parent)
+        // Shown where it went, and selected.
+        if parent != 0 {
+          self.browser.open(HostNewsRow.itemID(parent))
+        }
+        await self.browser.reload(self.host)
+        self.selection = [HostNewsRow.itemID(item.id)]
+      } catch {
+        self.problem = (kind == .bundle ? "The category couldn't be made" : "The topic couldn't be made", error.localizedDescription)
+      }
+    }
+  }
+
+  /// Return: renaming what's selected, when it's one category or topic, as in the Finder.
+  private func startRenaming() -> Bool {
+    guard self.renaming == nil, self.selection.count == 1, let id = self.selection.first, let row = self.browser.row(id), row.item != nil else {
+      return false
+    }
+    self.startRenaming(row)
+    return true
+  }
+
+  private func startRenaming(_ row: HostNewsRow) {
+    guard let item = row.item else {
+      return
+    }
+    self.name = item.name
+    self.renaming = row.id
+  }
+
+  /// The name given, if it's changed, once it's done with: with Return, or by clicking away.
+  private func finishRenaming(_ row: HostNewsRow) {
+    guard self.renaming == row.id, let item = row.item else {
+      return
+    }
+    self.renaming = nil
+    let name = self.name
+    guard name.trimmingCharacters(in: .whitespaces) != item.name else {
+      return
+    }
+    Task {
+      do {
+        try await self.host.renameNewsItem(item, to: name)
+      } catch {
+        self.problem = ("“\(item.name)” couldn't be renamed", error.localizedDescription)
+      }
+      await self.browser.reload(self.host)
+    }
+  }
+
+  private func move(_ items: [HotlineServerNewsItem], into parent: Int64) {
+    Task {
+      do {
+        try await self.host.moveNewsItems(items, into: parent)
+      } catch {
+        self.problem = (items.count == 1 ? "“\(items[0].name)” couldn't be moved" : "Not everything could be moved", error.localizedDescription)
+      }
+      // Shown where it went.
+      if parent != 0 {
+        self.browser.open(HostNewsRow.itemID(parent))
+      }
+      await self.browser.reload(self.host)
+    }
+  }
+
+  /// What's dropped, by its rows, moved into `parent`: all that's selected, when what was dragged
+  /// is, as in the Finder.
+  private func drop(_ ids: [String], into parent: Int64) -> Bool {
+    let dragged = Set(ids)
+    let moving = dragged.isSubset(of: self.selection) ? self.selection : dragged
+    let items = self.browser.rows(moving).compactMap(\.item)
+    guard !items.isEmpty else {
+      return false
+    }
+    self.move(items, into: parent)
+    return true
+  }
+
+  // MARK: - Deleting
+
+  private func askToDelete(_ ids: Set<String>) {
+    let rows = self.browser.rows(ids)
+    guard !rows.isEmpty else {
+      NSSound.beep()
+      return
+    }
+    self.deleting = rows
+  }
+
+  private var deleteTitle: String {
+    guard self.deleting.count == 1, let row = self.deleting.first else {
+      return "Delete \(self.deleting.count) items?"
+    }
+    if let item = row.item {
+      return "Delete the \(item.kind == .bundle ? "category" : "topic") “\(item.name)”?"
+    }
+    return "Delete “\(row.article?.article.titleText ?? "")”?"
+  }
+
+  private var deleteMessage: String {
+    guard self.deleting.count == 1, let row = self.deleting.first else {
+      return "What's in them is deleted too. This can't be undone."
+    }
+    if let item = row.item {
+      return item.kind == .bundle ? "Everything in it is deleted too. This can't be undone." : "Its articles are deleted too. This can't be undone."
+    }
+    return "Its replies are deleted too. This can't be undone."
+  }
+
+  private func delete(_ rows: [HostNewsRow]) {
+    let items = rows.compactMap(\.item)
+    let articles = rows.compactMap(\.articlePlace)
+    Task {
+      do {
+        // Articles first, as they may be in a topic that goes after.
+        if !articles.isEmpty {
+          try await self.host.deleteNewsArticles(articles)
+        }
+        if !items.isEmpty {
+          try await self.host.deleteNewsItems(items)
+        }
+      } catch {
+        self.problem = ("Not everything could be deleted", error.localizedDescription)
+      }
+      self.selection.subtract(rows.map(\.id))
+      await self.browser.reload(self.host)
     }
   }
 }
 
-/// A post on the board: who posted it and when, the start of what it says, and a button to take
-/// it off.
-private struct HostBoardPostRow: View {
-  let post: HotlineServerBoardPost
-  let delete: () -> Void
+// MARK: - Rows
+
+/// A row in the News page's browser: a category or topic, or an article in a topic, how far in it
+/// is, and whether there's more under it, and that's open.
+struct HostNewsRow: Identifiable, Equatable {
+  enum Content: Equatable {
+    case item(HotlineServerNewsItem)
+    case article(HotlineServerNewsArticle, topic: HotlineServerNewsItem)
+  }
+
+  let content: Content
+  let depth: Int
+  let opens: Bool
+  let isOpen: Bool
+
+  var id: String {
+    switch self.content {
+    case .item(let item):
+      Self.itemID(item.id)
+    case .article(let article, let topic):
+      "a\(topic.id).\(article.number)"
+    }
+  }
+
+  static func itemID(_ id: Int64) -> String {
+    "i\(id)"
+  }
+
+  var item: HotlineServerNewsItem? {
+    if case .item(let item) = self.content {
+      return item
+    }
+    return nil
+  }
+
+  var article: (topic: HotlineServerNewsItem, article: HotlineServerNewsArticle)? {
+    if case .article(let article, let topic) = self.content {
+      return (topic, article)
+    }
+    return nil
+  }
+
+  var articlePlace: (topic: Int64, number: Int64)? {
+    self.article.map { ($0.topic.id, $0.article.number) }
+  }
+
+  /// The category what's dropped on it goes into: its own, for a category, and otherwise the one
+  /// it's in, as in the Finder.
+  var dropTarget: Int64 {
+    switch self.content {
+    case .item(let item):
+      item.kind == .bundle ? item.id : item.parent
+    case .article(_, let topic):
+      topic.parent
+    }
+  }
+}
+
+/// A category, by the names on the way to it, its own last, as Move To lists them.
+struct HostNewsPlace: Identifiable, Equatable {
+  let id: Int64
+  let path: [String]
+}
+
+/// What the News page's browser shows, read from the database a level at a time as each is
+/// opened: what's at the top, what's in each open category, each open topic's articles, and every
+/// category, for moving things into, as rows.
+@MainActor @Observable
+final class HostNewsBrowser {
+  private(set) var items: [Int64: [HotlineServerNewsItem]] = [:]
+  private(set) var articles: [Int64: [HotlineServerNewsArticle]] = [:]
+  /// What's open, by its row's id.
+  private(set) var expanded: Set<String> = []
+  /// Every category, by the names on the way to it, for moving things into.
+  private(set) var categories: [HostNewsPlace] = []
+  private(set) var isLoaded = false
+  private(set) var rows: [HostNewsRow] = []
+
+  /// Reads what's at the top, and in everything open, down from it, as it all is now, and every
+  /// category.
+  func reload(_ host: ServerHost) async {
+    let top = await host.newsItems(in: 0)
+    var items: [Int64: [HotlineServerNewsItem]] = [0: top]
+    var articles: [Int64: [HotlineServerNewsArticle]] = [:]
+    var open = top
+    while let item = open.popLast() {
+      guard self.expanded.contains(HostNewsRow.itemID(item.id)) else {
+        continue
+      }
+      if item.kind == .bundle {
+        let inside = await host.newsItems(in: item.id)
+        items[item.id] = inside
+        open.append(contentsOf: inside)
+      } else {
+        articles[item.id] = await host.newsArticles(in: item.id)
+      }
+    }
+    self.items = items
+    self.articles = articles
+    self.categories = await host.newsCategories().map { HostNewsPlace(id: $0.id, path: $0.path) }
+    self.isLoaded = true
+    self.refreshRows()
+  }
+
+  /// Opens a row, to show what's in it once it's been read.
+  func open(_ id: String) {
+    self.expanded.insert(id)
+    self.refreshRows()
+  }
+
+  /// Opens or closes a row, reading what's in it as it opens.
+  func toggle(_ row: HostNewsRow, host: ServerHost) async {
+    guard !self.expanded.contains(row.id) else {
+      self.expanded.remove(row.id)
+      self.refreshRows()
+      return
+    }
+    if let item = row.item {
+      if item.kind == .bundle {
+        self.items[item.id] = await host.newsItems(in: item.id)
+      } else {
+        self.articles[item.id] = await host.newsArticles(in: item.id)
+      }
+    }
+    self.open(row.id)
+  }
+
+  func row(_ id: String) -> HostNewsRow? {
+    self.rows.first { $0.id == id }
+  }
+
+  func rows(_ ids: Set<String>) -> [HostNewsRow] {
+    self.rows.filter { ids.contains($0.id) }
+  }
+
+  /// Where something made goes, for what's selected: in it, for one category, beside it, for one
+  /// topic or article, and otherwise at the top.
+  func placeForNew(in selection: Set<String>) -> Int64 {
+    guard selection.count == 1, let id = selection.first, let row = self.row(id) else {
+      return 0
+    }
+    return row.dropTarget
+  }
+
+  /// Whether a category is `item`, or in it, by the names on the way to each.
+  func category(_ id: Int64, isWithin item: HotlineServerNewsItem) -> Bool {
+    guard item.kind == .bundle else {
+      return false
+    }
+    guard id != item.id else {
+      return true
+    }
+    guard let outer = self.categories.first(where: { $0.id == item.id })?.path,
+          let inner = self.categories.first(where: { $0.id == id })?.path else {
+      return false
+    }
+    return inner.count > outer.count && Array(inner.prefix(outer.count)) == outer
+  }
+
+  /// The rows: what's at the top, and what's in each open one, under it, with a topic's newest
+  /// threads first, as the server window lists them, and each article's replies under it, in the
+  /// order they were posted.
+  private func refreshRows() {
+    var rows: [HostNewsRow] = []
+    func addItems(in parent: Int64, depth: Int) {
+      for item in self.items[parent] ?? [] {
+        let id = HostNewsRow.itemID(item.id)
+        let isOpen = self.expanded.contains(id)
+        rows.append(HostNewsRow(content: .item(item), depth: depth, opens: item.count > 0, isOpen: isOpen))
+        guard isOpen else {
+          continue
+        }
+        if item.kind == .bundle {
+          addItems(in: item.id, depth: depth + 1)
+        } else {
+          addArticles(of: item, depth: depth + 1)
+        }
+      }
+    }
+    func addArticles(of topic: HotlineServerNewsItem, depth: Int) {
+      let all = (self.articles[topic.id] ?? []).sorted { $0.number < $1.number }
+      let numbers = Set(all.map(\.number))
+      var replies: [Int64: [HotlineServerNewsArticle]] = [:]
+      var threads: [HotlineServerNewsArticle] = []
+      for article in all {
+        if article.parent != 0, article.parent < article.number, numbers.contains(article.parent) {
+          replies[article.parent, default: []].append(article)
+        } else {
+          threads.append(article)
+        }
+      }
+      func addArticle(_ article: HotlineServerNewsArticle, depth: Int) {
+        let under = replies[article.number] ?? []
+        let row = HostNewsRow(content: .article(article, topic: topic), depth: depth, opens: !under.isEmpty, isOpen: false)
+        let isOpen = self.expanded.contains(row.id)
+        rows.append(HostNewsRow(content: row.content, depth: depth, opens: row.opens, isOpen: isOpen))
+        guard isOpen else {
+          return
+        }
+        for reply in under {
+          addArticle(reply, depth: depth + 1)
+        }
+      }
+      for thread in threads.reversed() {
+        addArticle(thread, depth: depth)
+      }
+    }
+    addItems(in: 0, depth: 0)
+    self.rows = rows
+  }
+}
+
+/// A row in the News page's browser, drawn as the server window's news are: further in for each
+/// level, with a chevron for what opens, the category or topic icon, its name, and on the right,
+/// how much is in it, or for an article, who posted it beside its title, and when. A category's
+/// row takes what's dropped on it, and anything else's goes where it is. Renaming, its name's a
+/// field.
+private struct HostNewsRowView: View {
+  let row: HostNewsRow
+  let isRenaming: Bool
+  @Binding var name: String
+  let toggle: () -> Void
+  let finishRenaming: () -> Void
+  let cancelRenaming: () -> Void
+  let drop: ([String]) -> Bool
+
+  @State private var isTargeted = false
+
+  /// How far in each level is, as the server window has it.
+  private static let indent: CGFloat = 15
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 10) {
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(self.post.name)
-            .fontWeight(.medium)
-          Text(self.post.posted, format: .relative(presentation: .named))
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
+    HStack(alignment: .center, spacing: 0) {
+      Spacer()
+        .frame(width: CGFloat(self.row.depth) * Self.indent)
+      if self.row.opens {
+        Button(action: self.toggle) {
+          Text(Image(systemName: self.row.isOpen ? "chevron.down" : "chevron.right"))
+            .fontWeight(.semibold)
+            .font(.system(size: 10))
+            .foregroundStyle(.serverDisclosure)
         }
-        Text(self.post.text.trimmingCharacters(in: .whitespacesAndNewlines))
-          .font(.subheadline)
-          .foregroundStyle(.secondary)
-          .lineLimit(2)
+        .buttonStyle(.plain)
+        .frame(width: 10)
+        .padding(.trailing, Self.indent - 10)
+        .accessibilityLabel(self.row.isOpen ? "Close" : "Open")
+      } else {
+        Spacer()
+          .frame(width: Self.indent)
+      }
+      switch self.row.content {
+      case .item(let item):
+        Image(item.kind == .bundle ? "News Bundle" : "News Category")
+          .resizable()
+          .frame(width: 16, height: 16)
+          .padding(.trailing, 6)
+          .accessibilityHidden(true)
+        if self.isRenaming {
+          HostNewsNameField(name: self.$name, finish: self.finishRenaming, cancel: self.cancelRenaming)
+        } else {
+          Text(item.name)
+            .fontWeight(.semibold)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+        Spacer(minLength: 8)
+        if item.count > 0 {
+          Text(item.count, format: .number)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .help(item.kind == .bundle ? Text("^[\(item.count) Item](inflect: true)") : Text("^[\(item.count) Article](inflect: true)"))
+        }
+      case .article(let article, _):
+        Text(article.titleText)
+          .lineLimit(1)
           .truncationMode(.tail)
+        Text(article.poster)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .padding(.leading, 8)
+        Spacer(minLength: 8)
+        Text(NewsItemView.relativeDateFormatter.localizedString(for: article.posted, relativeTo: .now))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .help(article.posted.formatted(date: .long, time: .shortened))
       }
-      Spacer(minLength: 0)
-      Button(role: .destructive, action: self.delete) {
-        Image(systemName: "trash")
-      }
-      .buttonStyle(.borderless)
-      .help("Take This Post Off the Board")
-      .accessibilityLabel("Delete Post by \(self.post.name)")
     }
-    .padding(.vertical, 2)
+    .padding(.trailing, 8)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .contentShape(.rect)
+    .background {
+      if self.isTargeted {
+        RoundedRectangle(cornerRadius: 5, style: .continuous)
+          .fill(Color.accentColor.opacity(0.18))
+      }
+    }
+    .modifier(HostNewsDrag(id: self.row.item == nil ? nil : self.row.id))
+    .dropDestination(for: String.self) { ids, _ in
+      self.drop(ids)
+    } isTargeted: { targeted in
+      self.isTargeted = targeted
+    }
+  }
+}
+
+/// A category's or topic's row, dragged by its id, to move it. Articles stay in their topics.
+private struct HostNewsDrag: ViewModifier {
+  let id: String?
+
+  func body(content: Content) -> some View {
+    if let id = self.id {
+      content.draggable(id)
+    } else {
+      content
+    }
+  }
+}
+
+/// A category's or topic's name, as it's renamed where it's shown: all of it selected, given with
+/// Return, or by clicking away, and left as it was with Escape.
+private struct HostNewsNameField: View {
+  @Binding var name: String
+  let finish: () -> Void
+  let cancel: () -> Void
+
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    TextField("Name", text: self.$name)
+      .textFieldStyle(.roundedBorder)
+      .focused(self.$focused)
+      .onSubmit(self.finish)
+      .onExitCommand(perform: self.cancel)
+      .onChange(of: self.focused) { _, focused in
+        if !focused {
+          self.finish()
+        }
+      }
+      .onAppear {
+        // Once the key press that started it, Return, is done with, as the list has the keys.
+        DispatchQueue.main.async {
+          self.focused = true
+        }
+      }
   }
 }
 #endif
