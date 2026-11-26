@@ -135,6 +135,7 @@
 		DA4335F530B6A729000179F6 /* HostOwnerCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4335F430B6A729000179F6 /* HostOwnerCheck.swift */; };
 		DA43362D30B74A66000179F6 /* HostBoardPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA43362C30B74A66000179F6 /* HostBoardPage.swift */; };
 		DA43363730B75578000179F6 /* HotlineOffensiveWords.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA43363630B75578000179F6 /* HotlineOffensiveWords.swift */; };
+		DA43365F30B7C155000179F6 /* HotlineServerFeeds.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA43365E30B7C155000179F6 /* HotlineServerFeeds.swift */; };
 		DA43366330B7C49E000179F6 /* HostNewsSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA43366230B7C49E000179F6 /* HostNewsSheets.swift */; };
 		DA4B8F3A2EA6FB3C00CBFD53 /* iOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */; platformFilter = ios; };
 		DA4F2BF82B16A17200D8ADDC /* HotlineProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */; };
@@ -390,6 +391,7 @@
 		DA4335F430B6A729000179F6 /* HostOwnerCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostOwnerCheck.swift; sourceTree = "<group>"; };
 		DA43362C30B74A66000179F6 /* HostBoardPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostBoardPage.swift; sourceTree = "<group>"; };
 		DA43363630B75578000179F6 /* HotlineOffensiveWords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineOffensiveWords.swift; sourceTree = "<group>"; };
+		DA43365E30B7C155000179F6 /* HotlineServerFeeds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineServerFeeds.swift; sourceTree = "<group>"; };
 		DA43366230B7C49E000179F6 /* HostNewsSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostNewsSheets.swift; sourceTree = "<group>"; };
 		DA4B8F392EA6FB3C00CBFD53 /* iOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iOSApp.swift; sourceTree = "<group>"; };
 		DA4F2BF72B16A17200D8ADDC /* HotlineProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotlineProtocol.swift; sourceTree = "<group>"; };
@@ -675,6 +677,7 @@
 				DA4335E230B69D6A000179F6 /* HotlineServerNews.swift */,
 				DA4335E430B69D96000179F6 /* HotlineServerDatabase+News.swift */,
 				DA4335E630B69DC5000179F6 /* HotlineServer+News.swift */,
+				DA43365E30B7C155000179F6 /* HotlineServerFeeds.swift */,
 			);
 			path = Server;
 			sourceTree = "<group>";
@@ -1250,6 +1253,7 @@
 				EC29163D1DDBE787FFEDE187 /* FileLinkMenu.swift in Sources */,
 				4E29D4951BEDF0AD279DAAE8 /* MarkdownText.swift in Sources */,
 				DA4331CD30B2A876000179F6 /* HostActivityText.swift in Sources */,
+				DA43365F30B7C155000179F6 /* HotlineServerFeeds.swift in Sources */,
 				DA432EDE30A78EC3000179F6 /* HiddenWords.swift in Sources */,
 				DA4331D130B2A87A000179F6 /* HostInternet.swift in Sources */,
 				DA4331C730B2A873000179F6 /* ServerHost+Activity.swift in Sources */,

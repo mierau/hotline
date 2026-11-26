@@ -77,6 +77,9 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     /// "topic", in `detail`'s parts.
     case newsItemRenamed
     case newsItemMoved
+    /// Articles a topic's feed brought in, as many as `count`: the topic's path, and the feed's
+    /// host, in `detail`'s parts.
+    case newsFeedImported
     /// Something shared that someone moved to the Trash, renamed or moved, as its path, then for a
     /// rename or move the path it has now, in `detail`'s `parts`, or a folder they made.
     case fileDeleted

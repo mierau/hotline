@@ -312,6 +312,202 @@ extension HotlineServerDatabase {
     try self.rows("SELECT COUNT(*) FROM news_articles WHERE topic = ?1", [.integer(category)]) { $0.int(0) }.first ?? 0
   }
 
+  /// Whether a category has an article by that number.
+  func hasNewsArticle(in category: Int64, number: Int64) throws -> Bool {
+    try !self.rows("SELECT 1 FROM news_articles WHERE topic = ?1 AND number = ?2", [.integer(category), .integer(number)]) { $0.int(0) }.isEmpty
+  }
+
+  // MARK: - Feeds
+
+  /// A category's feed, when it has one.
+  public func newsFeed(for category: Int64) throws -> HotlineServerNewsFeed? {
+    try self.rows("SELECT topic, url, title, checked, problem, paused FROM news_feeds WHERE topic = ?1", [.integer(category)]) { row in
+      Self.newsFeed(from: row)
+    }.first ?? nil
+  }
+
+  /// The categories whose feeds are due to be checked by themselves, the longest due first,
+  /// leaving out those waiting for the host.
+  func newsFeedsDue(at date: Date) throws -> [Int64] {
+    try self.rows("SELECT topic FROM news_feeds WHERE paused = 0 AND (due IS NULL OR due <= ?1) ORDER BY due, topic", [.double(date.timeIntervalSince1970)]) { row in
+      row.int64(0)
+    }
+  }
+
+  /// When the next feed's due to be checked by itself, of those that aren't waiting for the host.
+  func nextNewsFeedDue() throws -> Date? {
+    try self.rows("SELECT MIN(due) FROM news_feeds WHERE paused = 0", []) { row in
+      row.optionalDouble(0).map { Date(timeIntervalSince1970: $0) }
+    }.first ?? nil
+  }
+
+  /// Whether a category's feed is due to be checked as the category's opened, unless it's waiting
+  /// for the host.
+  func newsFeedIsDueAsOpened(_ category: Int64, at date: Date) throws -> Bool {
+    try !self.rows(
+      "SELECT 1 FROM news_feeds WHERE topic = ?1 AND paused = 0 AND (opened_due IS NULL OR opened_due <= ?2)",
+      [.integer(category), .double(date.timeIntervalSince1970)]
+    ) { row in
+      row.int(0)
+    }.isEmpty
+  }
+
+  /// When a category's feed is due to be checked again, and how checking it's gone lately.
+  func newsFeedTiming(for category: Int64) throws -> FeedTiming? {
+    try self.rows("SELECT due, opened_due, failures, feed_wait FROM news_feeds WHERE topic = ?1", [.integer(category)]) { row -> FeedTiming? in
+      guard let due = row.optionalDouble(0), let openedDue = row.optionalDouble(1) else {
+        return nil
+      }
+      return FeedTiming(due: Date(timeIntervalSince1970: due), openedDue: Date(timeIntervalSince1970: openedDue), failures: row.int(2), feedWait: row.optionalDouble(3))
+    }.first ?? nil
+  }
+
+  /// What a category's feed is checked with: where it is, what it said last time, so it can say it
+  /// hasn't changed, how long it asks to be left, by what it says of itself, and how many checks of
+  /// it in a row have failed, read at once, so they're of the same feed.
+  struct FeedToCheck: Sendable {
+    let url: URL
+    let etag: String?
+    let lastModified: String?
+    let wait: TimeInterval?
+    let failures: Int
+  }
+
+  func newsFeedToCheck(_ category: Int64) throws -> FeedToCheck? {
+    try self.rows("SELECT url, etag, last_modified, feed_wait, failures FROM news_feeds WHERE topic = ?1", [.integer(category)]) { row in
+      URL(string: row.text(0) ?? "").map { FeedToCheck(url: $0, etag: row.text(1), lastModified: row.text(2), wait: row.optionalDouble(3), failures: row.int(4)) }
+    }.first ?? nil
+  }
+
+  /// When a feed's due to be checked again, by itself and as its topic's opened, worked out after
+  /// a check, with how many checks of it in a row have failed, and how long it asks to be left, by
+  /// what it says of itself, kept for when it hasn't changed, and doesn't say it again.
+  struct FeedTiming: Sendable, Equatable {
+    let due: Date
+    let openedDue: Date
+    let failures: Int
+    let feedWait: TimeInterval?
+
+    fileprivate var values: [Value] {
+      [.double(self.due.timeIntervalSince1970), .double(self.openedDue.timeIntervalSince1970), .integer(Int64(self.failures)), self.feedWait.map(Value.double) ?? .null]
+    }
+  }
+
+  /// Which of these entries of a category's feeds have been taken already.
+  func newsFeedSeen(_ category: Int64, among identities: [Data]) throws -> Set<Data> {
+    guard !identities.isEmpty else {
+      return []
+    }
+    let marks = (0..<identities.count).map { "?\($0 + 2)" }.joined(separator: ", ")
+    let found = try self.rows("SELECT identity FROM news_feed_seen WHERE topic = ?1 AND identity IN (\(marks))", [.integer(category)] + identities.map(Value.blob)) { row in
+      row.blob(0)
+    }
+    return Set(found.compactMap { $0 })
+  }
+
+  /// Gives a category a feed, or another one, which forgets what the last one said, and how
+  /// checking it went, but not what was taken from it. Given, a feed doesn't wait for the host.
+  /// Throws `noSuchNewsItem` when it's not a category in the news.
+  func setNewsFeed(_ url: URL, for category: Int64) throws {
+    try self.transaction {
+      guard try self.newsItem(id: category)?.kind == .category else {
+        throw Failure.noSuchNewsItem
+      }
+      if try self.newsFeed(for: category)?.url == url {
+        try self.run("UPDATE news_feeds SET paused = 0 WHERE topic = ?1", [.integer(category)])
+      } else {
+        try self.run(
+          "INSERT INTO news_feeds (topic, url) VALUES (?1, ?2) ON CONFLICT (topic) DO UPDATE SET url = excluded.url, title = NULL, etag = NULL, last_modified = NULL, checked = NULL, problem = NULL, paused = 0, due = NULL, opened_due = NULL, failures = 0, feed_wait = NULL",
+          [.integer(category), .text(url.absoluteString)]
+        )
+      }
+    }
+  }
+
+  /// Has a feed from a backup checked by itself, from now on.
+  func resumeNewsFeed(for category: Int64) throws {
+    try self.run("UPDATE news_feeds SET paused = 0 WHERE topic = ?1", [.integer(category)])
+  }
+
+  /// Takes a category's feed away, keeping what came from it, and what was seen of it, in case
+  /// it's given back.
+  func removeNewsFeed(for category: Int64) throws {
+    try self.run("DELETE FROM news_feeds WHERE topic = ?1", [.integer(category)])
+  }
+
+  /// Notes that a category's feed at `url` was checked, why it didn't work, when it didn't, and when
+  /// it's due again, keeping what to ask it with. Nothing's noted for a feed that's been changed or
+  /// taken away since.
+  func noteNewsFeedChecked(_ category: Int64, url: URL, at date: Date, problem: String?, timing: FeedTiming) throws {
+    try self.run(
+      "UPDATE news_feeds SET checked = ?3, problem = ?4, due = ?5, opened_due = ?6, failures = ?7, feed_wait = ?8 WHERE topic = ?1 AND url = ?2",
+      [.integer(category), .text(url.absoluteString), .double(date.timeIntervalSince1970), problem.map(Value.text) ?? .null] + timing.values
+    )
+  }
+
+  /// An entry of a feed, ready to go in as an article: what it's known by, and its parts.
+  struct FeedArticle: Sendable {
+    let identity: Data
+    let title: HotlineServerText.Said
+    let poster: String
+    let posted: Date
+    let body: HotlineServerText.Said
+  }
+
+  /// Puts what's new of a category's feed in, oldest first, as threads, each kept as seen, and
+  /// notes what the feed said of itself, and when it's due again, all at once, unless the feed's
+  /// been changed or taken away since. When the category's as full as a server keeps them, the rest
+  /// wait, unseen, and what to ask the feed with isn't kept, so it's all fetched again next time.
+  /// Gives back how many went in, and whether any didn't fit.
+  func importNewsFeed(_ category: Int64, url: URL, articles: [FeedArticle], title: String?, etag: String?, lastModified: String?, at date: Date, timing: FeedTiming) throws -> (added: Int, full: Bool) {
+    var added = 0
+    var full = false
+    try self.transaction {
+      guard try self.newsFeed(for: category)?.url == url else {
+        return
+      }
+      var count = try self.countNewsArticles(in: category)
+      for article in articles {
+        guard try self.rows("SELECT 1 FROM news_feed_seen WHERE topic = ?1 AND identity = ?2", [.integer(category), .blob(article.identity)], { $0.int(0) }).isEmpty else {
+          continue
+        }
+        guard count < HotlineServer.newsArticlesPerCategory else {
+          full = true
+          break
+        }
+        _ = try self.writeNewsArticle(in: category, replyingTo: 0, title: article.title, poster: article.poster, login: nil, address: nil, flags: 0, body: article.body, at: article.posted)
+        try self.run("INSERT OR IGNORE INTO news_feed_seen (topic, identity) VALUES (?1, ?2)", [.integer(category), .blob(article.identity)])
+        count += 1
+        added += 1
+      }
+      if full {
+        try self.run(
+          "UPDATE news_feeds SET title = ?2, checked = ?3, problem = ?4, due = ?5, opened_due = ?6, failures = ?7, feed_wait = ?8 WHERE topic = ?1",
+          [.integer(category), title.map(Value.text) ?? .null, .double(date.timeIntervalSince1970), .text(Self.feedFull)] + timing.values
+        )
+      } else {
+        try self.run(
+          "UPDATE news_feeds SET title = ?2, etag = ?3, last_modified = ?4, checked = ?5, problem = NULL, due = ?6, opened_due = ?7, failures = ?8, feed_wait = ?9 WHERE topic = ?1",
+          [.integer(category), title.map(Value.text) ?? .null, etag.map(Value.text) ?? .null, lastModified.map(Value.text) ?? .null, .double(date.timeIntervalSince1970)] + timing.values
+        )
+      }
+    }
+    return (added, full)
+  }
+
+  /// Why a feed's newest entries are waiting.
+  static let feedFull = "This topic has as many articles as a server keeps. Delete some to make room for the rest."
+
+  private static func newsFeed(from row: Row) -> HotlineServerNewsFeed? {
+    guard let url = URL(string: row.text(1) ?? "") else {
+      return nil
+    }
+    return HotlineServerNewsFeed(
+      topic: row.int64(0), url: url, title: row.text(2),
+      checked: row.optionalDouble(3).map { Date(timeIntervalSince1970: $0) }, problem: row.text(4), isPaused: row.int(5) != 0
+    )
+  }
+
   // MARK: -
 
   /// What names are told apart by, in one bundle: the same however they're typed, in any case.
@@ -321,7 +517,8 @@ extension HotlineServerDatabase {
 
   private static let newsItemSelect = """
     SELECT n.id, n.parent, n.kind, n.name, n.guid, n.posts, n.deletes,
-      CASE n.kind WHEN 2 THEN (SELECT COUNT(*) FROM news_items c WHERE c.parent = n.id) ELSE (SELECT COUNT(*) FROM news_articles a WHERE a.topic = n.id) END
+      CASE n.kind WHEN 2 THEN (SELECT COUNT(*) FROM news_items c WHERE c.parent = n.id) ELSE (SELECT COUNT(*) FROM news_articles a WHERE a.topic = n.id) END,
+      EXISTS (SELECT 1 FROM news_feeds f WHERE f.topic = n.id)
     FROM news_items n
     """
 
@@ -331,7 +528,7 @@ extension HotlineServerDatabase {
     }
     return HotlineServerNewsItem(
       id: row.int64(0), parent: row.int64(1), kind: kind, name: row.text(3) ?? "", count: row.int(7),
-      guid: row.blob(4) ?? Data(count: 16), posts: row.int64(5), deletes: row.int64(6)
+      guid: row.blob(4) ?? Data(count: 16), posts: row.int64(5), deletes: row.int64(6), hasFeed: row.int(8) != 0
     )
   }
 }
@@ -472,10 +669,54 @@ extension HotlineServerDatabase {
     )
   }
 
+  /// A category's feed read from another server's database, by the number the category had there.
+  struct NewsFeedCopy: Sendable {
+    let category: Int64
+    let url: URL
+    let title: String?
+  }
+
+  /// What was taken from a category's feeds, on another server, by the number the category had
+  /// there.
+  struct NewsFeedSeenCopy: Sendable {
+    let category: Int64
+    let identity: Data
+  }
+
+  /// The most of what was taken from feeds that's read from another server.
+  static let newsFeedSeenKept = 100_000
+
+  /// The feeds of categories that were kept from another server's database, at web addresses
+  /// with no name or password in them, and what was taken from them, as hashes.
+  static func untrustedNewsFeeds(from db: OpaquePointer, tables: Set<String>, items: [NewsItemCopy]) throws -> (feeds: [NewsFeedCopy], seen: [NewsFeedSeenCopy]) {
+    let categories = Set(items.filter { $0.kind == .category }.map(\.id))
+    var feeds: [NewsFeedCopy] = []
+    if tables.contains("news_feeds") {
+      feeds = try Self.select("SELECT topic, url, title FROM news_feeds ORDER BY topic LIMIT \(HotlineServer.newsItemsLimit)", on: db) { row -> NewsFeedCopy? in
+        guard categories.contains(row.int64(0)), let url = HotlineServerFeeds.feedAddress(String((row.text(1) ?? "").prefix(HotlineServerFeeds.addressLimit))) else {
+          return nil
+        }
+        let title = row.text(2).map { HotlineServerText.name($0, limit: (characters: 255, bytes: 1_024)) }
+        return NewsFeedCopy(category: row.int64(0), url: url, title: title?.isEmpty == false ? title : nil)
+      }.compactMap { $0 }
+    }
+    var seen: [NewsFeedSeenCopy] = []
+    if tables.contains("news_feed_seen") {
+      seen = try Self.select("SELECT topic, identity FROM news_feed_seen LIMIT \(Self.newsFeedSeenKept)", on: db) { row -> NewsFeedSeenCopy? in
+        guard categories.contains(row.int64(0)), let identity = row.blob(1), identity.count == 32 else {
+          return nil
+        }
+        return NewsFeedSeenCopy(category: row.int64(0), identity: identity)
+      }.compactMap { $0 }
+    }
+    return (feeds, seen)
+  }
+
   /// Puts news from another server in place of this one's, in a transaction already going: its
   /// bundles and categories, numbered anew, with their articles, numbered as they were, so what
-  /// people have read is still read.
-  func writeNews(_ items: [NewsItemCopy], _ articles: [NewsArticleCopy]) throws {
+  /// people have read is still read, and their feeds, with what was taken from them, waiting for
+  /// the host to check them, as the host didn't choose them.
+  func writeNews(_ items: [NewsItemCopy], _ articles: [NewsArticleCopy], feeds: [NewsFeedCopy] = [], seen: [NewsFeedSeenCopy] = []) throws {
     guard !items.isEmpty else {
       return
     }
@@ -505,6 +746,18 @@ extension HotlineServerDatabase {
         in: category, number: article.number, parent: article.parent, title: article.title, poster: article.poster,
         login: article.login, address: article.address, posted: article.posted, flags: article.flags, body: body
       )
+    }
+    for feed in feeds {
+      guard let category = ids[feed.category] else {
+        continue
+      }
+      try self.run("INSERT OR REPLACE INTO news_feeds (topic, url, title, paused) VALUES (?1, ?2, ?3, 1)", [.integer(category), .text(feed.url.absoluteString), feed.title.map(Value.text) ?? .null])
+    }
+    for copy in seen {
+      guard let category = ids[copy.category] else {
+        continue
+      }
+      try self.run("INSERT OR IGNORE INTO news_feed_seen (topic, identity) VALUES (?1, ?2)", [.integer(category), .blob(copy.identity)])
     }
   }
 }

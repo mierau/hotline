@@ -37,6 +37,10 @@ struct LocalServer {
       let server = HotlineServer(configuration: configuration, database: database, identity: identity, trackerTiming: trackerTiming) { endpoint in
         addresses?.current ?? HotlineServerConnection.address(of: endpoint)
       }
+      // No feed's ever fetched from the internet, unless a test says how.
+      await server.setFeedFetch { _ in
+        throw HotlineServerFeedFailure.unreachable("A test's server doesn't reach the internet.")
+      }
       do {
         try await server.start()
         return LocalServer(server: server, database: database, configuration: configuration)

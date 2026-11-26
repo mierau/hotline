@@ -34,7 +34,7 @@ public actor HotlineServerDatabase {
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 3
+  static let currentVersion: Int32 = 6
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -206,7 +206,7 @@ public actor HotlineServerDatabase {
       for post in contents.boardPosts.prefix(Self.boardPostsKept).reversed() {
         _ = try self.writeBoardPost(name: post.name, login: post.login, address: post.address, said: post.said, at: post.posted, hidden: post.isHidden)
       }
-      try self.writeNews(contents.newsItems, contents.newsArticles)
+      try self.writeNews(contents.newsItems, contents.newsArticles, feeds: contents.newsFeeds, seen: contents.newsFeedSeen)
     }
     if let last = contents.activity.map(\.id).max() {
       self.activity.advance(past: last)
@@ -526,6 +526,39 @@ public actor HotlineServerDatabase {
     """
     ALTER TABLE board_posts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
     """,
+    // A topic's feed, when it has one: where it's fetched from, what the feed calls itself, what
+    // to ask it with next, when it was last checked, and why that didn't work, when it didn't.
+    // And what's been taken from each topic's feeds, by a hash of the feed's address and what the
+    // entry's known by, kept when the feed isn't, so nothing deleted comes back.
+    """
+    CREATE TABLE news_feeds (
+      topic INTEGER PRIMARY KEY REFERENCES news_items(id) ON DELETE CASCADE,
+      url TEXT NOT NULL,
+      title TEXT,
+      etag TEXT,
+      last_modified TEXT,
+      checked REAL,
+      problem TEXT
+    );
+    CREATE TABLE news_feed_seen (
+      topic INTEGER NOT NULL REFERENCES news_items(id) ON DELETE CASCADE,
+      identity BLOB NOT NULL,
+      PRIMARY KEY (topic, identity)
+    ) WITHOUT ROWID;
+    """,
+    // A feed that came from a backup waits for the host to check it, as they didn't choose it.
+    """
+    ALTER TABLE news_feeds ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+    """,
+    // When a feed's due to be checked again, by itself and as its topic's opened, how many checks
+    // of it in a row have failed, and how long it asks to be left between checks, by what it says
+    // of itself.
+    """
+    ALTER TABLE news_feeds ADD COLUMN due REAL;
+    ALTER TABLE news_feeds ADD COLUMN opened_due REAL;
+    ALTER TABLE news_feeds ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE news_feeds ADD COLUMN feed_wait REAL;
+    """,
   ]
 }
 
@@ -544,6 +577,8 @@ extension HotlineServerDatabase {
     /// News: bundles and categories, parents first, and their articles.
     var newsItems: [NewsItemCopy] = []
     var newsArticles: [NewsArticleCopy] = []
+    var newsFeeds: [NewsFeedCopy] = []
+    var newsFeedSeen: [NewsFeedSeenCopy] = []
   }
 
   /// Reads a database that came from somewhere else, as an imported server's, trusting nothing
@@ -631,6 +666,7 @@ extension HotlineServerDatabase {
         }.compactMap { $0 }
       }
       (contents.newsItems, contents.newsArticles) = try Self.untrustedNews(from: db, tables: tables)
+      (contents.newsFeeds, contents.newsFeedSeen) = try Self.untrustedNewsFeeds(from: db, tables: tables, items: contents.newsItems)
       return contents
     }
   }

@@ -72,6 +72,14 @@ public actor HotlineServer {
   var bannerRotation: Task<Void, Never>?
   var bannerInterval: Duration?
   private var housekeeping: Task<Void, Never>?
+  /// How feeds are fetched, which is over the internet, unless the app or a test says otherwise.
+  var feedFetch: HotlineServerFeedFetch = HotlineServerFeeds.fetch
+  /// What checks every feed while the server runs, each feed's check going now, by topic, how many
+  /// are going, and those waiting their turn.
+  var feedChecking: Task<Void, Never>?
+  var checkingFeeds: [Int64: Task<Result<Int, any Error>, Never>] = [:]
+  var feedChecksGoing = 0
+  var feedChecksWaiting: [CheckedContinuation<Void, Never>] = []
   private var activityPrunedAt: ContinuousClock.Instant?
   private var relistenedAt: ContinuousClock.Instant?
   let registrar: HotlineTrackerRegistrar
@@ -183,6 +191,7 @@ public actor HotlineServer {
     self.activity.note(HotlineServerActivity(kind: .started))
     self.log("Started on port \(self.status.port.map(String.init) ?? "?")" + (self.status.encryptedPort.map { ", encrypted on \($0)" } ?? ""))
     self.restartBannerRotation()
+    self.startCheckingFeeds()
     await self.updateTrackers()
   }
 
@@ -231,6 +240,7 @@ public actor HotlineServer {
     self.isListedOnTrackers = false
     self.bannerRotation?.cancel()
     self.bannerRotation = nil
+    self.stopCheckingFeeds()
     self.status = HotlineServerStatus()
 
     let leaving = Array(self.sessions.keys)

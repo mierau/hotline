@@ -243,9 +243,16 @@ final class ServerHost {
     }
     let folder = self.folder
     let configuration = self.configuration
+    let reachesOut = self.affectsThisMac
     let preparing = Task { () async throws -> HotlineServer in
       let database = try await HotlineServerWork.run { try folder.openDatabase() }
       let server = HotlineServer(configuration: configuration, database: database)
+      // A test's server fetches no feed from the internet, unless the test says how.
+      if !reachesOut {
+        await server.setFeedFetch { _ in
+          throw HotlineServerFeedFailure.unreachable("A test's server doesn't reach the internet.")
+        }
+      }
       try await server.prepare()
       // What's older than it's kept for goes, whether or not it's ever started.
       await server.pruneActivity()

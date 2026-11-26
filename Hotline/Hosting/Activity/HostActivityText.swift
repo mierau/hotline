@@ -219,6 +219,11 @@ enum HostActivityText {
         ? ("pencil", "Renamed the \(what) “\(name)” to “\(to)”", inside.isEmpty ? "In News" : "In “\(inside)”")
         : ("folder", "Moved the \(what) “\(name)” " + (to.isEmpty ? "to the top of News" : "into “\(to)”"), inside.isEmpty ? "From the top of News" : "From “\(inside)”")
       return HostActivityLine(symbol: symbol, title: everyone ? "\(self.newsDoer(of: entry, subject)) \(self.lowercasedFirst(line))" : line, subtitle: subtitle)
+    case .newsFeedImported:
+      let parts = entry.parts
+      let articles = count == 1 ? "1 article" : "\(count.formatted()) articles"
+      let source = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "its feed"
+      return HostActivityLine(symbol: "dot.radiowaves.up.forward", title: "Added \(articles) from \(source)", subtitle: self.newsPlace(parts.first ?? ""))
 
     case .fileDeleted, .fileRenamed, .fileMoved, .folderMade:
       let parts = entry.parts

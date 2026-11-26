@@ -26,6 +26,9 @@ public struct HotlineServerNewsItem: Sendable, Equatable, Identifiable {
   /// clients tell new articles by.
   let posts: Int64
   let deletes: Int64
+  /// Whether a topic's articles come from a feed, which people can reply to, but not start
+  /// threads beside.
+  public internal(set) var hasFeed = false
 }
 
 /// An article in a news category.

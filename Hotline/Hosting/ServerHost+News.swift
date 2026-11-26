@@ -195,6 +195,29 @@ extension ServerHost {
     }
   }
 
+  /// A topic's feed, when it has one.
+  func newsFeed(for topic: Int64) async -> HotlineServerNewsFeed? {
+    guard let server = try? await self.prepare() else {
+      return nil
+    }
+    return try? await server.newsFeed(for: topic)
+  }
+
+  /// Gives a topic a feed, by its address, as typed, or takes it away, for nil or nothing.
+  func setNewsFeed(_ address: String?, for topic: HotlineServerNewsItem) async throws {
+    try await self.changingNews { server in
+      try await server.setNewsFeed(address, for: topic)
+    }
+  }
+
+  /// Checks a topic's feed now, putting in what's new, and says how many came in.
+  @discardableResult
+  func checkNewsFeed(_ topic: Int64) async throws -> Int {
+    return try await self.changingNews { server in
+      try await server.checkNewsFeed(topic)
+    }
+  }
+
   /// Changes the news, then notes what changed, whether or not all of it could be.
   private func changingNews<Result>(_ change: (HotlineServer) async throws -> Result) async throws -> Result {
     let server = try await self.prepare()

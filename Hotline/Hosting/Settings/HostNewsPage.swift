@@ -3,8 +3,9 @@ import SwiftUI
 
 /// News: whether there's any, and what guests can do with it, then all of it, to browse and tidy
 /// as its admin, whether or not your server's on: categories, topics and their threads, which open
-/// as the server window's do, to read, make, rename, move and delete. Laid out as the message
-/// board's page is: its card, then a heading, then what's in it.
+/// as the server window's do, to read, make, rename, move and delete, and topics whose articles
+/// come from feeds. Laid out as the message board's page is: its card, then a heading, then what's
+/// in it.
 struct HostNewsPage: View {
   let host: ServerHost
 
@@ -18,8 +19,9 @@ struct HostNewsPage: View {
   @State private var makingIn: Int64 = 0
   /// What's being asked about deleting.
   @State private var deleting: [HostNewsRow] = []
-  /// The article being read.
+  /// The article being read, and the topic whose feed is being set up.
   @State private var reading: HostNewsRow?
+  @State private var feedTopic: HotlineServerNewsItem?
   /// What couldn't be done, and why, to say so.
   @State private var problem: (title: String, reason: String)?
 
@@ -84,6 +86,9 @@ struct HostNewsPage: View {
           self.delete([row])
         }
       }
+    }
+    .sheet(item: self.$feedTopic) { topic in
+      HostNewsFeedSheet(host: self.host, topic: topic)
     }
   }
 
@@ -175,8 +180,8 @@ struct HostNewsPage: View {
   }
 
   /// What can be done with what's right-clicked: making something in it, for a category, renaming
-  /// and moving categories and topics, reading an article, and deleting any of it. On nothing,
-  /// making something at the top.
+  /// and moving categories and topics, setting up a topic's feed, reading an article, and deleting
+  /// any of it. On nothing, making something at the top.
   @ViewBuilder
   private func menu(for ids: Set<String>) -> some View {
     let rows = self.browser.rows(ids)
@@ -211,6 +216,17 @@ struct HostNewsPage: View {
       }
       if !items.isEmpty, items.count == rows.count {
         self.moveMenu(for: items)
+      }
+      if rows.count == 1, let topic = items.first, topic.kind == .category {
+        Divider()
+        Button("Feed…") {
+          self.feedTopic = topic
+        }
+        if topic.hasFeed {
+          Button("Check Feed Now") {
+            self.checkFeed(topic)
+          }
+        }
       }
       Divider()
       Button("Delete…", role: .destructive) {
@@ -359,6 +375,17 @@ struct HostNewsPage: View {
     }
     self.move(items, into: parent)
     return true
+  }
+
+  private func checkFeed(_ topic: HotlineServerNewsItem) {
+    Task {
+      do {
+        try await self.host.checkNewsFeed(topic.id)
+      } catch {
+        self.problem = ("The feed for “\(topic.name)” couldn't be checked", error.localizedDescription)
+      }
+      await self.browser.reload(self.host)
+    }
   }
 
   // MARK: - Deleting
@@ -677,6 +704,14 @@ private struct HostNewsRowView: View {
             .fontWeight(.semibold)
             .lineLimit(1)
             .truncationMode(.tail)
+        }
+        if item.hasFeed {
+          Image(systemName: "dot.radiowaves.up.forward")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 6)
+            .help("Its articles come from a feed")
+            .accessibilityLabel("From a feed")
         }
         Spacer(minLength: 8)
         if item.count > 0 {
