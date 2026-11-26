@@ -208,4 +208,20 @@ struct ServerShareIndexTests {
     }
     #expect(!known)
   }
+
+  @Test func aLinkThroughAFolderFinderHidesLeadsNowhere() throws {
+    let shared = try SharedFolder()
+    let inside = try shared.file("Invisible Folder/Secret.txt")
+    Self.setFinderInfo(of: inside.deletingLastPathComponent(), flags: 0x40)
+    try shared.link("Way In", to: "Invisible Folder/Secret.txt")
+    try shared.link("Way Into Folder", to: "Invisible Folder")
+    let share = try shared.share()
+    #expect(try share.list(Self.path(), as: Self.everything).isEmpty)
+    #expect(throws: HotlineServerShareFailure.notFound) {
+      try share.outgoing(Array("Way In".utf8), in: Self.path(), as: Self.everything)
+    }
+    #expect(throws: HotlineServerShareFailure.notFound) {
+      try share.list(Self.path("Way Into Folder"), as: Self.everything)
+    }
+  }
 }

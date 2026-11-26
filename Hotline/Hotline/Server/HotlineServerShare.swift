@@ -1406,7 +1406,8 @@ public final class HotlineServerShare: Sendable {
       if index == names.count - 1 {
         return (opened.file, opened.kind, viaDropBox)
       }
-      guard opened.kind == .folder else {
+      // Never through a folder Finder hides, as a path to it isn't followed either.
+      guard opened.kind == .folder, !Self.isHidden(opened.file) else {
         return nil
       }
       current = opened.file
