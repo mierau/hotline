@@ -812,7 +812,7 @@ private struct FileColumnIcon: View {
         .opacity(0.5)
     }
     else if self.file.isFolder {
-      let name = self.file.isAdminDropboxFolder ? "Admin Drop Box" : self.file.isDropboxFolder ? "Drop Box" : "Folder"
+      let name = self.file.isDropBox ? "Admin Drop Box" : self.file.isDropboxFolder ? "Drop Box" : "Folder"
       Image(self.large ? "\(name) Large" : name)
         .resizable()
         .scaledToFit()

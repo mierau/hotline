@@ -60,7 +60,7 @@ struct FolderItemView: View {
             .frame(width: 16, height: 16)
             .opacity(0.5)
         }
-        else if file.isAdminDropboxFolder {
+        else if file.isDropBox {
           Image("Admin Drop Box")
             .resizable()
             .scaledToFit()

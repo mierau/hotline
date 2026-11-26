@@ -252,7 +252,7 @@ final class FileDragOut: NSObject {
   }
 
   private static func icon(for file: FileInfo, type: UTType) -> NSImage {
-    if file.isFolder, let folder = NSImage(named: file.isAdminDropboxFolder ? "Admin Drop Box Large" : file.isDropboxFolder ? "Drop Box Large" : "Folder Large") {
+    if file.isFolder, let folder = NSImage(named: file.isDropBox ? "Admin Drop Box Large" : file.isDropboxFolder ? "Drop Box Large" : "Folder Large") {
       return folder
     }
     return NSWorkspace.shared.icon(for: type)

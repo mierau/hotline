@@ -34,8 +34,11 @@ import UniformTypeIdentifiers
     return false
   }
   
-  var isAdminDropboxFolder: Bool {
-    self.isDropboxFolder && (self.name.range(of: "admin", options: [.caseInsensitive]) != nil)
+  /// Whether it's a drop box, as servers tell by "drop box" in its name: anyone who can upload can
+  /// put files in it, but only accounts with View Drop Boxes can see what's inside, which its red
+  /// icon says, as Settings shows your own server's.
+  var isDropBox: Bool {
+    self.isFolder && self.name.range(of: "drop box", options: [.caseInsensitive]) != nil
   }
   
   var isAppBundle: Bool {

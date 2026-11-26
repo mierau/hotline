@@ -26,7 +26,7 @@ struct FileGridItemView: View {
             .scaledToFit()
         }
         else if self.file.isFolder {
-          if self.file.isAdminDropboxFolder {
+          if self.file.isDropBox {
             Image("Admin Drop Box Large")
               .resizable()
               .scaledToFit()
