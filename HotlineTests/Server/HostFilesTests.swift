@@ -56,8 +56,7 @@ struct HostFilesTests {
       #expect(await eventually { @MainActor in again.sharedFolder.map { _ in true } } == true)
       #expect(again.sharedFolder?.standardizedFileURL == shared.folder.standardizedFileURL)
       #expect(again.configuration.files.isOn)
-      again.update { $0.files.allowsChanges = true }
-      #expect(again.filesSummary == "Sharing “Files”, uploads enabled")
+      #expect(again.filesSummary == "Sharing “Files”")
     }
   }
 

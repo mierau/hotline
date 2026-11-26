@@ -142,7 +142,7 @@ struct ServerTransfersTests {
   @Test func uploadsArriveWholeWithWhatsKnownAboutThem() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -175,7 +175,7 @@ struct ServerTransfersTests {
     try shared.file("Uploads/Taken.txt")
     try shared.file("Drop Box/Inner/Deep.txt")
     try shared.file("Other/Thing.txt")
-    let local = try await Self.serve(shared, changes: true) { $0.files.uploads = .init(atOnce: 0, atOncePerPerson: 0) }
+    let local = try await Self.serve(shared) { $0.files.uploads = .init(atOnce: 0, atOncePerPerson: 0) }
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -194,19 +194,13 @@ struct ServerTransfersTests {
     await ServerFilesTests.expect("That name can't be used.") { _ = try await guest.client.uploadFile(name: ".hidden", path: ["Uploads"], size: 100) }
   }
 
-  @Test func uploadsNeedChangesAllowedAndRoomLeft() async throws {
+  @Test func uploadsNeedRoomLeft() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let readOnly = try await Self.serve(shared)
-    defer { Task { await readOnly.stop() } }
-    let guest = try await readOnly.connect()
-    defer { Task { await guest.disconnect() } }
-    await ServerFilesTests.expect("This server doesn't allow changes to its files.") { _ = try await guest.client.uploadFile(name: "New.txt", path: ["Uploads"], size: 100) }
 
     // With only a little more free than is always kept.
     let local = try await LocalServer.start {
       $0.files.isOn = true
-      $0.files.allowsChanges = true
     }
     defer { Task { await local.stop() } }
     await local.server.share(try shared.share(freeSpace: HotlineServerShare.minimumFree + 1_000))
@@ -219,7 +213,7 @@ struct ServerTransfersTests {
   @Test func anUploadThatStopsPartwayIsListedAndPickedUpWhereItStopped() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -254,7 +248,7 @@ struct ServerTransfersTests {
   @Test func whatIsntAFileAsClientsSendThemIsntTaken() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true) { $0.files.uploads = .init(atOnce: 0, atOncePerPerson: 0) }
+    let local = try await Self.serve(shared) { $0.files.uploads = .init(atOnce: 0, atOncePerPerson: 0) }
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -408,7 +402,6 @@ struct ServerTransfersTests {
     let addresses = TestAddresses()
     let local = try await LocalServer.start(addresses: addresses) {
       $0.files.isOn = true
-      $0.files.allowsChanges = true
       $0.files.uploads = .init(atOnce: 2, atOncePerPerson: 1)
     }
     defer { Task { await local.stop() } }
@@ -455,7 +448,7 @@ struct ServerTransfersTests {
   @Test func anUploadThatStopsComingIsLetGo() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true) { $0.limits.transferTimeout = .seconds(1) }
+    let local = try await Self.serve(shared) { $0.limits.transferTimeout = .seconds(1) }
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -474,7 +467,7 @@ struct ServerTransfersTests {
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
     try shared.file("A.txt")
     try shared.file("B.txt")
-    let local = try await Self.serve(shared, changes: true) { $0.files.downloads = .init(atOnce: 0, atOncePerPerson: 1) }
+    let local = try await Self.serve(shared) { $0.files.downloads = .init(atOnce: 0, atOncePerPerson: 1) }
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
 
@@ -501,7 +494,7 @@ struct ServerTransfersTests {
   @Test func stoppingEndsEveryTransfer() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
     let upload = try #require(try await guest.client.uploadFile(name: "Slow.bin", path: ["Uploads"], size: 1_000))
@@ -589,7 +582,7 @@ struct ServerTransfersTests {
   @Test func foldersUploadWithWhatsInThem() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -621,7 +614,7 @@ struct ServerTransfersTests {
     let two = Self.bytes(120_000)
     try shared.file("Uploads/Album/One.txt", "kept as it is")
     try shared.file("Uploads/Album/.Two.bin.hotline-upload", data: two.prefix(50_000))
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -644,7 +637,7 @@ struct ServerTransfersTests {
   @Test func aFolderUploadsNamesStayInsideIt() async throws {
     let shared = try SharedFolder()
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -669,10 +662,6 @@ struct ServerTransfersTests {
     #expect(await eventually { await local.server.offers.isEmpty ? true : nil } == true)
   }
 
-  // MARK: - Helpers
-
-  /// A server sharing `shared`, with changes allowed, if asked, and anything else as `configure`
-  /// has it.
   // MARK: - In the Activity
 
   @Test func aTransferIsOneEntryFromWhenItsAskedForToHowItEnded() async throws {
@@ -830,10 +819,12 @@ struct ServerTransfersTests {
     return try await local.database.activity(of: nil, limit: 200).first { $0.transfer?.path == path }
   }
 
-  static func serve(_ shared: SharedFolder, changes: Bool = false, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
+  // MARK: - Helpers
+
+  /// A server sharing `shared`, with anything else as `configure` has it.
+  static func serve(_ shared: SharedFolder, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
     let local = try await LocalServer.start {
       $0.files.isOn = true
-      $0.files.allowsChanges = changes
       configure(&$0)
     }
     await local.server.share(try shared.share())

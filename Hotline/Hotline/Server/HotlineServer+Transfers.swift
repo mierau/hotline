@@ -379,14 +379,11 @@ extension HotlineServer {
   }
 
   /// Takes a change to how files are shared. With them no longer shared, every download and
-  /// upload ends, and with changes no longer allowed, every upload does. More room in the line
-  /// lets more downloads go.
+  /// upload ends. More room in the line lets more downloads go.
   func filesChanged(from old: HotlineServerConfiguration.Files) {
     let files = self.configuration.files
     if !files.isOn {
       self.dropFileOffers()
-    } else if !files.allowsChanges {
-      self.dropFileOffers { $0.isUpload }
     }
     if old.downloads != files.downloads {
       self.moveLine()

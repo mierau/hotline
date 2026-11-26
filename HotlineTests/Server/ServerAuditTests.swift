@@ -267,7 +267,7 @@ struct ServerAuditTests {
     let shared = try SharedFolder()
     try shared.file("Drop Box/Secret.txt")
     try FileManager.default.createDirectory(at: shared.folder.appending(component: "Other"), withIntermediateDirectories: true)
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let admin = try await local.connectAsAdmin()
     defer { Task { await admin.disconnect() } }
@@ -428,10 +428,9 @@ struct ServerAuditTests {
 
   // MARK: -
 
-  static func serve(_ shared: SharedFolder, changes: Bool = true, addresses: TestAddresses? = nil, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
+  static func serve(_ shared: SharedFolder, addresses: TestAddresses? = nil, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
     let local = try await LocalServer.start(addresses: addresses) {
       $0.files.isOn = true
-      $0.files.allowsChanges = changes
       configure(&$0)
     }
     await local.server.share(try shared.share())

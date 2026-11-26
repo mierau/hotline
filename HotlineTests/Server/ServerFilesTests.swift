@@ -175,25 +175,11 @@ struct ServerFilesTests {
 
   // MARK: - Changing
 
-  @Test func nothingChangesWhileTheServerDoesntAllowIt() async throws {
-    let shared = try SharedFolder()
-    try shared.file("Keep.txt")
-    let local = try await Self.serve(shared, changes: false)
-    defer { Task { await local.stop() } }
-    let admin = try await local.connectAsAdmin()
-    defer { Task { await admin.disconnect() } }
-
-    await Self.expect("This server doesn't allow changes to its files.") { try await admin.client.deleteFile(name: "Keep.txt", path: []) }
-    await Self.expect("This server doesn't allow changes to its files.") { try await admin.client.newFolder(name: "New", path: []) }
-    await Self.expect("This server doesn't allow changes to its files.") { try await admin.client.setFileInfo(name: "Keep.txt", path: [], newName: "Gone.txt") }
-    #expect(FileManager.default.fileExists(atPath: shared.folder.appending(component: "Keep.txt").path(percentEncoded: false)))
-  }
-
   @Test func changesNeedTheAccountToAllowThem() async throws {
     let shared = try SharedFolder()
     try shared.file("Keep.txt")
     try shared.file("Folder/Inside.txt")
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
@@ -219,7 +205,7 @@ struct ServerFilesTests {
   @Test func whatsAllowedIsDoneInPlace() async throws {
     let shared = try SharedFolder()
     try shared.file("Read Me.txt", "Hello")
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let admin = try await local.connectAsAdmin()
     defer { Task { await admin.disconnect() } }
@@ -253,7 +239,7 @@ struct ServerFilesTests {
     try shared.file("Two.txt")
     try shared.file("Folder/Inner/Deep.txt")
     try shared.file("Drop Box/Dropped.txt")
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let admin = try await local.connectAsAdmin()
     defer { Task { await admin.disconnect() } }
@@ -271,7 +257,7 @@ struct ServerFilesTests {
     let shared = try SharedFolder()
     try shared.file("Drop Box/Dropped.txt")
     try shared.file("Folder/Inside.txt")
-    let local = try await Self.serve(shared, changes: true)
+    let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let admin = try await local.connectAsAdmin()
     defer { Task { await admin.disconnect() } }
@@ -302,11 +288,10 @@ struct ServerFilesTests {
 
   // MARK: -
 
-  /// A server sharing `shared`, with changes allowed or not.
-  static func serve(_ shared: SharedFolder, changes: Bool = false) async throws -> LocalServer {
+  /// A server sharing `shared`.
+  static func serve(_ shared: SharedFolder) async throws -> LocalServer {
     let local = try await LocalServer.start {
       $0.files.isOn = true
-      $0.files.allowsChanges = changes
     }
     await local.server.share(try shared.share())
     return local

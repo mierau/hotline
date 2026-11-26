@@ -31,13 +31,10 @@ extension HotlineServer {
     self.configuration.files.isOn ? self.sharedFolder : nil
   }
 
-  /// Who's asking, as the shared folder needs to know: what their account allows, whether the
-  /// server lets anyone change its files, and how they write names.
+  /// Who's asking, as the shared folder needs to know: what their account allows, and how they
+  /// write names.
   func asker(_ session: Session) -> HotlineServerShare.Asker {
-    HotlineServerShare.Asker(
-      access: session.access, changesAllowed: self.configuration.files.allowsChanges,
-      encoding: session.textEncoding, isSure: session.encodingShown == .sure, person: session.person
-    )
+    HotlineServerShare.Asker(access: session.access, encoding: session.textEncoding, isSure: session.encodingShown == .sure, person: session.person)
   }
 
   // MARK: - Looking
@@ -247,8 +244,6 @@ extension HotlineServer {
       "That file or folder can't be found."
     case .dropBox:
       "You can't see inside drop boxes."
-    case .changesOff:
-      "This server doesn't allow changes to its files."
     case .notAllowed(let action):
       "You aren't allowed to \(Self.phrase(action))."
     case .exists:

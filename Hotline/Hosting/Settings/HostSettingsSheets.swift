@@ -533,10 +533,80 @@ struct HostSpaceCard: View {
   }
 }
 
+/// What guests can do with part of your server, while they can come in, as their account says,
+/// with the way to change that, which Accounts has too, as guests are anyone at all: "Can download
+/// and upload to upload folders".
+struct HostGuestsRow: View {
+  let host: ServerHost
+  /// What it says they can do there, from what their account allows.
+  let summary: (HotlineUserAccessOptions) -> String
+
+  @State private var guests: HotlineAccount?
+  @State private var editing: HotlineAccount?
+
+  var body: some View {
+    if self.host.configuration.allowsGuests {
+      HostControlRow {
+        Text("Guests")
+        // A line's room kept while it's read, so nothing moves once it is.
+        Text(self.guests.map { self.summary($0.access) } ?? " ")
+      } controls: {
+        Button("Edit…") {
+          self.editing = self.guests
+        }
+        .disabled(self.guests == nil)
+        .help("Change What Guests Can Do")
+      }
+      .task(id: self.host.accountsVersion) {
+        self.guests = await self.host.guestAccount()
+      }
+      .sheet(item: self.$editing) { account in
+        AccountDetailsView(account: account) { saved in
+          self.guests = saved
+          self.editing = nil
+        }
+        .environment(\.accountManager, self.host)
+        .frame(width: 480)
+        .frame(minHeight: 300, idealHeight: 400)
+        .presentationSizing(.fitted)
+      }
+    }
+  }
+}
+
 /// What guests can do, as the Guests rows say it, for each part of your server.
 enum HostGuestAccess {
   // Every page's says it the same way: what guests can do there, naming what it's done to, then
   // what they can't, of the two things the page is for, as "Can read the board, but not post".
+
+  /// With files: "Can download files and upload to upload folders", or "Can download files, but
+  /// not upload", and anything more they can do, as renaming or deleting files.
+  static func files(_ access: HotlineUserAccessOptions) -> String {
+    let downloads = access.contains(.canDownloadFiles)
+    // What's done to files, in one list, as "download, rename and delete files".
+    var verbs: [String] = downloads ? ["download"] : []
+    let kinds: [(String, HotlineUserAccessOptions)] = [
+      ("rename", [.canRenameFiles, .canRenameFolders]),
+      ("move", [.canMoveFiles, .canMoveFolders]),
+      ("delete", [.canDeleteFiles, .canDeleteFolders]),
+    ]
+    verbs += kinds.filter { !access.isDisjoint(with: $0.1) }.map(\.0)
+    var can: [String] = verbs.isEmpty ? [] : [Self.list(verbs) + " files"]
+    let uploads = access.contains(.canUploadAnywhere) || access.contains(.canUploadFiles)
+    if access.contains(.canUploadAnywhere) {
+      can.append("upload anywhere")
+    } else if uploads {
+      can.append("upload to upload folders")
+    }
+    if access.contains(.canViewDropBoxes) {
+      can.append("see inside drop boxes")
+    }
+    let cannot = [downloads ? nil : "download", uploads ? nil : "upload"].compactMap { $0 }
+    guard !can.isEmpty else {
+      return "Can browse files, but not download or upload"
+    }
+    return "Can " + Self.list(can) + (cannot.isEmpty ? "" : ", but not " + cannot.joined(separator: " or "))
+  }
 
   /// With the message board: "Can read and post to the board", or "Can read the board, but not
   /// post". Hotline has one permission for reading the board and news, and one for posting to
@@ -548,6 +618,14 @@ enum HostGuestAccess {
     case (false, true): "Can post to the board, but not read it"
     case (false, false): "Can't read or post to the board"
     }
+  }
+
+  /// "a", "a and b", "a, b and c".
+  private static func list(_ items: [String]) -> String {
+    guard items.count > 1 else {
+      return items.first ?? ""
+    }
+    return items.dropLast().joined(separator: ", ") + " and " + items[items.count - 1]
   }
 }
 

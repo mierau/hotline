@@ -2,8 +2,9 @@
 import AppKit
 import SwiftUI
 
-/// Sharing files: whether your server does, and from which folder, whether people can upload and
-/// change them, where uploads go, and how many downloads and uploads go at once, and how fast.
+/// Sharing files: whether your server does, and from which folder, where people can upload, and
+/// how many downloads and uploads go at once, and how fast. What each person can do with files is
+/// up to their account.
 struct HostFilesPage: View {
   let host: ServerHost
 
@@ -17,29 +18,29 @@ struct HostFilesPage: View {
 
   var body: some View {
     let files = self.host.configuration.files
-    let listsUploadFolders = files.allowsChanges && self.host.sharedFolder != nil
     Form {
       Section {
+        // Named for the page, as the message board's is, and as Wi-Fi's and Bluetooth's are in
+        // System Settings, and big, as the switch for the whole of it, where a form's are small.
         Toggle(isOn: self.sharing) {
-          Text("Share files")
-          Text("People can download files from a folder you choose.")
+          Text("Files")
+          Text("People can browse and download files from a folder you choose.")
         }
+        .controlSize(.regular)
         if files.isOn {
           HostSharedFolderRow(host: self.host, choose: self.chooseFolder)
+          // What anyone at all can do with it, once there's one, while guests can come in.
+          if self.host.sharedFolder != nil {
+            HostGuestsRow(host: self.host, summary: HostGuestAccess.files)
+          }
         }
       }
 
       if files.isOn {
-        Section {
-          // Every change it allows, named, as each still needs the person's account to allow it.
-          // Off, the folder's read-only for everyone.
-          Toggle(isOn: self.host.binding(\.files.allowsChanges)) {
-            Text("Allow uploading, renaming, moving and deleting")
-            Text("For accounts that allow it. Deleted files go to the Trash.")
-          }
-          // Where uploads go, under the switch that lets them. They're made and named in Finder,
-          // from the folder row's Open.
-          if listsUploadFolders {
+        // Where people can upload, which is any folder named for it. They're made and named in
+        // Finder, from the folder row's Open.
+        if self.host.sharedFolder != nil {
+          Section {
             ForEach(self.uploadFolders) { folder in
               HostUploadFolderRow(folder: folder)
             }
@@ -47,9 +48,9 @@ struct HostFilesPage: View {
               Text("No upload folders yet")
                 .foregroundStyle(.secondary)
             }
-          }
-        } footer: {
-          if listsUploadFolders {
+          } header: {
+            Text("Upload Folders")
+          } footer: {
             HostFootnote("Folders whose names include “upload” or “drop box” take uploads. Only accounts with View Drop Boxes can see inside a drop box.")
           }
         }
@@ -67,6 +68,8 @@ struct HostFilesPage: View {
             Text("Limits")
             Text(self.limitsSummary)
           }
+        } footer: {
+          HostFootnote("What people can download, upload and delete is set for each account in Accounts. Deleted files go to the Trash.")
         }
       }
     }
@@ -130,7 +133,7 @@ struct HostFilesPage: View {
     }
   }
 
-  /// How many downloads, and uploads, while they're allowed, go at once, as the Limits row says it.
+  /// How many downloads and uploads go at once, as the Limits row says it.
   private var limitsSummary: String {
     let files = self.host.configuration.files
     func count(_ number: Int, _ noun: String) -> String {
@@ -143,11 +146,7 @@ struct HostFilesPage: View {
         "\(number) \(noun)s"
       }
     }
-    var summary = count(files.downloads.atOnce, "download")
-    if files.allowsChanges {
-      summary += " and " + count(files.uploads.atOnce, "upload")
-    }
-    summary += " at a time"
+    let summary = count(files.downloads.atOnce, "download") + " and " + count(files.uploads.atOnce, "upload") + " at a time"
     return summary.prefix(1).uppercased() + summary.dropFirst()
   }
 

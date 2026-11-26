@@ -64,7 +64,8 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public var activityDays: Int = 30
   /// Whether people on the internet can connect, and the name they find it by.
   public var internet = Internet()
-  /// Sharing files: whether it does, whether people can change them, and how transfers are limited.
+  /// Sharing files: whether it does, and how transfers are limited. What people can change is up to
+  /// their accounts, and where they can upload, to folders named for uploads.
   public var files = Files()
   public var limits = HotlineServerLimits()
 
@@ -74,9 +75,6 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public struct Files: Codable, Sendable, Equatable {
     /// Whether files are shared.
     public var isOn = false
-    /// Whether people whose accounts allow it can upload, and make, rename, move or delete files.
-    /// Off, the folder's read-only for everyone.
-    public var allowsChanges = false
     public var downloads = TransferLimits(atOnce: 10, atOncePerPerson: 2)
     public var uploads = TransferLimits(atOnce: 5, atOncePerPerson: 2)
 
@@ -86,7 +84,6 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
       let container = try decoder.container(keyedBy: CodingKeys.self)
       let defaults = Files()
       self.isOn = try container.decodeIfPresent(Bool.self, forKey: .isOn) ?? defaults.isOn
-      self.allowsChanges = try container.decodeIfPresent(Bool.self, forKey: .allowsChanges) ?? defaults.allowsChanges
       self.downloads = (try? container.decodeIfPresent(TransferLimits.self, forKey: .downloads)) ?? defaults.downloads
       self.uploads = (try? container.decodeIfPresent(TransferLimits.self, forKey: .uploads)) ?? defaults.uploads
     }

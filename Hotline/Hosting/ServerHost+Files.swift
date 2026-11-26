@@ -29,8 +29,7 @@ extension ServerHost {
 
   /// How files are shared, in a few words, as the Files row says it.
   var filesSummary: String {
-    let files = self.configuration.files
-    guard files.isOn else {
+    guard self.configuration.files.isOn else {
       return "Off"
     }
     // Taken to be there while it's being opened, as it nearly always is.
@@ -40,7 +39,7 @@ extension ServerHost {
       }
       return self.sharedFolderName.map { "Can't find “\($0)”" } ?? "Choose a folder to share"
     }
-    return "Sharing “\(name)”" + (files.allowsChanges ? ", uploads enabled" : "")
+    return "Sharing “\(name)”"
   }
 
   // MARK: - Choosing

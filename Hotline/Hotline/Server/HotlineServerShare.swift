@@ -100,20 +100,17 @@ public final class HotlineServerShare: Sendable {
     }
   }
 
-  /// Who's asking: what their account lets them do, whether the server lets anyone change its
-  /// files, and how they write names.
+  /// Who's asking: what their account lets them do, and how they write names.
   public struct Asker: Sendable {
     public var access: HotlineUserAccessOptions
-    public var changesAllowed: Bool
     public var encoding: HotlineTextEncoding
     /// Whether how they write is sure, rather than guessed from their client.
     public var isSure: Bool
     /// Who they are, as uploads they start are marked with: their account, or where they're from.
     public var person: String
 
-    public init(access: HotlineUserAccessOptions, changesAllowed: Bool, encoding: HotlineTextEncoding = .utf8, isSure: Bool = false, person: String = "") {
+    public init(access: HotlineUserAccessOptions, encoding: HotlineTextEncoding = .utf8, isSure: Bool = false, person: String = "") {
       self.access = access
-      self.changesAllowed = changesAllowed
       self.encoding = encoding
       self.isSure = isSure
       self.person = person
@@ -262,9 +259,6 @@ public final class HotlineServerShare: Sendable {
   private func changeNow(_ name: [UInt8], in path: Path, newName: String?, comment: String?, as asker: Asker) throws -> Changed {
     let found = try self.find(name, in: path, as: asker, partialToo: false)
     let isFolder = found.item.isFolder
-    guard asker.changesAllowed else {
-      throw HotlineServerShareFailure.changesOff
-    }
     let renaming = newName.flatMap { $0 == found.item.name ? nil : $0 }
     if renaming != nil {
       guard asker.access.contains(isFolder ? .canRenameFolders : .canRenameFiles) else {
@@ -307,9 +301,6 @@ public final class HotlineServerShare: Sendable {
   private func trashNow(_ name: [UInt8], in path: Path, as asker: Asker) throws -> Changed {
     let found = try self.find(name, in: path, as: asker, partialToo: true)
     let isFolder = found.item.isFolder
-    guard asker.changesAllowed else {
-      throw HotlineServerShareFailure.changesOff
-    }
     guard asker.access.contains(isFolder ? .canDeleteFolders : .canDeleteFiles) else {
       throw HotlineServerShareFailure.notAllowed(isFolder ? .deleteFolders : .deleteFiles)
     }
@@ -339,9 +330,6 @@ public final class HotlineServerShare: Sendable {
     let place = try self.place(path, as: asker)
     if place.isDropBox || place.isInsideDropBox, !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
-    }
-    guard asker.changesAllowed else {
-      throw HotlineServerShareFailure.changesOff
     }
     guard asker.access.contains(.canCreateFolders) else {
       throw HotlineServerShareFailure.notAllowed(.makeFolders)
@@ -374,9 +362,6 @@ public final class HotlineServerShare: Sendable {
     // A drop box with everyone's in it, which someone who can't see in can't take elsewhere.
     if isFolder, Self.isDropBox(found.diskName), !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
-    }
-    guard asker.changesAllowed else {
-      throw HotlineServerShareFailure.changesOff
     }
     guard asker.access.contains(isFolder ? .canMoveFolders : .canMoveFiles) else {
       throw HotlineServerShareFailure.notAllowed(isFolder ? .moveFolders : .moveFiles)
@@ -437,9 +422,6 @@ public final class HotlineServerShare: Sendable {
     let place = try self.place(path, as: asker)
     if place.isInsideDropBox, !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
-    }
-    guard asker.changesAllowed else {
-      throw HotlineServerShareFailure.changesOff
     }
     // A folder's files go with it, so it takes both.
     let needed: HotlineUserAccessOptions = folder ? [.canUploadFolders, .canUploadFiles] : .canUploadFiles
@@ -1368,8 +1350,6 @@ public enum HotlineServerShareFailure: Error, Equatable {
   case notFound
   /// It's in a drop box, and they can't see into drop boxes.
   case dropBox
-  /// The server doesn't let anyone change its files.
-  case changesOff
   /// Their account doesn't let them.
   case notAllowed(Action)
   /// Something's already called that.
