@@ -333,9 +333,10 @@ struct HostAppearancePage: View {
     let configuration = self.host.configuration
     Form {
       Section {
-        // No longer than every place they go shows whole: the local network, and trackers.
+        // No longer than every place they go shows whole: the local network, and trackers. The
+        // description's onto as many lines as it takes, as one can be a few sentences.
         DeferredTextField(title: "Name", text: self.host.binding(\.name), cleanUp: HotlineServerConfiguration.cleanedName, limit: HotlineServerConfiguration.fittingName)
-        DeferredTextField(title: "Description", text: self.host.binding(\.description), prompt: Text("What it's about"), cleanUp: HotlineServerConfiguration.cleanedDescription, limit: HotlineServerConfiguration.fittingDescription)
+        DeferredTextField(title: "Description", text: self.host.binding(\.description), prompt: Text("What it's about"), cleanUp: HotlineServerConfiguration.cleanedDescription, limit: HotlineServerConfiguration.fittingDescription, axis: .vertical)
       }
       Section {
         Toggle(isOn: self.showsBanner) {

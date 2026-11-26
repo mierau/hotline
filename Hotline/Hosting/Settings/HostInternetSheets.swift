@@ -7,7 +7,7 @@ import SwiftUI
 /// gray around it, as macOS's Sharing settings say where a Mac's reached: "… at micro.local". It
 /// ends with the address, without a period, which could be copied, or typed, as part of it.
 func hostReachedAt(_ start: String, _ address: String) -> Text {
-  Text(start + " at ") + Text(address).foregroundStyle(.primary)
+  Text("\(start) at \(Text(address).foregroundStyle(.primary))")
 }
 
 /// Whether the domain's being pointed at the server, or checked, which takes a moment, as a spinner
@@ -106,8 +106,9 @@ struct HostLookAhead: Equatable {
   }
 }
 
-/// Whether a domain name's set up, and used, and which, and how pointing it at the server is going,
-/// under its row's title, as the row has no switch to say so.
+/// Which kind of domain name is used, and how keeping it pointed at the server is going, without
+/// the domain itself, as the internet address over it already says it: "DuckDNS, kept up to date",
+/// or what needs putting right, in orange.
 struct HostNameSummary: View {
   let host: ServerHost
 
@@ -122,19 +123,21 @@ struct HostNameSummary: View {
       Text(reason)
         .foregroundStyle(.orange)
     } else if let domain = settings.ownDomain {
+      // Your own, which may follow the server's address through DuckDNS, or point at it itself.
+      let kept = settings.name != nil ? "Custom domain, kept up to date with DuckDNS" : nil
       switch internet.domainStatus {
-      case .checking:
-        Text("Checking \(domain.host)…")
       case .checked(.pointsElsewhere), .checked(.notFound):
         Text("\(domain.host) doesn't point to your server yet.")
           .foregroundStyle(.orange)
+      case .checked(.pointsHere):
+        Text(kept ?? "Custom domain, pointing to your server")
       default:
-        Text("Using \(domain.host)")
+        Text(kept ?? "Custom domain")
       }
-    } else if let name = settings.name {
+    } else {
       // The same while DuckDNS is told where it is, which takes a moment, as the spinner beside
       // it says.
-      Text("Using \(name.host)")
+      Text("DuckDNS, kept up to date")
     }
   }
 }
@@ -219,8 +222,8 @@ struct HostInternetSheet: View {
       }
     }
     .formStyle(.grouped)
-    // Taller with the ports to forward.
-    .frame(width: 480, height: self.offersForwarding ? 540 : 300)
+    // As tall as what it says, as a grouped form sizes its sheet, taller with the ports to forward.
+    .frame(width: 480)
     .task(id: HostLookAhead(host: self.host)) {
       await HostLookAhead.ask(self.host)
     }

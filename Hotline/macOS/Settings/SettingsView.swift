@@ -147,12 +147,15 @@ struct DeferredTextField: View {
   var cleanUp: (String) -> String = { $0 }
   /// What's kept of what's typed, as it's typed, like no more than a server takes.
   var limit: (String) -> String = { $0 }
+  /// Which way it grows for what doesn't fit: across, on one line, or down, onto more lines, for
+  /// something long, like a server's description.
+  var axis: Axis = .horizontal
 
   @FocusState private var focused: Bool
 
   var body: some View {
     DeferredSetting(text: self.$text, cleanUp: self.cleanUp) { draft, commit in
-      TextField(self.title, text: draft, prompt: self.prompt)
+      TextField(self.title, text: draft, prompt: self.prompt, axis: self.axis)
         .focused(self.$focused)
         .onSubmit(commit)
         .onChange(of: self.focused) { _, focused in
