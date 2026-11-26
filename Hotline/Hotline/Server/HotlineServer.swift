@@ -72,6 +72,27 @@ public actor HotlineServer {
   var bannerRotation: Task<Void, Never>?
   var bannerInterval: Duration?
   private var housekeeping: Task<Void, Never>?
+  /// The board as it's sent, and topics' lists of articles, for each way people read them, kept
+  /// until what they're made from changes, as everyone asks for the board as they come in, and
+  /// for a topic's list as they open it. They go with the board's or the news's version, whether
+  /// words are hidden, and this Mac's time zone, which dates are written in.
+  var boardSent: (key: SentKey, bytes: [HotlineTextEncoding: Data])?
+  var newsListsSent: (key: SentKey, lists: [NewsListKey: Data])?
+  struct SentKey: Equatable {
+    let version: Int
+    let hidesWords: Bool
+    let timeZone: String
+  }
+  struct NewsListKey: Hashable {
+    let topic: Int64
+    let encoding: HotlineTextEncoding
+  }
+  /// Housekeeping's rest between rounds, which something waiting to be written ends early.
+  private var nap: Task<Void, Never>?
+  /// When housekeeping last saw who's gone idle and what's expired, and last wrote how busy it's
+  /// been.
+  private var houseKeptAt: ContinuousClock.Instant?
+  private var statisticsWrittenAt = ContinuousClock.now
   /// How feeds are fetched, which is over the internet, unless the app or a test says otherwise.
   var feedFetch: HotlineServerFeedFetch = HotlineServerFeeds.fetch
   /// What checks every feed while the server runs, each feed's check going now, by topic, how many
@@ -173,18 +194,22 @@ public actor HotlineServer {
     // Whatever a run before left counted, nothing's open yet.
     self.gate.reset()
     try await self.listen()
+    // Housekeeping does what's due, then rests until more is, or until something's waiting to be
+    // written, and then a moment more, for whatever comes with it.
+    self.houseKeptAt = nil
+    self.statisticsWrittenAt = .now
+    self.activity.whenWaiting { [weak self] in
+      HotlineServerWork.task {
+        await self?.wakeHousekeeping()
+      }
+    }
     self.housekeeping = HotlineServerWork.task { [weak self] in
-      var seconds = 0
       while !Task.isCancelled {
-        try? await Task.sleep(for: .seconds(1))
-        guard !Task.isCancelled else {
+        guard let wait = await self?.keepHouseDue(), let woken = await self?.rest(for: wait), !Task.isCancelled else {
           return
         }
-        await self?.writeActivity()
-        await self?.endStuckTransfers()
-        seconds += 1
-        if seconds % 5 == 0 {
-          await self?.keepHouse()
+        if woken {
+          try? await Task.sleep(for: Self.gathering)
         }
       }
     }
@@ -234,6 +259,7 @@ public actor HotlineServer {
     // Waited for, so what it's writing is written before what's left is.
     let housekeeping = self.housekeeping
     self.housekeeping = nil
+    self.activity.whenWaiting(nil)
     housekeeping?.cancel()
     await housekeeping?.value
     await self.registrar.stop()
@@ -903,14 +929,26 @@ public actor HotlineServer {
   /// however much is said, nothing else is pushed out.
   public static let activityKept: (chat: Int, other: Int) = (100_000, 100_000)
 
+  /// How long housekeeping waits, once something's waiting to be written, for what comes with it,
+  /// so a busy moment is written at once, and how often how busy it's been is written, as what's
+  /// read of it counts what hasn't been.
+  static let gathering: Duration = .seconds(1)
+  static let statisticsInterval: Duration = .seconds(60)
+
   /// Writes what's happened, and how busy it's been, to the database, and says so, when anything
   /// has happened.
   func writeActivity() async {
+    await self.writeActivity(andStatistics: true)
+  }
+
+  private func writeActivity(andStatistics: Bool) async {
     do {
       if try await self.database.writeActivity(keeping: self.configuration.activityDays > 0) {
         self.eventSink.yield(.activityRecorded)
       }
-      try await self.database.writeStatistics()
+      if andStatistics {
+        try await self.database.writeStatistics()
+      }
     } catch {
       self.log("Couldn't write activity: \(error)")
     }
@@ -918,6 +956,58 @@ public actor HotlineServer {
     if lost > 0 {
       self.log("Let go of \(lost) entries of activity, as too many were waiting to be written")
     }
+  }
+
+  /// Does the housekeeping that's due, and says how long until more is: what's waiting to be
+  /// written, how busy it's been once a minute, transfers that have stopped going, and who's gone
+  /// idle and what's expired. Transfers are timed out by the second, so it's a second while any
+  /// are going, five while anyone's on, and half a minute while no one is, as a server no one's
+  /// using shouldn't keep waking the Mac.
+  func keepHouseDue(now: ContinuousClock.Instant = .now) async -> Duration {
+    if self.activity.hasWaiting {
+      await self.writeActivity(andStatistics: false)
+    }
+    if now - self.statisticsWrittenAt >= Self.statisticsInterval {
+      self.statisticsWrittenAt = now
+      do {
+        try await self.database.writeStatistics()
+      } catch {
+        self.log("Couldn't write how busy it's been: \(error)")
+      }
+    }
+    if !self.running.isEmpty {
+      self.endStuckTransfers(now: now)
+    }
+    let every: Duration = self.sessions.isEmpty && self.offers.isEmpty ? .seconds(30) : .seconds(5)
+    if self.houseKeptAt.map({ now - $0 >= every }) ?? true {
+      self.houseKeptAt = now
+      await self.keepHouse()
+    }
+    return self.running.isEmpty ? every : .seconds(1)
+  }
+
+  /// Rests for `wait`, with room for the Mac to wake for it along with something else, unless
+  /// something's waiting to be written, or until something is. Says whether that's why it's done.
+  private func rest(for wait: Duration) async -> Bool {
+    guard !self.activity.hasWaiting else {
+      return true
+    }
+    let nap = HotlineServerWork.task {
+      _ = try? await Task.sleep(for: wait, tolerance: wait / 4)
+    }
+    self.nap = nap
+    await withTaskCancellationHandler {
+      await nap.value
+    } onCancel: {
+      nap.cancel()
+    }
+    self.nap = nil
+    return self.activity.hasWaiting
+  }
+
+  /// Something's waiting to be written: housekeeping stops resting, to write it in a moment.
+  func wakeHousekeeping() {
+    self.nap?.cancel()
   }
 
   /// Every few seconds: who's gone idle, and which failed logins and one-time logins have expired.

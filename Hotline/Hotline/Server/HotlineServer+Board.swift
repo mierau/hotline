@@ -31,21 +31,21 @@ extension HotlineServer {
       self.replyError(to: request, in: id, "You can't read the message board on this server.")
       return
     }
-    // A page at a time, until no more fit, so a board of big posts isn't all read to send a few.
+    // Made once for each way people read it, and kept until the board changes.
     let encoding = session.textEncoding
-    let hidesWords = self.configuration.hidesOffensiveWords
-    let limit = HotlineTransactionField.maximumDataSize
-    var board = Data()
-    var before: Int64?
-    reading: while let page = try? await self.database.boardPosts(limit: Self.boardPage, before: before, includingHidden: false), !page.isEmpty {
-      for post in page {
-        let text = post.boardText(for: encoding, hidingWords: hidesWords)
-        guard board.count + text.count <= limit else {
-          break reading
-        }
-        board.append(text)
+    let version = await self.database.boardVersion
+    let key = SentKey(version: version, hidesWords: self.configuration.hidesOffensiveWords, timeZone: TimeZone.current.identifier)
+    let board: Data
+    if let sent = self.boardSent, sent.key == key, let bytes = sent.bytes[encoding] {
+      board = bytes
+    } else {
+      let read = await self.readBoard(for: encoding, hidingWords: key.hidesWords)
+      board = read.board
+      if read.isWhole {
+        var bytes = self.boardSent.flatMap { $0.key == key ? $0.bytes : nil } ?? [:]
+        bytes[encoding] = read.board
+        self.boardSent = (key, bytes)
       }
-      before = page.last?.id
     }
     guard self.sessions[id] != nil else {
       return
@@ -56,6 +56,34 @@ extension HotlineServer {
         reply.setFieldData(type: .data, val: board)
       }
     }
+  }
+
+  /// The board as it's sent, its newest posts, as many whole ones as fit in one field, read a page
+  /// at a time until no more fit, so a board of big posts isn't all read to send a few, and
+  /// whether it was all read, as what couldn't be isn't kept.
+  private func readBoard(for encoding: HotlineTextEncoding, hidingWords: Bool) async -> (board: Data, isWhole: Bool) {
+    let limit = HotlineTransactionField.maximumDataSize
+    var board = Data()
+    var before: Int64?
+    do {
+      reading: while true {
+        let page = try await self.database.boardPosts(limit: Self.boardPage, before: before, includingHidden: false)
+        guard !page.isEmpty else {
+          break
+        }
+        for post in page {
+          let text = post.boardText(for: encoding, hidingWords: hidingWords)
+          guard board.count + text.count <= limit else {
+            break reading
+          }
+          board.append(text)
+        }
+        before = page.last?.id
+      }
+    } catch {
+      return (board, false)
+    }
+    return (board, true)
   }
 
   /// 103: a post, which goes at the top of the board, and to everyone who can read it, the poster
@@ -100,9 +128,13 @@ extension HotlineServer {
       return
     }
     self.reply(to: request, in: id)
+    // Written once for each way people read it.
+    var written: [HotlineTextEncoding: Data] = [:]
     for reader in self.activeSessions() where reader.access.contains(.canReadMessageBoard) {
+      let text = written[reader.textEncoding] ?? post.boardText(for: reader.textEncoding, hidingWords: self.configuration.hidesOffensiveWords)
+      written[reader.textEncoding] = text
       var notice = self.newTransaction(.newMessage)
-      notice.setFieldData(type: .data, val: post.boardText(for: reader.textEncoding, hidingWords: self.configuration.hidesOffensiveWords))
+      notice.setFieldData(type: .data, val: text)
       self.send(notice, to: reader)
     }
     self.activity.note(self.entry(.boardPost, about: session, detail: HotlineServerText.kept(said.text)))
@@ -127,9 +159,12 @@ extension HotlineServer {
     let name = given.isEmpty ? self.configuration.name : given
     let post = try await self.database.addBoardPost(name: name, login: nil, address: nil, said: said)
     if self.configuration.hasMessageBoard {
+      var written: [HotlineTextEncoding: Data] = [:]
       for reader in self.activeSessions() where reader.access.contains(.canReadMessageBoard) {
+        let text = written[reader.textEncoding] ?? post.boardText(for: reader.textEncoding, hidingWords: self.configuration.hidesOffensiveWords)
+        written[reader.textEncoding] = text
         var notice = self.newTransaction(.newMessage)
-        notice.setFieldData(type: .data, val: post.boardText(for: reader.textEncoding, hidingWords: self.configuration.hidesOffensiveWords))
+        notice.setFieldData(type: .data, val: text)
         self.send(notice, to: reader)
       }
     }

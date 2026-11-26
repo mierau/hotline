@@ -90,8 +90,13 @@ enum HotlineServerNewsWire {
   /// to thread them. When they're too many for one field, the newest threads that fit are sent,
   /// whole, and of a thread too big for what's left, as much of it as fits, from its start, so its
   /// first article, and each reply's, comes before it.
-  static func list(of articles: [HotlineServerNewsArticle], in encoding: HotlineTextEncoding, limit: Int = HotlineTransactionField.maximumDataSize) -> Data {
+  /// `hiding` changes each article that's sent as it's sent, so what isn't sent isn't changed.
+  static func list(
+    of articles: [HotlineServerNewsArticle], in encoding: HotlineTextEncoding, limit: Int = HotlineTransactionField.maximumDataSize,
+    hiding: (HotlineServerNewsArticle) -> HotlineServerNewsArticle = { $0 }
+  ) -> Data {
     let threads = Self.threads(of: articles)
+    let calendar = Calendar(identifier: .gregorian)
     let header = 10
     var room = limit - header
     var count = 0
@@ -99,7 +104,7 @@ enum HotlineServerNewsWire {
     threads: for (index, thread) in threads.enumerated().reversed() {
       var data = Data()
       for article in thread {
-        let entry = Self.entry(for: article, in: encoding)
+        let entry = Self.entry(for: hiding(article), in: encoding, calendar: calendar)
         guard data.count + entry.count <= room else {
           if !data.isEmpty {
             entries[index] = data
@@ -124,10 +129,10 @@ enum HotlineServerNewsWire {
 
   /// One article in a category's list: its number, date, what it replies to, its flags, its one
   /// flavor, its title and poster, then the flavor's name and its size.
-  static func entry(for article: HotlineServerNewsArticle, in encoding: HotlineTextEncoding) -> Data {
+  static func entry(for article: HotlineServerNewsArticle, in encoding: HotlineTextEncoding, calendar: Calendar = Calendar(identifier: .gregorian)) -> Data {
     var entry = Data()
     entry.append(UInt32(clamping: article.number), endian: .big)
-    entry.append(Self.date(article.posted))
+    entry.append(Self.date(article.posted, calendar: calendar))
     entry.append(UInt32(clamping: article.parent), endian: .big)
     entry.append(UInt32(truncatingIfNeeded: article.flags), endian: .big)
     entry.append(UInt16(1), endian: .big)
@@ -178,8 +183,7 @@ enum HotlineServerNewsWire {
 
   /// A date as news has it: its year, 0, then the seconds since that year began, in the server's
   /// own time, as 1.9 sends them.
-  static func date(_ date: Date) -> Data {
-    let calendar = Calendar(identifier: .gregorian)
+  static func date(_ date: Date, calendar: Calendar = Calendar(identifier: .gregorian)) -> Data {
     let year = calendar.component(.year, from: date)
     let start = calendar.date(from: DateComponents(year: year, month: 1, day: 1)) ?? date
     var data = Data()

@@ -646,11 +646,7 @@ extension HotlineServer {
     case .folderUpload(let upload):
       (path, size) = (upload.shownPath, upload.size)
     }
-    let personRates = self.personRates[offer.person] ?? (
-      downloads: HotlineServerRate(bytesPerSecond: self.configuration.files.downloads.bytesPerSecondPerPerson),
-      uploads: HotlineServerRate(bytesPerSecond: self.configuration.files.uploads.bytesPerSecondPerPerson)
-    )
-    self.personRates[offer.person] = personRates
+    let personRates = self.rates(for: offer.person)
     let job = Job(
       share: share,
       asker: self.asker(session),
@@ -674,11 +670,46 @@ extension HotlineServer {
     return job
   }
 
+  /// How fast `person` can go each way, kept while they've anything going.
+  func rates(for person: String) -> (downloads: HotlineServerRate, uploads: HotlineServerRate) {
+    if let rates = self.personRates[person] {
+      return rates
+    }
+    let rates = (
+      downloads: HotlineServerRate(bytesPerSecond: self.configuration.files.downloads.bytesPerSecondPerPerson),
+      uploads: HotlineServerRate(bytesPerSecond: self.configuration.files.uploads.bytesPerSecondPerPerson)
+    )
+    self.personRates[person] = rates
+    return rates
+  }
+
+  /// Sends a banner no faster than downloads go, in pieces, as everyone's sent the next one at
+  /// once as banners change in turn, which would otherwise take all of the Mac's upload. Each
+  /// piece has to go within `bannerTimeout`, apart from waiting its turn, so a client that's
+  /// stopped reading is let go. With no limit, it goes at once.
+  private nonisolated func sendBanner(_ data: Data, over socket: NetSocket, within rates: [HotlineServerRate]) async throws {
+    guard rates.contains(where: { $0.bytesPerSecond > 0 }) else {
+      try await Self.write(data, to: socket, within: Self.bannerTimeout)
+      return
+    }
+    let size = HotlineServerRate.chunkSize(for: rates)
+    var start = data.startIndex
+    while start < data.endIndex {
+      let end = data.index(start, offsetBy: size, limitedBy: data.endIndex) ?? data.endIndex
+      for rate in rates {
+        try await rate.take(end - start)
+      }
+      try await Self.write(data[start..<end], to: socket, within: Self.bannerTimeout)
+      start = end
+    }
+  }
+
   /// Serves a transfer connection what it's come for, off the server's actor.
   private nonisolated func serve(_ offer: Offer, size: UInt32, over socket: NetSocket, connection id: Int) async throws {
     switch offer.kind {
     case .banner(let data):
-      try await Self.write(data, to: socket, within: Self.bannerTimeout)
+      let rates = await self.rates(for: offer.person).downloads
+      try await self.sendBanner(data, over: socket, within: [rates, self.downloadsRate])
       self.statistics.sent(data.count)
     case .download(let download):
       guard let job = await self.start(offer, connection: id) else {

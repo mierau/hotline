@@ -286,6 +286,27 @@ struct ServerBoardTests {
     #expect(try await bea.client.getMessageBoard().posts.count == 1)
   }
 
+  @Test func whatsSentIsMadeOnceAndAgainHoweverTheBoardOrNewsChanges() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    try await ada.client.postMessageBoard("First")
+    let board = try await ada.client.getMessageBoard().posts
+    #expect(board.count == 1)
+    #expect(try await ada.client.getMessageBoard().posts == board)
+    // Changed in the database itself, as the app can, it's made again.
+    try await local.database.clearBoard()
+    #expect(try await ada.client.getMessageBoard().posts.isEmpty)
+
+    let general = try #require(try await local.database.newsItems(in: 0).first)
+    try await ada.client.postNewsArticle(title: "One", text: "Hello", path: [general.name])
+    #expect(try await ada.client.getNewsArticles(path: [general.name]).map(\.title) == ["One"])
+    #expect(try await ada.client.getNewsArticles(path: [general.name]).map(\.title) == ["One"])
+    _ = try await local.database.deleteNewsArticle(in: general.id, number: 1, withReplies: true)
+    #expect(try await ada.client.getNewsArticles(path: [general.name]).isEmpty)
+  }
+
   @Test func aHiddenPostIsKeptButSentToNoOne() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }

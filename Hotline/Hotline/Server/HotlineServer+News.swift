@@ -63,16 +63,44 @@ extension HotlineServer {
       self.replyError(to: request, in: id, "That topic isn't there anymore.")
       return
     }
-    let articles = ((try? await self.database.newsArticles(in: category.id)) ?? []).map { self.hidingWords($0) }
-    guard let session = self.sessions[id] else {
+    guard let list = await self.articleList(of: category, for: id) else {
       return
     }
     self.reply(to: request, in: id) { reply, _ in
-      reply.setFieldData(type: .newsArticleListData, val: HotlineServerNewsWire.list(of: articles, in: session.textEncoding))
+      reply.setFieldData(type: .newsArticleListData, val: list)
     }
     // Answered with what's here, and what's new of its feed is there next time.
     self.checkFeedIfStale(category)
   }
+
+  /// A topic's list of articles as it's sent to `id`, made once for each way people read it, and
+  /// kept until the news changes, as everyone who opens the topic asks for it. Words are hidden
+  /// only in what's sent. Nil when they've gone.
+  private func articleList(of topic: HotlineServerNewsItem, for id: Int) async -> Data? {
+    let version = await self.database.newsVersion
+    let key = SentKey(version: version, hidesWords: self.configuration.hidesOffensiveWords, timeZone: TimeZone.current.identifier)
+    guard let encoding = self.sessions[id]?.textEncoding else {
+      return nil
+    }
+    let listKey = NewsListKey(topic: topic.id, encoding: encoding)
+    if let sent = self.newsListsSent, sent.key == key, let list = sent.lists[listKey] {
+      return list
+    }
+    guard let articles = try? await self.database.newsArticles(in: topic.id) else {
+      return HotlineServerNewsWire.list(of: [], in: encoding)
+    }
+    let list = HotlineServerNewsWire.list(of: articles, in: encoding) { self.hidingWords($0) }
+    var lists = self.newsListsSent.flatMap { $0.key == key ? $0.lists : nil } ?? [:]
+    if lists.count >= Self.newsListsKept {
+      lists.removeAll()
+    }
+    lists[listKey] = list
+    self.newsListsSent = (key, lists)
+    return list
+  }
+
+  /// The most topics' lists kept at once, as they're made again when they're asked for.
+  static let newsListsKept = 64
 
   /// 400: an article: what it says, as plain text, its title, poster and date, and where it is
   /// among the rest.

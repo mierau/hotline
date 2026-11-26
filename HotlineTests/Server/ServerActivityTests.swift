@@ -363,6 +363,22 @@ struct ServerActivityTests {
     #expect(HostActivityText.line(for: sent, shownFor: nil).subtitle == "Sent to everyone by you")
   }
 
+  @Test func whatsNotedIsWrittenInAMomentThoughNoOnesOn() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    // With no one on, housekeeping rests half a minute at a time, until something's noted.
+    try await Task.sleep(for: .seconds(2))
+    let noted = ContinuousClock.now
+    await local.server.broadcast("Anyone there?")
+    let written = await eventually(within: .seconds(5)) {
+      (try? await local.database.activity(of: nil, limit: 20))?.contains { $0.kind == .broadcast } == true ? true : nil
+    }
+    #expect(written == true)
+    #expect(ContinuousClock.now - noted < .seconds(4))
+    // Nothing's left waiting.
+    #expect(!local.server.activity.hasWaiting)
+  }
+
   // MARK: - The Log
 
   @Test func runsAreCountedUntilTheyStopForAWhile() throws {

@@ -734,6 +734,8 @@ struct ServerTransfersTests {
     let second = try #require(try await ada.client.downloadFile(name: "Two.txt", path: []))
     #expect(second.waitingCount == 1)
     await ada.client.killDownload(reference: second.referenceNumber)
+    // Nothing's sent back for that, so it's waited for, before what's left is let go.
+    #expect(await eventually { try? await Self.entry(for: "Two.txt", on: local)?.transfer?.status == .withdrawn ? true : nil } == true)
     _ = try await bea.client.downloadFile(name: "Three.txt", path: [])
     await bea.disconnect()
     #expect(await eventually { try? await Self.entry(for: "Three.txt", on: local)?.transfer?.status == .left ? true : nil } == true)

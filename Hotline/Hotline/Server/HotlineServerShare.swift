@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import Synchronization
 
 /// The folder a server shares, and everything done in it, kept inside it.
 ///
@@ -22,7 +23,14 @@ public final class HotlineServerShare: Sendable {
   /// Held while names change: renaming, moving, deleting, making folders, and uploads starting and
   /// finishing. Each looks at what's there and acts on it under it, so no one else's change can
   /// come in between, and swap what was checked for something else.
-  private let changing = NSLock()
+  private let changing = ChangeLock()
+  /// Folders' listings, as they were just read, so many asking at once, as people coming in do,
+  /// read a folder once. Each is for a folder as it was last changed, by anyone, and as the server
+  /// had changed the share, and for whether drop boxes can be seen into, and is kept for
+  /// `listingKeptFor`, as a file changed where it is doesn't change its folder.
+  private let listings = Mutex<[ListingKey: (items: [Item], at: ContinuousClock.Instant)]>([:])
+  static let listingKeptFor: Duration = .seconds(10)
+  static let listingsKept = 64
 
   /// The most items a listing holds, so its reply stays a size clients take.
   static let maxListed = 10_000
@@ -177,6 +185,11 @@ public final class HotlineServerShare: Sendable {
       throw HotlineServerShareFailure.dropBox
     }
     let onlyPartial = place.isDropBox && !asker.seesDropBoxes
+    // What's in a drop box for someone who can't see into it is theirs alone.
+    let key = onlyPartial ? nil : self.listingKey(of: place.folder.fd, seesDropBoxes: asker.seesDropBoxes)
+    if let key, let kept = self.keptListing(key) {
+      return kept
+    }
     var items: [Item] = []
     var partial: [Item] = []
     let staleBefore = Date.now.addingTimeInterval(-Self.partialKeptFor)
@@ -216,9 +229,77 @@ public final class HotlineServerShare: Sendable {
     }
     // An upload that hasn't finished is listed only while nothing else has its name.
     let names = Set(items.map(\.name))
+    let isChanging = !partial.isEmpty
     items += partial.filter { !names.contains($0.name) }
     items.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    return Array(items.prefix(Self.maxListed))
+    let listed = Array(items.prefix(Self.maxListed))
+    // Not while uploads are going into it, which grow as they're listed.
+    if let key, !isChanging {
+      self.keep(listed, as: key)
+    }
+    return listed
+  }
+
+  /// What a folder's listing is kept by: the folder, as it was last changed, the changes the
+  /// server's made, and whether drop boxes are seen into. Nil when the folder can't be looked at.
+  private struct ListingKey: Hashable {
+    let device: Int32
+    let inode: UInt64
+    let changed: Int
+    let changes: Int
+    let seesDropBoxes: Bool
+  }
+
+  private func listingKey(of folder: Int32, seesDropBoxes: Bool) -> ListingKey? {
+    var info = stat()
+    guard fstat(folder, &info) == 0 else {
+      return nil
+    }
+    return ListingKey(
+      device: info.st_dev, inode: info.st_ino,
+      changed: info.st_mtimespec.tv_sec &* 1_000_000_000 &+ info.st_mtimespec.tv_nsec,
+      changes: self.changing.changes, seesDropBoxes: seesDropBoxes
+    )
+  }
+
+  private func keptListing(_ key: ListingKey) -> [Item]? {
+    self.listings.withLock { listings in
+      guard let kept = listings[key], ContinuousClock.now - kept.at < Self.listingKeptFor else {
+        return nil
+      }
+      return kept.items
+    }
+  }
+
+  private func keep(_ items: [Item], as key: ListingKey) {
+    let now = ContinuousClock.now
+    self.listings.withLock { listings in
+      listings = listings.filter { now - $0.value.at < Self.listingKeptFor }
+      if listings.count >= Self.listingsKept {
+        listings.removeAll()
+      }
+      listings[key] = (items, now)
+    }
+  }
+
+  /// A lock held while names change, which counts each time it's taken, so a listing read before
+  /// a change isn't used after it.
+  final class ChangeLock: Sendable {
+    private let lock = NSLock()
+    private let count = Atomic<Int>(0)
+
+    var changes: Int {
+      self.count.load(ordering: .acquiring)
+    }
+
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+      self.lock.lock()
+      defer {
+        self.lock.unlock()
+      }
+      self.count.add(1, ordering: .releasing)
+      return try body()
+    }
   }
 
   /// What's known about `name` in the folder at `path`, and its Finder comment.

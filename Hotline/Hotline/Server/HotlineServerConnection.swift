@@ -100,8 +100,13 @@ final class HotlineServerConnection: Sendable {
     guard totalSize == dataSize else {
       throw Failure.malformed
     }
-    let transaction = try await self.socket.receive(HotlineTransaction.self, endian: .big)
-    self.counter?.received(HotlineTransaction.headerSize + Int(dataSize))
+    // All of it in one read, rather than one for each part of its header, and one for the rest.
+    let bytes = [UInt8](try await self.socket.read(HotlineTransaction.headerSize + Int(dataSize)))
+    guard var transaction = HotlineTransaction(from: bytes) else {
+      throw Failure.malformed
+    }
+    transaction.fields = HotlineTransaction.fields(in: Array(bytes[HotlineTransaction.headerSize...]))
+    self.counter?.received(bytes.count)
     return transaction
   }
 

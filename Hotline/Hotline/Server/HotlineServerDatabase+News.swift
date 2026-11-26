@@ -29,6 +29,7 @@ extension HotlineServerDatabase {
   /// `newsFull` when it, or the news, holds as much as a server keeps, all as it's made, so nothing
   /// done meanwhile can get past them.
   func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, at date: Date = .now) throws -> HotlineServerNewsItem {
+    self.newsVersion &+= 1
     var item: HotlineServerNewsItem?
     try self.transaction {
       if parent != 0 {
@@ -67,6 +68,7 @@ extension HotlineServerDatabase {
 
   /// Deletes a bundle or category, with everything in it.
   public func deleteNewsItem(id: Int64) throws {
+    self.newsVersion &+= 1
     try self.run(
       "DELETE FROM news_items WHERE id IN (WITH RECURSIVE inside(id) AS (SELECT ?1 UNION SELECT n.id FROM news_items n JOIN inside ON n.parent = inside.id) SELECT id FROM inside)",
       [.integer(id)]
@@ -137,6 +139,7 @@ extension HotlineServerDatabase {
   /// Renames a bundle or category, giving it back as it is now. Throws `newsItemExists` when
   /// something else in its bundle has that name, in any case, and `noSuchNewsItem` when it's gone.
   func renameNewsItem(id: Int64, to name: String) throws -> HotlineServerNewsItem {
+    self.newsVersion &+= 1
     do {
       try self.run("UPDATE news_items SET name = ?2, name_key = ?3 WHERE id = ?1", [.integer(id), .text(name), .text(Self.newsKey(for: name))])
     } catch Failure.sqlite(let code, _) where code & 0xFF == 19 {
@@ -156,6 +159,7 @@ extension HotlineServerDatabase {
   /// `newsItemExists` when something there has its name, in any case, all as it's moved, so
   /// nothing done meanwhile can get past them.
   func moveNewsItem(id: Int64, into parent: Int64) throws -> HotlineServerNewsItem {
+    self.newsVersion &+= 1
     var moved: HotlineServerNewsItem?
     try self.transaction {
       guard let item = try self.newsItem(id: id) else {
@@ -251,6 +255,7 @@ extension HotlineServerDatabase {
 
   /// Writes an article, in a transaction already going.
   func writeNewsArticle(in category: Int64, replyingTo parent: Int64, title: HotlineServerText.Said, poster: String, login: String?, address: String?, flags: Int64, body: HotlineServerText.Said, at date: Date) throws -> Int64 {
+    self.newsVersion &+= 1
     guard let number = try self.rows("SELECT next_article FROM news_items WHERE id = ?1 AND kind = 3", [.integer(category)], { $0.int64(0) }).first else {
       throw Failure.noSuchNewsItem
     }
@@ -283,6 +288,7 @@ extension HotlineServerDatabase {
   /// place, and the rest of its replies become that one's, as 1.9 does. Gives back whether it
   /// was there.
   func deleteNewsArticle(in category: Int64, number: Int64, withReplies: Bool) throws -> Bool {
+    self.newsVersion &+= 1
     var deleted = false
     try self.transaction {
       guard let parent = try self.rows("SELECT parent FROM news_articles WHERE topic = ?1 AND number = ?2", [.integer(category), .integer(number)], { $0.int64(0) }).first else {
@@ -717,6 +723,7 @@ extension HotlineServerDatabase {
   /// people have read is still read, and their feeds, with what was taken from them, waiting for
   /// the host to check them, as the host didn't choose them.
   func writeNews(_ items: [NewsItemCopy], _ articles: [NewsArticleCopy], feeds: [NewsFeedCopy] = [], seen: [NewsFeedSeenCopy] = []) throws {
+    self.newsVersion &+= 1
     guard !items.isEmpty else {
       return
     }

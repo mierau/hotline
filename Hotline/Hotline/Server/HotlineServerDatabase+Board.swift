@@ -40,6 +40,7 @@ extension HotlineServerDatabase {
 
   /// Writes a post, in a transaction already going, as `addBoardPost` does, or a copy's.
   func writeBoardPost(name: String, login: String?, address: String?, said: HotlineServerText.Said, at posted: Date, hidden: Bool = false) throws -> HotlineServerBoardPost {
+    self.boardVersion &+= 1
     try self.run(
       "INSERT INTO board_posts (posted, name, login, address, text, original, original_encoding, hidden) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
       [
@@ -56,7 +57,8 @@ extension HotlineServerDatabase {
   /// Changes what a post says, keeping who posted it and when, and gives it back as it is now, or
   /// nil if it's gone.
   func updateBoardPost(id: Int64, said: HotlineServerText.Said) throws -> HotlineServerBoardPost? {
-    try self.rows(
+    self.boardVersion &+= 1
+    return try self.rows(
       "UPDATE board_posts SET text = ?2, original = ?3, original_encoding = ?4 WHERE id = ?1 RETURNING \(Self.boardPostColumns)",
       [
         .integer(id), .text(said.text), said.original.map { .blob(Data($0)) } ?? .null,
@@ -70,18 +72,21 @@ extension HotlineServerDatabase {
   /// Hides a post from everyone but the host, keeping it, or shows it again, and gives it back as
   /// it is now, or nil if it's gone.
   func setBoardPostHidden(id: Int64, _ hidden: Bool) throws -> HotlineServerBoardPost? {
-    try self.rows("UPDATE board_posts SET hidden = ?2 WHERE id = ?1 RETURNING \(Self.boardPostColumns)", [.integer(id), .integer(hidden ? 1 : 0)]) { row in
+    self.boardVersion &+= 1
+    return try self.rows("UPDATE board_posts SET hidden = ?2 WHERE id = ?1 RETURNING \(Self.boardPostColumns)", [.integer(id), .integer(hidden ? 1 : 0)]) { row in
       Self.boardPost(from: row)
     }.first
   }
 
   /// Takes a post off the board.
   public func deleteBoardPost(id: Int64) throws {
+    self.boardVersion &+= 1
     try self.run("DELETE FROM board_posts WHERE id = ?1", [.integer(id)])
   }
 
   /// Takes every post off the board.
   public func clearBoard() throws {
+    self.boardVersion &+= 1
     try self.run("DELETE FROM board_posts")
   }
 

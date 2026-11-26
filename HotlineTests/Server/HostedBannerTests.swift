@@ -67,6 +67,24 @@ struct HostedBannerTests {
     #expect(try await Self.fetch(offered.referenceNumber, from: local.port + 1, count: 1).isEmpty)
   }
 
+  @Test func bannersGoNoFasterThanDownloads() async throws {
+    let banner = try HotlineServerBanners.render(Self.picture(width: 600, height: 120, encodedAs: .png))
+    // Half the banner a second, so it takes about two.
+    let rate = max(2_048, banner.data.count / 2)
+    let local = try await LocalServer.start {
+      $0.showsBanner = true
+      $0.files.downloads.bytesPerSecond = rate
+    }
+    defer { Task { await local.stop() } }
+    await local.server.setBanners([banner], changeEvery: nil)
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    let offered = try #require(try await ada.client.downloadBanner())
+    let start = ContinuousClock.now
+    #expect(try await Self.fetch(offered.referenceNumber, from: local.port + 1, count: banner.data.count) == banner.data)
+    #expect(ContinuousClock.now - start >= .seconds(Double(banner.data.count) / Double(rate) * 0.6))
+  }
+
   @Test func withoutABannerTheServerSaysSo() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }

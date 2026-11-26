@@ -202,6 +202,28 @@ struct ServerFilesTests {
     await raw.close()
   }
 
+  @Test func listingsKeptForAMomentShowEveryChange() async throws {
+    let shared = try SharedFolder()
+    try shared.file("Read Me.txt", "Hello")
+    let local = try await Self.serve(shared)
+    defer { Task { await local.stop() } }
+    let admin = try await local.connectAsAdmin()
+    defer { Task { await admin.disconnect() } }
+    try await admin.client.newFolder(name: "Notes", path: [])
+    let first = try await admin.client.getFileList()
+    #expect(first.map(\.name) == ["Notes", "Read Me.txt"])
+    #expect(try await admin.client.getFileList().map(\.name) == first.map(\.name))
+
+    // Something put in from Finder changes the folder, so it's read again.
+    try shared.file("Added.txt", "Hi")
+    #expect(try await admin.client.getFileList().map(\.name) == ["Added.txt", "Notes", "Read Me.txt"])
+    // A change the server makes inside a folder doesn't change the one around it, but it's read
+    // again too, with what's in that folder now.
+    #expect(try await admin.client.getFileList().first { $0.name == "Notes" }?.fileSize == 0)
+    try await admin.client.newFolder(name: "Ideas", path: ["Notes"])
+    #expect(try await admin.client.getFileList().first { $0.name == "Notes" }?.fileSize == 1)
+  }
+
   @Test func whatsAllowedIsDoneInPlace() async throws {
     let shared = try SharedFolder()
     try shared.file("Read Me.txt", "Hello")

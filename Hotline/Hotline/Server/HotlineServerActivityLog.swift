@@ -46,16 +46,42 @@ final class HotlineServerActivityLog: Sendable {
   static let manyPlaces = "many"
 
   private let state: OSAllocatedUnfairLock<State>
+  /// What's told when something's waiting to be written that wasn't, to write it soon.
+  private let waking = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
   /// - Parameter lastID: The highest id already written, which new entries' come after.
   init(after lastID: Int64) {
     self.state = OSAllocatedUnfairLock(initialState: State(nextID: lastID + 1))
   }
 
+  /// Says to call `wake` whenever something's waiting to be written that wasn't, as what writes
+  /// it rests in between, or not to, for nil.
+  func whenWaiting(_ wake: (@Sendable () -> Void)?) {
+    self.waking.withLock { $0 = wake }
+  }
+
+  /// Whether anything's waiting to be written.
+  var hasWaiting: Bool {
+    self.state.withLock { !$0.waiting.isEmpty }
+  }
+
+  /// Changes what's noted, then wakes what writes it, when something's waiting that wasn't.
+  private func noting<T: Sendable>(_ change: (inout State) -> T) -> T {
+    let (result, woke) = self.state.withLockUnchecked { state in
+      let wasWaiting = !state.waiting.isEmpty
+      let result = change(&state)
+      return (result, !wasWaiting && !state.waiting.isEmpty)
+    }
+    if woke, let wake = self.waking.withLock({ $0 }) {
+      wake()
+    }
+    return result
+  }
+
   /// Notes something that happened at once, and gives back its id.
   @discardableResult
   func note(_ entry: HotlineServerActivity) -> Int64? {
-    self.state.withLock { state in
+    self.noting { state in
       guard state.waiting.count < Self.maxWaiting else {
         state.lost += 1
         return nil
@@ -71,7 +97,7 @@ final class HotlineServerActivityLog: Sendable {
   /// Notes something that goes on for a while, like a visit or a download, and gives back its id,
   /// to change it with as it goes, and end it with.
   func begin(_ entry: HotlineServerActivity) -> Int64 {
-    self.state.withLock { state in
+    self.noting { state in
       let id = state.nextID
       state.nextID += 1
       let entry = entry.with(id: id)
@@ -84,7 +110,7 @@ final class HotlineServerActivityLog: Sendable {
 
   /// Changes something that's still going on.
   func change(_ id: Int64, _ change: (inout HotlineServerActivity) -> Void) {
-    self.state.withLock { state in
+    self.noting { state in
       guard var entry = state.ongoing[id] else {
         return
       }
@@ -97,7 +123,7 @@ final class HotlineServerActivityLog: Sendable {
   /// Notes something going on ended, as `change` says how, unless it's ended already, as a
   /// download that finished has by the time its connection closes.
   func end(_ id: Int64, at date: Date = .now, _ change: (inout HotlineServerActivity) -> Void = { _ in }) {
-    self.state.withLock { state in
+    self.noting { state in
       guard var entry = state.ongoing.removeValue(forKey: id) else {
         return
       }
@@ -128,7 +154,7 @@ final class HotlineServerActivityLog: Sendable {
     lull: Duration, at date: Date = .now, _ update: (inout HotlineServerActivity) -> Void = { _ in }
   ) {
     let lull = Double(lull.components.seconds) + Double(lull.components.attoseconds) / 1e18
-    self.state.withLock { state in
+    self.noting { state in
       var run = Run(kind: kind, visitor: visitor, key: key)
       if state.runs[run] == nil, state.runsOfKind[kind, default: 0] >= Self.maxRuns {
         // Too many going at once, as from a flood from all over: they're counted together.
@@ -189,7 +215,7 @@ final class HotlineServerActivityLog: Sendable {
 
   /// Puts back what couldn't be written, unless something newer of the same is waiting.
   func putBack(_ entries: [HotlineServerActivity]) {
-    self.state.withLock { state in
+    self.noting { state in
       for entry in entries where state.waiting[entry.id] == nil && state.waiting.count < Self.maxWaiting {
         state.waiting[entry.id] = entry
       }

@@ -42,6 +42,10 @@ public actor HotlineServerDatabase {
   nonisolated let activity: HotlineServerActivityLog
   /// How busy it's been, counted and waiting to be written, which `writeStatistics()` writes.
   nonisolated let statistics = HotlineServerCounter()
+  /// Counted up as the board changes, and as the news does, so what's made from them can be kept
+  /// until they change, wherever they're changed from.
+  public internal(set) var boardVersion = 0
+  public internal(set) var newsVersion = 0
 
   /// Opens the database at `url`, making it if needed, or one in memory when `url` is nil.
   public init(url: URL?) throws {
@@ -190,6 +194,8 @@ public actor HotlineServerDatabase {
 
   /// Puts what was read from another database into this one, which should be new, all at once.
   public func insert(_ contents: Contents) throws {
+    self.boardVersion &+= 1
+    self.newsVersion &+= 1
     try self.transaction {
       for account in contents.accounts where try self.account(login: account.login) == nil {
         try self.insert(account)
