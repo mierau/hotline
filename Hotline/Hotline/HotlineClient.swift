@@ -46,6 +46,10 @@ public enum HotlineEvent: Sendable {
   case userDisconnected(UInt16)
   /// Server sent a broadcast message
   case serverMessage(String)
+  /// Chat of yours a server turned away, and why, when it answers to say so, as Mobius and this
+  /// app's own server do, though classic servers never answer chat. `chatID` is the private chat it
+  /// was for, or nil for the public one.
+  case chatNotSent(text: String, chatID: UInt32?, reason: String?)
   /// Received a private message from a user, by their ID and the name the server sends with it,
   /// with the message of yours it's a reply to, when they quoted one, and whether they wrote it or
   /// the server sent it for them
@@ -232,6 +236,9 @@ public actor HotlineClient {
 
   // Transaction tracking for request/reply pattern
   private var pendingTransactions: [UInt32: CheckedContinuation<HotlineTransaction, Error>] = [:]
+  /// Chat sent lately, by transaction, to tell which it was when a server answers that it wasn't
+  /// let through. Kept for a minute, as servers that never answer chat would otherwise fill it.
+  private var chatSent: [UInt32: (text: String, chatID: UInt32?, at: ContinuousClock.Instant)] = [:]
 
   // Server version from login
   public private(set) var serverVersion: UInt16 = 0
@@ -576,6 +583,14 @@ public actor HotlineClient {
 
   private func handleReply(_ transaction: HotlineTransaction) {
     guard let continuation = pendingTransactions.removeValue(forKey: transaction.id) else {
+      // Chat isn't waited on, but a server may answer it to say it wasn't sent.
+      if let sent = self.chatSent.removeValue(forKey: transaction.id) {
+        if transaction.errorCode != 0 {
+          let reason = transaction.getField(type: .errorText)?.getString()
+          self.eventContinuation.yield(.chatNotSent(text: sent.text, chatID: sent.chatID, reason: reason))
+        }
+        return
+      }
       print("HotlineClient: Received reply for unknown transaction \(transaction.id)")
       return
     }
@@ -848,6 +863,9 @@ public actor HotlineClient {
       transaction.setFieldUInt32(type: .chatID, val: chatID)
     }
 
+    let now = ContinuousClock.now
+    self.chatSent = self.chatSent.filter { now - $0.value.at < .seconds(60) }
+    self.chatSent[transaction.id] = (message, chatID, now)
     try await self.send(transaction)
   }
 

@@ -578,6 +578,7 @@ extension HotlineState {
     self.heldUserEvents = nil
     self.privateChats = []
     self.privateChatDrafts = [:]
+    self.chatPutBack = [:]
     self.boardDraft = ""
     self.newsDrafts = [:]
     self.newsArticleTexts = [:]
@@ -1025,6 +1026,9 @@ extension HotlineState {
 
     case .serverMessage(let message):
       self.handleServerMessage(message)
+
+    case .chatNotSent(let text, let chatID, let reason):
+      self.handleChatNotSent(text, chatID: chatID, reason: reason)
 
     case .privateMessage(let userID, let name, let message, let quoting, let kind):
       self.handlePrivateMessage(userID: userID, name: name, message: message, quoting: quoting, kind: kind)

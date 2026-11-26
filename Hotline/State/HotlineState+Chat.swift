@@ -32,7 +32,58 @@ extension HotlineState {
       throw HotlineClientError.notConnected
     }
 
+    // Sent, so nothing put back is waiting where you type anymore.
+    self.chatPutBack[0] = nil
     try await client.sendChat(text, announce: announce)
+  }
+
+  /// Chat of yours a server turned away: why, in the chat it was for, unless the server's just
+  /// said so there, and your words back where you type, to send again.
+  func handleChatNotSent(_ text: String, chatID: UInt32?, reason: String?) {
+    let reason = reason.flatMap { $0.isBlank ? nil : $0 } ?? "Your message wasn't sent."
+    let saidAlready = { (last: ChatMessage?) in last?.type == .server && last?.text == reason }
+    if let chatID, chatID != 0 {
+      if let i = self.privateChats.firstIndex(where: { $0.id == chatID }), !saidAlready(self.privateChats[i].messages.last) {
+        self.privateChats[i].messages.append(ChatMessage(text: reason, type: .server, date: Date()))
+        self.playServerMessageSound()
+      }
+    } else if !saidAlready(self.chat.last) {
+      self.recordChatMessage(ChatMessage(text: reason, type: .server, date: Date()))
+      self.playServerMessageSound()
+    }
+    self.putBack(text, chatID: chatID)
+  }
+
+  private func playServerMessageSound() {
+    if Prefs.shared.playSounds && Prefs.shared.playChatSound {
+      SoundEffects.play(.serverMessage)
+    }
+  }
+
+  /// Puts words of yours a server turned away back where you type, ahead of anything you've typed
+  /// since, in the order you sent them.
+  func putBack(_ words: String, chatID: UInt32?) {
+    let key = chatID ?? 0
+    let draft = key == 0 ? self.chatInput : (self.privateChatDrafts[key] ?? "")
+    // What was put back already, while it's still at the start: anything after it was typed since.
+    var putBack = self.chatPutBack[key] ?? ""
+    let typed: String
+    if !putBack.isEmpty, draft == putBack {
+      typed = ""
+    } else if !putBack.isEmpty, draft.hasPrefix(putBack + "\n") {
+      typed = String(draft.dropFirst(putBack.count + 1))
+    } else {
+      putBack = ""
+      typed = draft
+    }
+    putBack = putBack.isEmpty ? words : putBack + "\n" + words
+    self.chatPutBack[key] = putBack
+    let restored = typed.isEmpty ? putBack : putBack + "\n" + typed
+    if key == 0 {
+      self.chatInput = restored
+    } else {
+      self.privateChatDrafts[key] = restored
+    }
   }
 
   /// Sends someone a private message, and, for a reply, the message of theirs it's a reply to, as

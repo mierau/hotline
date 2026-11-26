@@ -15,13 +15,13 @@ extension HotlineServer {
 
     // In a private chat or not, chatting takes being allowed to.
     guard session.access.contains(.canSendChat) else {
-      self.tellSparingly(id, "You can't chat on this server.")
+      self.refuse(request, from: session, "Your message wasn't sent, because you can't chat on this server.")
       return
     }
     let recipients: [Session]
     if chatID != 0 {
       guard let chat = self.chats[chatID], chat.members.contains(session.userID) else {
-        self.tellSparingly(id, "You're not in that chat anymore.")
+        self.refuse(request, from: session, "Your message wasn't sent, because you're not in that chat anymore.")
         return
       }
       recipients = chat.members.compactMap(self.session(forUser:))
@@ -33,7 +33,7 @@ extension HotlineServer {
     let limit = self.configuration.limits.maxChatSize
     let sent = min(field.data.count, limit)
     guard self.takeText(sent, from: id) else {
-      self.slowDown(session, wait: self.textWait(sent, from: id))
+      self.slowDown(request, from: session, wait: self.textWait(sent, from: id))
       return
     }
     guard let text = self.said(field, limit: limit, from: id) else {
@@ -46,7 +46,7 @@ extension HotlineServer {
     // Then for the rest of it, as it reaches people: their name at the start of every line can
     // make a little said a lot to read.
     guard self.takeText(said.text.utf8.count, paid: sent, from: id) else {
-      self.slowDown(session, wait: self.textWait(said.text.utf8.count, paid: sent, from: id))
+      self.slowDown(request, from: session, wait: self.textWait(said.text.utf8.count, paid: sent, from: id))
       return
     }
 
@@ -73,10 +73,19 @@ extension HotlineServer {
   }
 
   /// Tells someone their message wasn't sent, as they've said more than the server allows, and
-  /// when they can try again, unless they've just been told, and counts it.
-  private func slowDown(_ session: Session, wait: Duration?) {
-    self.tellSparingly(session.connection.id, Self.refusal("Your message wasn't sent", wait: wait))
+  /// when they can try again, and counts it.
+  private func slowDown(_ request: HotlineTransaction, from session: Session, wait: Duration?) {
+    self.refuse(request, from: session, Self.refusal("Your message wasn't sent", wait: wait))
     self.noteRefused(session)
+  }
+
+  /// Tells someone their chat wasn't sent, and why, twice over. A server message says so, though
+  /// no more than every ten seconds, as that's all classic clients show, since they never wait for
+  /// chat to be answered, and quietly drop an answer that comes. An error answers it too, every
+  /// time, for Hotline to put their words back where they type, as it does for Mobius's.
+  private func refuse(_ request: HotlineTransaction, from session: Session, _ reason: String) {
+    self.tellSparingly(session.connection.id, reason)
+    self.replyError(to: request, in: session.connection.id, reason)
   }
 
   // MARK: - Private Chat

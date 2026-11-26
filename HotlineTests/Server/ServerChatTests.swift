@@ -246,6 +246,62 @@ struct ServerChatTests {
     #expect(hosts.getField(type: .chatOptions) == nil)
   }
 
+  @Test func turnedAwayChatIsAnsweredWithWhyAndHotlineKnowsWhichItWas() async throws {
+    let local = try await LocalServer.start {
+      // Two short lines' worth, and no more.
+      $0.limits.textBurst = 256
+      $0.limits.textPerSecond = 0
+    }
+    defer { Task { await local.stop() } }
+    let why = "Your message wasn't sent, because you've sent as much as this server allows."
+    // Classic clients are answered too, and drop it, as they never wait for chat to be answered.
+    let mac = try await RawClient.classic(to: local.port, named: Array("Mac".utf8))
+    defer { Task { await mac.close() } }
+    var sent: [HotlineTransaction] = []
+    for line in ["one", "two", "three"] {
+      var chat = await mac.transaction(.sendChat)
+      chat.fields.append(RawClient.field(.data, Array(line.utf8)))
+      try await mac.send(chat)
+      sent.append(chat)
+    }
+    let answer = try await mac.receive { $0.isReply == 1 && $0.id == sent[2].id }
+    #expect(answer.errorCode != 0)
+    #expect(answer.getField(type: .errorText)?.getString() == why)
+
+    // Hotline's own client says which line it was, to put it back.
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    for line in ["one", "two", "three"] {
+      try await ada.client.sendChat(line)
+    }
+    let notSent = await ada.events.first { if case .chatNotSent(let text, let chatID, let reason) = $0 { (text, chatID, reason) } else { nil } }
+    #expect(notSent?.0 == "three")
+    #expect(notSent?.1 == nil)
+    #expect(notSent?.2 == why)
+  }
+
+  @Test @MainActor func wordsTurnedAwayGoBackWhereYouTypeAheadOfWhatsTypedSince() {
+    let reason = "Your message wasn't sent, because you've sent a lot in a short time. Try again in 5 seconds."
+    let hotline = HotlineState()
+    hotline.handleChatNotSent("hello", chatID: nil, reason: reason)
+    #expect(hotline.chatInput == "hello")
+
+    // Ahead of what's being typed, in the order they were sent.
+    let typing = HotlineState()
+    typing.chatInput = "now typ"
+    typing.handleChatNotSent("first", chatID: nil, reason: reason)
+    #expect(typing.chatInput == "first\nnow typ")
+    typing.chatInput = "first\nnow typing"
+    typing.handleChatNotSent("second", chatID: nil, reason: reason)
+    #expect(typing.chatInput == "first\nsecond\nnow typing")
+    // Why, once, however often the same comes back.
+    #expect(typing.chat.filter { $0.type == .server && $0.text == reason }.count == 1)
+
+    // In a private chat, where it was said.
+    typing.handleChatNotSent("psst", chatID: 7, reason: reason)
+    #expect(typing.privateChatDrafts[7] == "psst")
+  }
+
   @Test func peopleWhoCantChatAreToldAndUnheard() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
@@ -258,7 +314,7 @@ struct ServerChatTests {
     defer { Task { await quiet.disconnect(); await ada.disconnect() } }
 
     try await quiet.client.sendChat("hello?")
-    #expect(await quiet.events.first { if case .serverMessage(let text) = $0 { text } else { nil } } == "You can't chat on this server.")
+    #expect(await quiet.events.first { if case .serverMessage(let text) = $0 { text } else { nil } } == "Your message wasn't sent, because you can't chat on this server.")
     #expect(await ada.events.none { if case .chatMessage(let text) = $0 { text } else { nil } })
   }
 

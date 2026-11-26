@@ -447,6 +447,9 @@ class HotlineState: Equatable {
   var privateChats: [PrivateChat] = []
   /// What you've typed in each private chat and haven't sent.
   var privateChatDrafts: [UInt32: String] = [:]
+  /// Words of yours put back where you type after a server turned them away, by chat, 0 for the
+  /// public one, while they're still at the start of what you're typing.
+  @ObservationIgnored var chatPutBack: [UInt32: String] = [:]
 
   // Message Board
   var messageBoard: [MessageBoardPost] = []

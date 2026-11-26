@@ -170,6 +170,8 @@ extension HotlineState {
       throw HotlineClientError.notConnected
     }
 
+    // Sent, so nothing put back is waiting where you type anymore.
+    self.chatPutBack[chatID] = nil
     try await client.sendChat(text, announce: announce, chatID: chatID)
   }
 
