@@ -29,10 +29,20 @@ public struct HotlineServerBoardPost: Sendable, Equatable, Identifiable {
 
   /// It as the board has it, for someone who reads `encoding`, as 1.9 writes posts: who posted it
   /// and when, a blank line, what it says, and a line of underscores under it, all with carriage
-  /// returns, which clients split the board at.
-  func boardText(for encoding: HotlineTextEncoding) -> Data {
-    var text = Data(encoding.bytes("From \(self.name) (\(Self.date(self.posted))):\r\r"))
-    text.append(contentsOf: self.said.bytes(for: encoding))
+  /// returns, which clients split the board at. While the server hides offensive words, they're
+  /// hidden in who posted it and what it says, as text alone, as a classic client's own bytes
+  /// would still have them.
+  func boardText(for encoding: HotlineTextEncoding, hidingWords: Bool = false) -> Data {
+    let name = hidingWords ? HotlineOffensiveWords.hidden(self.name) : self.name
+    var said = self.said
+    if hidingWords {
+      let hidden = HotlineOffensiveWords.hidden(said.text)
+      if hidden != said.text {
+        said = HotlineServerText.Said(hidden)
+      }
+    }
+    var text = Data(encoding.bytes("From \(name) (\(Self.date(self.posted))):\r\r"))
+    text.append(contentsOf: said.bytes(for: encoding))
     text.append(contentsOf: Array("\r".utf8) + Self.underline + Array("\r".utf8))
     return text
   }

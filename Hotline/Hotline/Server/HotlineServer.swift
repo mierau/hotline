@@ -274,6 +274,9 @@ public actor HotlineServer {
       await self.disconnectOutsiders()
     }
     self.filesChanged(from: old.files)
+    if old.hidesOffensiveWords != configuration.hidesOffensiveWords {
+      self.hidingWordsChanged()
+    }
     if old.showsBanner != configuration.showsBanner {
       self.bannerTurned(on: configuration.showsBanner, was: banner)
     }
@@ -511,6 +514,7 @@ public actor HotlineServer {
     self.gate.opened(connection.address)
     var session = Session(connection: connection)
     session.requestAllowance = HotlineServerAllowance(burst: self.configuration.limits.requestBurst)
+    session.hidesWords = self.configuration.hidesOffensiveWords
     self.sessions[id] = session
     HotlineServerWork.task {
       await self.serve(connection)
@@ -579,6 +583,49 @@ public actor HotlineServer {
 
   /// Counts something someone sent that was held back, or refused, as they sent more than the
   /// server takes.
+  // MARK: - Offensive Words
+
+  /// What someone wrote, as everyone's sent it: with swearing and slurs hidden while the server
+  /// hides them, as text alone, since a classic client's own bytes would still have them.
+  func hidingWords(_ said: HotlineServerText.Said) -> HotlineServerText.Said {
+    guard self.configuration.hidesOffensiveWords else {
+      return said
+    }
+    let hidden = HotlineOffensiveWords.hidden(said.text)
+    return hidden == said.text ? said : HotlineServerText.Said(hidden)
+  }
+
+  /// Text as everyone's sent it, as above.
+  func hidingWords(_ text: String) -> String {
+    self.configuration.hidesOffensiveWords ? HotlineOffensiveWords.hidden(text) : text
+  }
+
+  /// An article as everyone's sent it, with offensive words hidden in its title, who posted it, and
+  /// what it says, while the server hides them.
+  func hidingWords(_ article: HotlineServerNewsArticle) -> HotlineServerNewsArticle {
+    guard self.configuration.hidesOffensiveWords else {
+      return article
+    }
+    return HotlineServerNewsArticle(
+      number: article.number, parent: article.parent, title: self.hidingWords(article.title), poster: self.hidingWords(article.poster),
+      login: article.login, address: article.address, posted: article.posted, flags: article.flags,
+      body: article.body.map { self.hidingWords($0) }, size: article.size
+    )
+  }
+
+  /// Hides offensive words in the names of everyone on, or shows them again, as the switch for it
+  /// is turned, telling everyone of those it changes.
+  func hidingWordsChanged() {
+    let hides = self.configuration.hidesOffensiveWords
+    for (id, session) in self.sessions {
+      let shown = session.shownName
+      self.sessions[id]?.hidesWords = hides
+      if self.sessions[id]?.shownName != shown {
+        self.announceChange(of: id)
+      }
+    }
+  }
+
   func noteSlowedDown(_ session: Session) {
     self.activity.count(.slowedDown, visitor: session.visitor, lull: HotlineServerActivityLog.lull) { entry in
       entry.name = session.name.isEmpty ? nil : session.name
@@ -1109,7 +1156,19 @@ extension HotlineServer {
     let connection: HotlineServerConnection
     var stage: Stage = .greeting
     var userID: UInt16 = 0
-    var name: String = ""
+    var name: String = "" {
+      didSet {
+        self.hideName()
+      }
+    }
+    /// Whether offensive words in their name are hidden from everyone, as the server has it.
+    var hidesWords = false {
+      didSet {
+        self.hideName()
+      }
+    }
+    /// Their name as everyone's shown it while offensive words are hidden, when that hides any.
+    private(set) var hiddenName: String?
     var iconID: UInt16 = 0
     var options: HotlineUserOptions = []
     var automaticResponse: HotlineServerText.Said?
@@ -1155,12 +1214,26 @@ extension HotlineServer {
     }
 
     var user: HotlineUser {
-      HotlineUser(id: self.userID, iconID: self.iconID, status: self.flags, name: self.name)
+      HotlineUser(id: self.userID, iconID: self.iconID, status: self.flags, name: self.shownName)
     }
 
-    /// Their name, to pass on: to other classic clients as they wrote it, if they're one.
+    /// Their name as others are shown it.
+    var shownName: String {
+      self.hiddenName ?? self.name
+    }
+
+    /// Their name, to pass on: to other classic clients as they wrote it, if they're one, unless
+    /// what they wrote is hidden.
     var spokenName: HotlineServerText.Said {
-      HotlineServerText.Said(text: self.name, original: self.textEncoding.isClassic ? self.sentName : nil, in: self.textEncoding)
+      if let hiddenName = self.hiddenName {
+        return HotlineServerText.Said(hiddenName)
+      }
+      return HotlineServerText.Said(text: self.name, original: self.textEncoding.isClassic ? self.sentName : nil, in: self.textEncoding)
+    }
+
+    private mutating func hideName() {
+      let hidden = self.hidesWords ? HotlineOffensiveWords.hidden(self.name) : self.name
+      self.hiddenName = hidden == self.name ? nil : hidden
     }
 
     /// Who they are as servers list people, for someone who reads `encoding`.

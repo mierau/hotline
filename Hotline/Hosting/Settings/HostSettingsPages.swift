@@ -206,6 +206,15 @@ struct HostAudiencePage: View {
           Text("People can connect without an account.")
         }
       }
+
+      // What people say, as everyone's shown it, from any app, as Hotline's own Privacy setting
+      // does for the one person who has it on.
+      Section {
+        Toggle(isOn: self.host.binding(\.hidesOffensiveWords)) {
+          Text("Hide offensive words")
+          Text("Swearing and slurs are hidden for everyone.")
+        }
+      }
     }
     .formStyle(.grouped)
     .navigationTitle("Audience")

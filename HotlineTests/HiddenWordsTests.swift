@@ -24,7 +24,8 @@ struct HiddenWordsTests {
     #expect(hidden.hasSuffix(" outta here"))
     let cursing = hidden.dropFirst(8).prefix(4)
     #expect(cursing.last == "!")
-    #expect(cursing.allSatisfy { "#$%@&*!".contains($0) }, "\(cursing)")
+    // Never "*", which a server's Markdown could take for emphasis.
+    #expect(cursing.allSatisfy { "#$%@&!".contains($0) }, "\(cursing)")
   }
 
   @Test func theSameWordCursesTheSameEachTime() {
@@ -33,7 +34,7 @@ struct HiddenWordsTests {
 
   @Test func cursingNeverHasTheSameSymbolTwiceInARow() {
     for length in 1...16 {
-      let cursing = Array(HiddenWords.grawlix(for: "word \(length)", length: length))
+      let cursing = Array(HotlineOffensiveWords.grawlix(for: "word \(length)", length: length))
       #expect(cursing.count == length)
       #expect(zip(cursing, cursing.dropFirst()).allSatisfy { $0 != $1 }, "\(String(cursing))")
     }
@@ -56,6 +57,41 @@ struct HiddenWordsTests {
       #expect(!hidden.contains(word), "\(word) shows as \(hidden)")
       #expect(hidden.count == text.count)
     }
+  }
+
+  @Test func markdownAroundAWordStillHidesIt() {
+    for text in ["**shit**", "_shit_", "~~shit~~", "`shit`", "# shit", "> shit", "- shit", "[shit](https://example.com)"] {
+      let hidden = HotlineOffensiveWords.hidden(text)
+      #expect(!hidden.contains("shit"), "\(text) shows as \(hidden)")
+      #expect(hidden.utf16.count == text.utf16.count)
+    }
+  }
+
+  @Test func markdownInsideAWordStillHidesItKeepingTheMarks() {
+    // Shown as one word, as Markdown shows "sh**it**", so it's hidden as one, styled as it was.
+    for text in ["sh**it**", "**sh**it", "s~~hi~~t", "sh`it`", "s_h_i_t"] {
+      let hidden = HotlineOffensiveWords.hidden(text)
+      let letters = hidden.filter { !"*_~`".contains($0) }
+      #expect(!letters.contains("sh") && !letters.contains("it") && !letters.contains("shit"), "\(text) shows as \(hidden)")
+      #expect(hidden.filter { "*_~`".contains($0) } == text.filter { "*_~`".contains($0) }, "\(text) shows as \(hidden)")
+      #expect(hidden.utf16.count == text.utf16.count)
+    }
+  }
+
+  @Test func charactersThatShowAsNothingDontKeepAWordFromBeingHidden() {
+    for text in ["sh\u{200B}it", "f\u{00AD}uck", "sh\u{2060}it"] {
+      let hidden = HotlineOffensiveWords.hidden(text)
+      #expect(hidden.unicodeScalars.filter { $0.properties.isAlphabetic }.isEmpty, "\(text.debugDescription) shows as \(hidden.debugDescription)")
+      #expect(hidden.utf16.count == text.utf16.count)
+    }
+  }
+
+  @Test func whereALinkGoesIsLeftAlone() {
+    let address = "[my list](https://example.com/shit-list)"
+    #expect(HotlineOffensiveWords.hidden(address) == address)
+    let label = HotlineOffensiveWords.hidden("[shit](https://example.com/shit)")
+    #expect(label.hasSuffix("](https://example.com/shit)"))
+    #expect(!label.hasPrefix("[shit]"))
   }
 
   @Test func whatsSetOnTextStaysWhereItWas() throws {

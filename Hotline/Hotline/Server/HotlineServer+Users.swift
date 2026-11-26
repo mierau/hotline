@@ -30,7 +30,7 @@ extension HotlineServer {
 
     let since = target.connectedAt.formatted(date: .abbreviated, time: .shortened)
     var lines = [
-      "Name: \(target.name)",
+      "Name: \(target.shownName)",
       "Account: \(target.login ?? Self.guestLogin)",
       "Address: \(target.connection.address)",
       "Connected: \(since)",
@@ -41,7 +41,7 @@ extension HotlineServer {
       lines.append("Idle")
     }
     if let response = target.automaticResponse, target.options.contains(.automaticResponse), !response.isEmpty {
-      lines.append("Away: \(response.text)")
+      lines.append("Away: \(self.hidingWords(response.text))")
     }
     let text = lines.joined(separator: "\r")
     self.reply(to: request, in: id) { reply, encoding in
@@ -103,7 +103,7 @@ extension HotlineServer {
       return
     }
     guard !target.options.contains(.refusePrivateMessages) else {
-      self.replyError(to: request, in: id, "\(target.name) doesn't take private messages.")
+      self.replyError(to: request, in: id, "\(target.shownName) doesn't take private messages.")
       return
     }
     // Paid for by what was sent, before any work's done with it.
@@ -114,8 +114,8 @@ extension HotlineServer {
       self.noteSlowedDown(session)
       return
     }
-    let text = HotlineServerText.text(self.said(request.getField(type: .data), limit: limit, from: id) ?? HotlineServerText.Said(""), limit: limit)
-    let quoting = self.said(request.getField(type: .quotingMessage), limit: limit, from: id).map { HotlineServerText.text($0, limit: limit) }
+    let text = self.hidingWords(HotlineServerText.text(self.said(request.getField(type: .data), limit: limit, from: id) ?? HotlineServerText.Said(""), limit: limit))
+    let quoting = self.said(request.getField(type: .quotingMessage), limit: limit, from: id).map { self.hidingWords(HotlineServerText.text($0, limit: limit)) }
 
     var message = self.newTransaction(.serverMessage)
     message.setFieldUInt16(type: .userID, val: session.userID)
@@ -139,7 +139,7 @@ extension HotlineServer {
       var away = self.newTransaction(.serverMessage)
       away.setFieldUInt16(type: .userID, val: target.userID)
       away.setFieldData(type: .userName, val: Data(target.spokenName.bytes(for: session.textEncoding)))
-      away.setFieldData(type: .data, val: Data(response.bytes(for: session.textEncoding)))
+      away.setFieldData(type: .data, val: Data(self.hidingWords(response).bytes(for: session.textEncoding)))
       away.setFieldUInt16(type: .options, val: 4)
       self.send(away, to: session)
     }
@@ -193,7 +193,7 @@ extension HotlineServer {
       return
     }
     guard !target.access.contains(.cantBeDisconnected) else {
-      self.replyError(to: request, in: id, "\(target.name) can't be disconnected.")
+      self.replyError(to: request, in: id, "\(target.shownName) can't be disconnected.")
       return
     }
 
@@ -205,12 +205,12 @@ extension HotlineServer {
       other.connection.id != target.connection.id && other.access.contains(.cantBeDisconnected)
         && HotlineServerGate.group(of: other.connection.address) == group
     }) {
-      self.replyError(to: request, in: id, "Someone else where \(target.name) is can't be disconnected, so \(target.name) can't be banned.")
+      self.replyError(to: request, in: id, "Someone else where \(target.shownName) is can't be disconnected, so \(target.shownName) can't be banned.")
       return
     }
     self.reply(to: request, in: id)
     if banning != nil, target.connection.isLoopback {
-      self.tell(id, "\(target.name) is connected from the server's own Mac, which can't be banned, so they were only disconnected.")
+      self.tell(id, "\(target.shownName) is connected from the server's own Mac, which can't be banned, so they were only disconnected.")
     }
     await self.remove(target, by: session, banning: banning)
   }

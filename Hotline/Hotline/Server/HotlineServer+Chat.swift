@@ -39,7 +39,7 @@ extension HotlineServer {
     guard let text = self.said(field, limit: limit, from: id) else {
       return
     }
-    let said = HotlineServerText.chatLine(from: session.spokenName, saying: text, emote: emote, limit: limit)
+    let said = HotlineServerText.chatLine(from: session.spokenName, saying: self.hidingWords(text), emote: emote, limit: limit)
     guard !said.isEmpty else {
       return
     }
@@ -130,7 +130,7 @@ extension HotlineServer {
       return
     }
     guard !invitee.options.contains(.refusePrivateChat) else {
-      self.tellSparingly(id, "\(invitee.name) doesn't take private chat invitations.")
+      self.tellSparingly(id, "\(invitee.shownName) doesn't take private chat invitations.")
       return
     }
     guard self.takeText(from: id) else {
@@ -145,7 +145,7 @@ extension HotlineServer {
     invitation.setFieldUInt16(type: .userID, val: inviter.userID)
     invitation.setFieldData(type: .userName, val: Data(inviter.spokenName.bytes(for: invitee.textEncoding)))
     if let subject = self.chats[chatID]?.subject, !subject.isEmpty {
-      invitation.setFieldData(type: .chatSubject, val: Data(subject.bytes(for: invitee.textEncoding)))
+      invitation.setFieldData(type: .chatSubject, val: Data(self.hidingWords(subject).bytes(for: invitee.textEncoding)))
     }
     self.send(invitation, to: invitee)
     // How many, never to whom.
@@ -194,8 +194,9 @@ extension HotlineServer {
     self.chats[chatID] = chat
 
     let members = chat.members.compactMap(self.session(forUser:))
+    let subject = self.hidingWords(chat.subject)
     self.reply(to: request, in: id) { reply, encoding in
-      reply.setFieldData(type: .chatSubject, val: Data(chat.subject.bytes(for: encoding)))
+      reply.setFieldData(type: .chatSubject, val: Data(subject.bytes(for: encoding)))
       for member in members {
         reply.setFieldData(type: .userNameWithInfo, val: member.record(for: encoding))
       }
@@ -230,7 +231,7 @@ extension HotlineServer {
     for member in chat.members.compactMap(self.session(forUser:)) {
       var notice = self.newTransaction(.notifyChatSubject)
       notice.setFieldUInt32(type: .chatID, val: chatID)
-      notice.setFieldData(type: .chatSubject, val: Data(subject.bytes(for: member.textEncoding)))
+      notice.setFieldData(type: .chatSubject, val: Data(self.hidingWords(subject).bytes(for: member.textEncoding)))
       self.send(notice, to: member)
     }
   }

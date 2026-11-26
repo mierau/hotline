@@ -27,12 +27,13 @@ extension HotlineServer {
     }
     // A page at a time, until no more fit, so a board of big posts isn't all read to send a few.
     let encoding = session.textEncoding
+    let hidesWords = self.configuration.hidesOffensiveWords
     let limit = HotlineTransactionField.maximumDataSize
     var board = Data()
     var before: Int64?
     reading: while let page = try? await self.database.boardPosts(limit: Self.boardPage, before: before), !page.isEmpty {
       for post in page {
-        let text = post.boardText(for: encoding)
+        let text = post.boardText(for: encoding, hidingWords: hidesWords)
         guard board.count + text.count <= limit else {
           break reading
         }
@@ -91,7 +92,7 @@ extension HotlineServer {
     self.reply(to: request, in: id)
     for reader in self.activeSessions() where reader.access.contains(.canReadMessageBoard) {
       var notice = self.newTransaction(.newMessage)
-      notice.setFieldData(type: .data, val: post.boardText(for: reader.textEncoding))
+      notice.setFieldData(type: .data, val: post.boardText(for: reader.textEncoding, hidingWords: self.configuration.hidesOffensiveWords))
       self.send(notice, to: reader)
     }
     self.activity.note(self.entry(.boardPost, about: session, detail: HotlineServerText.kept(said.text)))

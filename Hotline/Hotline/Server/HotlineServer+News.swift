@@ -58,7 +58,7 @@ extension HotlineServer {
       self.replyError(to: request, in: id, "Cannot get article list because the specified category could not be found.")
       return
     }
-    let articles = (try? await self.database.newsArticles(in: category.id)) ?? []
+    let articles = ((try? await self.database.newsArticles(in: category.id)) ?? []).map { self.hidingWords($0) }
     guard let session = self.sessions[id] else {
       return
     }
@@ -80,7 +80,7 @@ extension HotlineServer {
     let number = Int64(request.getField(type: .newsArticleID)?.getInteger() ?? 0)
     let flavor = request.getField(type: .newsArticleDataFlavor).map { String(decoding: $0.data, as: UTF8.self) } ?? HotlineServerNewsWire.flavor
     guard flavor == HotlineServerNewsWire.flavor,
-          let article = try? await self.database.newsArticle(in: category.id, number: number),
+          let article = (try? await self.database.newsArticle(in: category.id, number: number)).map({ self.hidingWords($0) }),
           let body = article.body else {
       self.replyError(to: request, in: id, "Cannot get article data because an invalid category was specified.")
       return
