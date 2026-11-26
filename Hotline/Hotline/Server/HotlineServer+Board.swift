@@ -112,8 +112,9 @@ extension HotlineServer {
       return
     }
     // Paid for as anything said to everyone is, as it goes to everyone who reads the board.
-    guard self.takeText(min(field?.data.count ?? 0, Self.boardPostLimit), from: id) else {
-      self.replyError(to: request, in: id, "Slow down: you're posting faster than this server allows.")
+    let size = min(field?.data.count ?? 0, Self.boardPostLimit)
+    guard self.takeText(size, from: id) else {
+      self.replyError(to: request, in: id, Self.refusal(done: "posted", wait: self.textWait(size, from: id)))
       self.noteRefused(session)
       return
     }
@@ -273,13 +274,21 @@ extension HotlineServer {
       self.replyError(to: request, in: id, "You just posted that.")
       return false
     }
-    guard posting.hourly.take(burst: Self.postsPerHour, perSecond: Double(Self.postsPerHour) / 3_600, now: now),
-          posting.allowance.take(burst: Self.postBurst, perSecond: Self.postsPerSecond, now: now) else {
+    // Neither's taken unless both can be, so a post that's turned away doesn't count against them.
+    let hourly = Double(Self.postsPerHour) / 3_600
+    let hourWait = posting.hourly.wait(for: 1, perSecond: hourly, now: now) ?? .zero
+    let burstWait = posting.allowance.wait(for: 1, perSecond: Self.postsPerSecond, now: now) ?? .zero
+    guard hourWait == .zero, burstWait == .zero else {
       self.posting[session.person] = posting
-      self.replyError(to: request, in: id, "Slow down: you're posting faster than this server allows.")
+      let reason = hourWait > .zero
+        ? Self.refusal(done: "posted", within: "in the last hour", wait: max(hourWait, burstWait))
+        : Self.refusal(done: "posted", wait: burstWait)
+      self.replyError(to: request, in: id, reason)
       self.noteRefused(session)
       return false
     }
+    _ = posting.hourly.take(burst: Self.postsPerHour, perSecond: hourly, now: now)
+    _ = posting.allowance.take(burst: Self.postBurst, perSecond: Self.postsPerSecond, now: now)
     posting.last = (text, now)
     posting.used = now
     self.posting[session.person] = posting

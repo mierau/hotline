@@ -303,7 +303,7 @@ struct ServerProtectionTests {
     }
     for flooder in flooders {
       let told = await flooder.events.first { if case .serverMessage(let text) = $0 { text } else { nil } }
-      #expect(told?.hasPrefix("Slow down") == true)
+      #expect(told == "Your message wasn't sent, because you've sent as much as this server allows.")
     }
     try await Task.sleep(for: .milliseconds(300))
     #expect(await local.server.people().contains { $0.id == slowID })

@@ -110,7 +110,7 @@ extension HotlineServer {
     let limit = HotlineServerText.messageLimit
     let sent = (request.getField(type: .data)?.data.count ?? 0) + (request.getField(type: .quotingMessage)?.data.count ?? 0)
     guard self.takeText(min(sent, limit), from: id) else {
-      self.replyError(to: request, in: id, "Slow down: you're sending messages faster than this server allows.")
+      self.replyError(to: request, in: id, Self.refusal(wait: self.textWait(min(sent, limit), from: id)))
       self.noteRefused(session)
       return
     }
@@ -161,7 +161,7 @@ extension HotlineServer {
     // Paid for like anything else said to others, though it's to everyone.
     let limit = HotlineServerText.messageLimit
     guard self.takeText(min(request.getField(type: .data)?.data.count ?? 0, limit), from: id) else {
-      self.replyError(to: request, in: id, "Slow down: you're sending broadcasts faster than this server allows.")
+      self.replyError(to: request, in: id, Self.refusal(wait: self.textWait(min(request.getField(type: .data)?.data.count ?? 0, limit), from: id)))
       self.noteRefused(session)
       return
     }
@@ -210,7 +210,7 @@ extension HotlineServer {
     }
     self.reply(to: request, in: id)
     if banning != nil, target.connection.isLoopback {
-      self.tell(id, "\(target.shownName) is on the server's own Mac, which can't be banned, so they were only disconnected.")
+      self.tell(id, "\(target.shownName) is on the server's own Mac, which can't be banned, so they were only disconnected.", fromServer: true)
     }
     await self.remove(target, by: session, banning: banning)
   }
@@ -313,7 +313,7 @@ extension HotlineServer {
     let leaving = !banning ? [target] : self.sessions.values.filter { other in
       other.connection.id == id || !other.isHost && !other.connection.isLoopback && HotlineServerGate.group(of: other.connection.address) == banned
     }
-    let told = banning ? "\(Self.floodedMessage) You can connect again in \(Self.minutes(Self.floodBan))." : Self.floodedMessage
+    let told = banning ? "\(Self.floodedMessage) You can connect again in \(Self.waitText(Self.floodBan))." : Self.floodedMessage
     for session in leaving {
       var notice = self.newTransaction(.disconnectMessage)
       notice.setFieldText(type: .data, val: told, encoding: session.textEncoding)
@@ -333,14 +333,7 @@ extension HotlineServer {
     guard let ends = self.banList.ends(address) else {
       return "You're banned from this server."
     }
-    return "You were sending too much, too fast. You can connect again in \(Self.minutes(ends - .now))."
-  }
-
-  /// A while, in whole minutes, as in "30 minutes", and never less than a minute.
-  static func minutes(_ duration: Duration) -> String {
-    let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-    let minutes = max(1, Int((seconds / 60).rounded(.up)))
-    return minutes == 1 ? "a minute" : "\(minutes) minutes"
+    return "You were sending too much, too fast. You can connect again in \(Self.waitText(ends - .now))."
   }
 
   /// Lets an address in again, itself and its network, noting it as `visitor`'s, if one's given.

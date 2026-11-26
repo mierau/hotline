@@ -183,7 +183,7 @@ struct ServerChatTests {
       try await ada.client.sendChat(line)
     }
     let told = await ada.events.first { if case .serverMessage(let text) = $0 { text } else { nil } }
-    #expect(told?.hasPrefix("Slow down") == true)
+    #expect(told == "Your message wasn't sent, because you've sent as much as this server allows.")
     #expect(await ada.events.none { if case .chatMessage(let text) = $0, text.hasSuffix("three") { text } else { nil } })
   }
 
@@ -205,13 +205,45 @@ struct ServerChatTests {
       try await flooder.client.sendChat(lines)
     }
     let told = await flooder.events.first { if case .serverMessage(let text) = $0 { text } else { nil } }
-    #expect(told?.hasPrefix("Slow down") == true)
+    #expect(told == "Your message wasn't sent, because you've sent as much as this server allows.")
     // What was said before Ada's own line reaches her before it does.
     try await ada.client.sendChat("done")
     #expect(await ada.events.first { if case .chatMessage(let text) = $0, text.hasSuffix("Ada:  done") { text } else { nil } } != nil)
     let reached = ada.events.all { if case .chatMessage(let text) = $0, text.contains("N:  a") { text.utf8.count } else { nil } }
     #expect(!reached.isEmpty)
     #expect(reached.reduce(0, +) <= 8_192)
+  }
+
+  @Test func refusalsSayWhatDidntHappenAndWhenToTryAgain() {
+    #expect(HotlineServer.refusal("Your message wasn't sent", wait: .seconds(19.2)) == "Your message wasn't sent, because you've sent a lot in a short time. Try again in 20 seconds.")
+    #expect(HotlineServer.refusal(wait: .milliseconds(300)) == "You've sent a lot in a short time. Try again in 1 second.")
+    #expect(HotlineServer.refusal(done: "posted", within: "in the last hour", wait: .seconds(700)) == "You've posted a lot in the last hour. Try again in 12 minutes.")
+    #expect(HotlineServer.refusal("The subject wasn't changed", wait: nil) == "The subject wasn't changed, because you've sent as much as this server allows.")
+    #expect(HotlineServer.waitText(.seconds(59.5)) == "1 minute")
+    #expect(HotlineServer.waitText(.seconds(1_800)) == "30 minutes")
+  }
+
+  @Test func classicClientsShowTheServersOwnNoticesAsServerMessages() async throws {
+    let local = try await LocalServer.start {
+      // Two short lines' worth, then one more each second.
+      $0.limits.textBurst = 256
+      $0.limits.textPerSecond = 128
+    }
+    defer { Task { await local.stop() } }
+    let mac = try await RawClient.classic(to: local.port, named: Array("Mac".utf8))
+    defer { Task { await mac.close() } }
+
+    for line in ["one", "two", "three"] {
+      try await mac.chat(Array(line.utf8))
+    }
+    let notice = try await mac.receive { $0.type == .serverMessage }
+    #expect(notice.getField(type: .data)?.getString() == "Your message wasn't sent, because you've sent a lot in a short time. Try again in 1 second.")
+    #expect(notice.getField(type: .chatOptions)?.getInteger() == 1)
+    // The host's own are theirs, as Administrator Messages.
+    let macID = try await local.userID(of: "Mac")
+    await local.server.message(personID: macID, "Hello from the host")
+    let hosts = try await mac.receive { $0.type == .serverMessage }
+    #expect(hosts.getField(type: .chatOptions) == nil)
   }
 
   @Test func peopleWhoCantChatAreToldAndUnheard() async throws {

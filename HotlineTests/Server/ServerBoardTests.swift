@@ -90,7 +90,7 @@ struct ServerBoardTests {
     #expect(try await Self.post(Array("Two".utf8), by: mac).errorCode == 0)
     #expect(try await Self.post(Array("Three".utf8), by: mac).errorCode == 0)
     reply = try await Self.post(Array("Four".utf8), by: mac)
-    #expect(reply.getField(type: .errorText)?.getString() == "Slow down: you're posting faster than this server allows.")
+    #expect(reply.getField(type: .errorText)?.getString()?.hasPrefix("You've posted a lot in a short time. Try again in ") == true)
     #expect(try await local.database.boardPosts().map(\.text) == ["Three", "Two", "One"])
 
     // Without being able to post, nothing's posted.
@@ -410,7 +410,7 @@ struct ServerBoardTests {
     let again = try await RawClient.classic(to: local.port, named: Array("Mac".utf8))
     defer { Task { await again.close() } }
     let reply = try await Self.post(Array("Four".utf8), by: again)
-    #expect(reply.getField(type: .errorText)?.getString() == "Slow down: you're posting faster than this server allows.")
+    #expect(reply.getField(type: .errorText)?.getString()?.hasPrefix("You've posted a lot in a short time. Try again in ") == true)
   }
 
   @Test func aPostCantLookLikeAnotherOnTheBoard() async throws {

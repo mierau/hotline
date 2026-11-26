@@ -853,13 +853,18 @@ public actor HotlineServer {
   }
 
   /// Sends someone a message from the server, as classic servers do for something they
-  /// couldn't do that they don't reply to.
-  func tell(_ id: Int, _ message: String) {
+  /// couldn't do that they don't reply to. It's from the host, unless `fromServer`, for what the
+  /// server says itself, which classic clients then show as a Server Message, not an Administrator
+  /// Message.
+  func tell(_ id: Int, _ message: String, fromServer: Bool = false) {
     guard let session = self.sessions[id] else {
       return
     }
     var notice = self.newTransaction(.serverMessage)
     notice.setFieldText(type: .data, val: HotlineServerText.lineBreaks(message, for: session.textEncoding), encoding: session.textEncoding)
+    if fromServer {
+      notice.setFieldUInt16(type: .chatOptions, val: 1)
+    }
     self.send(notice, to: session)
   }
 
@@ -925,7 +930,38 @@ public actor HotlineServer {
       return
     }
     self.sessions[id]?.toldSparinglyAt = now
-    self.tell(id, message)
+    self.tell(id, message, fromServer: true)
+  }
+
+  /// Why something someone said to others was turned away, as they'd said a lot `within` a while,
+  /// and when they can try again, after what didn't happen, if that's said too: "Your message
+  /// wasn't sent, because you've sent a lot in a short time. Try again in 20 seconds."
+  static func refusal(_ what: String? = nil, done: String = "sent", within: String = "in a short time", wait: Duration?) -> String {
+    let why = wait == nil ? "you've \(done) as much as this server allows" : "you've \(done) a lot \(within)"
+    let again = wait.map { " Try again in \(Self.waitText($0))." } ?? ""
+    guard let what else {
+      return why.prefix(1).uppercased() + why.dropFirst() + "." + again
+    }
+    return "\(what), because \(why).\(again)"
+  }
+
+  /// A wait as it's said: whole seconds under a minute, and whole minutes from then, rounded up, as
+  /// in "20 seconds" or "30 minutes".
+  static func waitText(_ wait: Duration) -> String {
+    let exactly = Double(wait.components.seconds) + Double(wait.components.attoseconds) / 1e18
+    let seconds = max(1, Int(exactly.rounded(.up)))
+    guard seconds >= 60 else {
+      return seconds == 1 ? "1 second" : "\(seconds) seconds"
+    }
+    let minutes = Int((Double(seconds) / 60).rounded(.up))
+    return minutes == 1 ? "1 minute" : "\(minutes) minutes"
+  }
+
+  /// How long until someone can say something that costs `bytes`, as `takeText` counts it, when
+  /// they've paid for `paid` of it already, or nil when they never can, as the server gives no more.
+  func textWait(_ bytes: Int, paid: Int? = nil, from id: Int) -> Duration? {
+    let cost = self.textCost(bytes) - (paid.map { self.textCost($0) } ?? 0)
+    return self.sessions[id]?.textAllowance.wait(for: max(cost, 0), perSecond: Double(self.configuration.limits.textPerSecond))
   }
 
   /// Tells everyone someone changed what they show, once what they can say allows it, which is at

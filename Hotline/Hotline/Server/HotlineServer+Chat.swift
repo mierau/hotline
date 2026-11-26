@@ -33,7 +33,7 @@ extension HotlineServer {
     let limit = self.configuration.limits.maxChatSize
     let sent = min(field.data.count, limit)
     guard self.takeText(sent, from: id) else {
-      self.slowDown(session)
+      self.slowDown(session, wait: self.textWait(sent, from: id))
       return
     }
     guard let text = self.said(field, limit: limit, from: id) else {
@@ -46,7 +46,7 @@ extension HotlineServer {
     // Then for the rest of it, as it reaches people: their name at the start of every line can
     // make a little said a lot to read.
     guard self.takeText(said.text.utf8.count, paid: sent, from: id) else {
-      self.slowDown(session)
+      self.slowDown(session, wait: self.textWait(said.text.utf8.count, paid: sent, from: id))
       return
     }
 
@@ -72,10 +72,10 @@ extension HotlineServer {
     }
   }
 
-  /// Tells someone they're chatting faster than the server allows, unless they've just been told,
-  /// and counts it.
-  private func slowDown(_ session: Session) {
-    self.tellSparingly(session.connection.id, "Slow down: you're chatting faster than this server allows.")
+  /// Tells someone their message wasn't sent, as they've said more than the server allows, and
+  /// when they can try again, unless they've just been told, and counts it.
+  private func slowDown(_ session: Session, wait: Duration?) {
+    self.tellSparingly(session.connection.id, Self.refusal("Your message wasn't sent", wait: wait))
     self.noteRefused(session)
   }
 
@@ -147,7 +147,7 @@ extension HotlineServer {
       return
     }
     guard self.takeText(from: id) else {
-      self.tellSparingly(id, "Slow down: you're inviting people faster than this server allows.")
+      self.tellSparingly(id, Self.refusal("Your invitation wasn't sent", wait: self.textWait(0, from: id)))
       self.noteRefused(inviter)
       return
     }
@@ -236,7 +236,7 @@ extension HotlineServer {
       return
     }
     guard self.takeText(subject.text.utf8.count, from: id) else {
-      self.tellSparingly(id, "Slow down: you're changing the subject faster than this server allows.")
+      self.tellSparingly(id, Self.refusal("The subject wasn't changed", wait: self.textWait(subject.text.utf8.count, from: id)))
       self.noteRefused(session)
       return
     }
