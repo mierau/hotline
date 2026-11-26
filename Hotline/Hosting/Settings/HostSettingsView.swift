@@ -225,7 +225,7 @@ private struct HostWelcome: View {
     VStack(spacing: 14) {
       HostHeroBanner(host: self.host, isOn: true)
       VStack(spacing: 4) {
-        HostServerTitle(host: self.host, title: "Hotline Server", isOn: true)
+        HostServerTitle(host: self.host, title: "Hotline Server")
         // Smaller than the title, as System Settings has a pane's few words about itself, and
         // narrower than the card, so it isn't up against its edges.
         Text("Create your own free, independent community on your network at home or work, or on the internet.")
@@ -287,7 +287,7 @@ private struct HostServerCard: View {
       // Its name alone, as its description is on the Appearance page, and how it's doing under
       // it, as the welcome has what it's for, before the button that changes it.
       VStack(spacing: 4) {
-        HostServerTitle(host: self.host, title: self.host.configuration.name, isOn: isOn)
+        HostServerTitle(host: self.host, title: self.host.configuration.name)
         HostStatusLine(host: self.host)
       }
       .padding(.bottom, 4)
@@ -327,19 +327,16 @@ private struct HostHeroBanner: View {
 }
 
 /// The server's name after Hotline's globe, as the server's window shows it to people who connect,
-/// with the lock while it takes secure connections: in color while it's on, and gray while it's
-/// off, as its banner is.
+/// with the lock while it takes secure connections. It's in color whether it's on or off, as the
+/// dot under it says which.
 private struct HostServerTitle: View {
   let host: ServerHost
   let title: String
-  let isOn: Bool
 
   var body: some View {
     HStack(spacing: 8) {
       ServerIcon(name: "Server Large", isSecure: self.host.takesSecureConnections)
         .frame(width: 28, height: 28)
-        .saturation(self.isOn ? 1 : 0.1)
-        .opacity(self.isOn ? 1 : 0.8)
       Text(self.title)
         .font(.title2.weight(.semibold))
     }
@@ -460,35 +457,37 @@ struct HostActivityButton: View {
   }
 }
 
-/// How it's doing, under its name: on, and for how long until people come, then how many have, or
-/// off. Anything wrong is in a row of its own under the card. While it's turning on or off, as its
+/// How it's doing, under its name, after a dot: green while it's on, with how long it's been on
+/// until people come, then how many have, and gray while it's off, as the sidebar's dot is.
+/// Anything wrong is in a row of its own under the card. While it's turning on or off, as its
 /// button says, it's as it was until it's done, so the buttons under it don't move as one's
 /// clicked.
 private struct HostStatusLine: View {
   let host: ServerHost
 
   var body: some View {
-    VStack(spacing: 4) {
+    HStack(spacing: 6) {
       switch self.host.state {
       case .running, .stopping:
-        HStack(spacing: 6) {
-          Circle()
-            .fill(.green)
-            .frame(width: 7, height: 7)
-          if let connected = self.connected {
-            Text(connected)
-          } else if let started = self.host.startedAt {
-            // Each minute counted from when it started, so a minute on is said as soon as it's
-            // been one.
-            TimelineView(.periodic(from: started, by: 60)) { context in
-              Text(HostActivityText.uptime(since: started, at: context.date).map { "Server online for \($0)" } ?? "Server is online")
-            }
-          } else {
-            Text("Server is online")
+        Circle()
+          .fill(.green)
+          .frame(width: 7, height: 7)
+        if let connected = self.connected {
+          Text(connected)
+        } else if let started = self.host.startedAt {
+          // Each minute counted from when it started, so a minute on is said as soon as it's
+          // been one.
+          TimelineView(.periodic(from: started, by: 60)) { context in
+            Text(HostActivityText.uptime(since: started, at: context.date).map { "Hotline server online for \($0)" } ?? "Hotline server is online")
           }
+        } else {
+          Text("Hotline server is online")
         }
       case .stopped, .starting:
-        Text("Server is offline")
+        Circle()
+          .fill(.tertiary)
+          .frame(width: 7, height: 7)
+        Text("Hotline server is offline")
       }
     }
     .font(.callout)
