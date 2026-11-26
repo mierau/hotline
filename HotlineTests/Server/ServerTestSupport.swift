@@ -145,6 +145,11 @@ final class EventLog: Sendable {
     self.events.withLock { $0.count(where: match) }
   }
 
+  /// Everything `match` picks out of the events so far, in the order they came.
+  func all<T: Sendable>(_ match: @Sendable (HotlineEvent) -> T?) -> [T] {
+    self.events.withLock { $0.compactMap(match) }
+  }
+
   func removeAll() {
     self.events.withLock { $0.removeAll() }
   }
@@ -159,8 +164,8 @@ actor RawClient {
     self.socket = socket
   }
 
-  static func connect(to port: UInt16) async throws -> RawClient {
-    RawClient(socket: try await NetSocket.connect(host: "127.0.0.1", port: port))
+  static func connect(to port: UInt16, config: NetSocket.Config = .init()) async throws -> RawClient {
+    RawClient(socket: try await NetSocket.connect(host: "127.0.0.1", port: port, config: config))
   }
 
   /// Says hello as a Hotline client does, and gives back the server's error code: 0 to come in.
@@ -191,8 +196,8 @@ actor RawClient {
   }
 
   /// A classic client that's come in and agreed, named as `name` has it, in whatever it writes.
-  static func classic(to port: UInt16, named name: [UInt8]) async throws -> RawClient {
-    let client = try await RawClient.connect(to: port)
+  static func classic(to port: UInt16, named name: [UInt8], config: NetSocket.Config = .init()) async throws -> RawClient {
+    let client = try await RawClient.connect(to: port, config: config)
     _ = try await client.handshake()
     _ = try await client.logIn(version: 190, nameBytes: name)
     var agreed = await client.transaction(.agreed)

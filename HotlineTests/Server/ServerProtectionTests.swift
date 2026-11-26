@@ -270,6 +270,42 @@ struct ServerProtectionTests {
     #expect(line.utf8.count <= 100)
   }
 
+  @Test func aChatFloodDoesntDisconnectSomeoneSlowToRead() async throws {
+    let local = try await LocalServer.start {
+      // As little as can wait for someone before they're taken to have stopped reading.
+      $0.limits.maxQueuedBytes = 64 * 1024
+      $0.limits.textPerSecond = 0
+    }
+    defer { Task { await local.stop() } }
+    // Someone who's come in, and then takes in no more than a little at a time.
+    var little = NetSocket.Config()
+    little.receiveHighWaterMark = 4 * 1024
+    let slow = try await RawClient.classic(to: local.port, named: Array("Slow".utf8), config: little)
+    defer { Task { await slow.close() } }
+    let slowID = try await local.userID(of: "Slow")
+
+    // Eight people with long names, each saying as many one-letter lines as a message can have,
+    // for as long as they're let.
+    var connected: [TestClient] = []
+    for number in 0..<8 {
+      connected.append(try await local.connect(name: String(repeating: "N", count: 63) + "\(number)"))
+    }
+    let flooders = connected
+    defer { Task { for flooder in flooders { await flooder.disconnect() } } }
+    let lines = String(repeating: "a\r", count: HotlineServerText.chatLines)
+    for flooder in flooders {
+      for _ in 0..<70 {
+        try await flooder.client.sendChat(lines)
+      }
+    }
+    for flooder in flooders {
+      let told = await flooder.events.first { if case .serverMessage(let text) = $0 { text } else { nil } }
+      #expect(told?.hasPrefix("Slow down") == true)
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(await local.server.people().contains { $0.id == slowID })
+  }
+
   // MARK: - Doing More Than Allowed
 
   @Test func noOneCanGiveOrTouchMoreAccessThanTheyHave() async throws {

@@ -867,8 +867,23 @@ public actor HotlineServer {
   /// `textPerSecond` allow, taking it if so. Anything counts as at least 128 bytes, and nothing as
   /// more than a whole burst, so whatever fits in a message can be sent.
   func takeText(_ bytes: Int = 0, from id: Int) -> Bool {
+    self.takeText(cost: self.textCost(bytes), from: id)
+  }
+
+  /// Takes the rest of what something costs, now that it's known to come to `bytes`, from someone
+  /// who paid for `paid` of it when they said it.
+  func takeText(_ bytes: Int, paid: Int, from id: Int) -> Bool {
+    let rest = self.textCost(bytes) - self.textCost(paid)
+    return rest <= 0 || self.takeText(cost: rest, from: id)
+  }
+
+  /// What saying `bytes` to others costs, as `takeText` counts it.
+  private func textCost(_ bytes: Int) -> Double {
+    Double(min(max(bytes, 128), max(self.configuration.limits.textBurst, 1)))
+  }
+
+  private func takeText(cost: Double, from id: Int) -> Bool {
     let limits = self.configuration.limits
-    let cost = Double(min(max(bytes, 128), max(limits.textBurst, 1)))
     return self.sessions[id]?.textAllowance.take(cost, burst: limits.textBurst, perSecond: Double(limits.textPerSecond)) ?? false
   }
 

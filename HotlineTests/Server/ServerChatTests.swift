@@ -187,6 +187,33 @@ struct ServerChatTests {
     #expect(await ada.events.none { if case .chatMessage(let text) = $0, text.hasSuffix("three") { text } else { nil } })
   }
 
+  @Test func chatIsPaidForAsItReachesPeopleNamesAndAll() async throws {
+    let local = try await LocalServer.start {
+      // A burst, and nothing more, so what reaches people is what the burst allows.
+      $0.limits.textBurst = 8_192
+      $0.limits.textPerSecond = 0
+    }
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    // As long a name as there can be, which goes at the start of every line.
+    let flooder = try await local.connect(name: String(repeating: "N", count: 64))
+    defer { Task { await ada.disconnect(); await flooder.disconnect() } }
+
+    // As many one-letter lines as a message can have, which cost little to send and a lot to read.
+    let lines = String(repeating: "a\r", count: HotlineServerText.chatLines)
+    for _ in 0..<20 {
+      try await flooder.client.sendChat(lines)
+    }
+    let told = await flooder.events.first { if case .serverMessage(let text) = $0 { text } else { nil } }
+    #expect(told?.hasPrefix("Slow down") == true)
+    // What was said before Ada's own line reaches her before it does.
+    try await ada.client.sendChat("done")
+    #expect(await ada.events.first { if case .chatMessage(let text) = $0, text.hasSuffix("Ada:  done") { text } else { nil } } != nil)
+    let reached = ada.events.all { if case .chatMessage(let text) = $0, text.contains("N:  a") { text.utf8.count } else { nil } }
+    #expect(!reached.isEmpty)
+    #expect(reached.reduce(0, +) <= 8_192)
+  }
+
   @Test func peopleWhoCantChatAreToldAndUnheard() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }

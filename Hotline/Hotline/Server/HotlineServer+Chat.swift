@@ -31,9 +31,9 @@ extension HotlineServer {
     // Paid for by what was sent, before any work's done with it, and no more of it read than
     // can be said.
     let limit = self.configuration.limits.maxChatSize
-    guard self.takeText(min(field.data.count, limit), from: id) else {
-      self.tellSparingly(id, "Slow down: you're chatting faster than this server allows.")
-      self.noteSlowedDown(session)
+    let sent = min(field.data.count, limit)
+    guard self.takeText(sent, from: id) else {
+      self.slowDown(session)
       return
     }
     guard let text = self.said(field, limit: limit, from: id) else {
@@ -41,6 +41,12 @@ extension HotlineServer {
     }
     let said = HotlineServerText.chatLine(from: session.spokenName, saying: self.hidingWords(text), emote: emote, limit: limit)
     guard !said.isEmpty else {
+      return
+    }
+    // Then for the rest of it, as it reaches people: their name at the start of every line can
+    // make a little said a lot to read.
+    guard self.takeText(said.text.utf8.count, paid: sent, from: id) else {
+      self.slowDown(session)
       return
     }
 
@@ -64,6 +70,13 @@ extension HotlineServer {
     if chatID == 0, self.configuration.recordsChat {
       self.activity.note(self.entry(emote ? .emote : .chat, about: session, detail: HotlineServerText.kept(text.text)))
     }
+  }
+
+  /// Tells someone they're chatting faster than the server allows, unless they've just been told,
+  /// and counts it.
+  private func slowDown(_ session: Session) {
+    self.tellSparingly(session.connection.id, "Slow down: you're chatting faster than this server allows.")
+    self.noteSlowedDown(session)
   }
 
   // MARK: - Private Chat
