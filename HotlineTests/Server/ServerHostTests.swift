@@ -336,7 +336,7 @@ struct ServerHostTests {
       await host.start()
       let guest = try #require(host.guestServer())
       let admin = try #require(await host.adminServer())
-      #expect((guest.login ?? "").isEmpty)
+      #expect(guest.login.isEmpty)
       #expect(guest.port == Int(host.configuration.port))
       // Windows are one to a server, so the guest's is its own.
       #expect(guest != admin)

@@ -264,7 +264,8 @@ struct ServerChatTests {
       try await mac.send(chat)
       sent.append(chat)
     }
-    let answer = try await mac.receive { $0.isReply == 1 && $0.id == sent[2].id }
+    let last = sent[2].id
+    let answer = try await mac.receive { $0.isReply == 1 && $0.id == last }
     #expect(answer.errorCode != 0)
     #expect(answer.getField(type: .errorText)?.getString() == why)
 
