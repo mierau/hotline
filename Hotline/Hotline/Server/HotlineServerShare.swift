@@ -190,54 +190,98 @@ public final class HotlineServerShare: Sendable {
     if let key, let kept = self.keptListing(key) {
       return kept
     }
+    let read = self.items(in: place.folder, as: asker, onlyPartial: onlyPartial)
+    // Not while uploads are going into it, which grow as they're listed.
+    if let key, !read.isChanging {
+      self.keep(read.items, as: key)
+    }
+    return read.items
+  }
+
+  /// What's in `folder`, as a listing has it for `asker`, read from the disk, with whether uploads
+  /// are going into it. What's in it is read in one call for many at a time, or, `oneByOne`, or on
+  /// a disk that can't, by opening each thing in it, as it once always was, which tests compare.
+  func items(in folder: Open, as asker: Asker, onlyPartial: Bool, oneByOne: Bool = false) -> (items: [Item], isChanging: Bool) {
     var items: [Item] = []
     var partial: [Item] = []
     let staleBefore = Date.now.addingTimeInterval(-Self.partialKeptFor)
-    for name in self.names(in: place.folder.fd) {
-      if let final = Self.uploadName(ofPartial: name) {
-        if let opened = self.open(name, in: place.folder.fd), opened.kind == .file,
-           var item = self.item(opened.file, kind: .file, named: final) {
-          // One no one's picked up in a week isn't going to be, unless it's being written now.
-          if item.modified < staleBefore {
-            self.changing.withLock {
-              if flock(opened.file.fd, LOCK_EX | LOCK_NB) == 0 {
-                unlinkat(place.folder.fd, name, 0)
-              }
-            }
-            continue
-          }
-          // In a drop box, only whoever started it sees it, to pick it up again.
-          if onlyPartial, Self.uploader(of: opened.file.fd) != asker.person {
-            continue
-          }
-          item.isPartial = true
-          item.type = HotlineServerFileTypes.code("HTft")
-          item.creator = HotlineServerFileTypes.code("HTLC")
-          item.resourceSize = 0
-          partial.append(item)
-        }
-        continue
+    // An upload that hasn't finished, under the name it'll have, unless it's stale, or someone
+    // else's in a drop box they can't see into.
+    func addPartial(_ name: String, final: String) {
+      guard let opened = self.open(name, in: folder.fd), opened.kind == .file,
+            var item = self.item(opened.file, kind: .file, named: final) else {
+        return
       }
-      guard !onlyPartial, Self.isShown(name),
-            let opened = self.open(name, in: place.folder.fd),
-            !(opened.viaDropBox && !asker.seesDropBoxes),
-            var item = self.item(opened.file, kind: opened.kind, named: name) else {
-        continue
+      // One no one's picked up in a week isn't going to be, unless it's being written now.
+      if item.modified < staleBefore {
+        self.changing.withLock {
+          if flock(opened.file.fd, LOCK_EX | LOCK_NB) == 0 {
+            unlinkat(folder.fd, name, 0)
+          }
+        }
+        return
+      }
+      // In a drop box, only whoever started it sees it, to pick it up again.
+      if onlyPartial, Self.uploader(of: opened.file.fd) != asker.person {
+        return
+      }
+      item.isPartial = true
+      item.type = HotlineServerFileTypes.code("HTft")
+      item.creator = HotlineServerFileTypes.code("HTLC")
+      item.resourceSize = 0
+      partial.append(item)
+    }
+    // Anything else, as it's shown, unless it's a link that leads into a drop box they can't see
+    // into, or isn't shown at all.
+    func add(_ item: Item?, named name: String) {
+      guard var item else {
+        return
       }
       Self.hideInside(of: &item, named: name, from: asker)
       items.append(item)
     }
+    if !oneByOne, let entries = self.entries(in: folder.fd) {
+      for entry in entries {
+        if let final = Self.uploadName(ofPartial: entry.name) {
+          addPartial(entry.name, final: final)
+          continue
+        }
+        guard !onlyPartial, Self.isShown(entry.name) else {
+          continue
+        }
+        switch entry.kind {
+        case .file:
+          add(Self.item(entry, kind: .file), named: entry.name)
+        case .folder:
+          add(Self.item(entry, kind: .folder), named: entry.name)
+        case .link:
+          // Followed, as before, only to somewhere inside.
+          if let opened = self.open(entry.name, in: folder.fd), !(opened.viaDropBox && !asker.seesDropBoxes) {
+            add(self.item(opened.file, kind: opened.kind, named: entry.name), named: entry.name)
+          }
+        case .unreadable, .other:
+          continue
+        }
+      }
+    } else {
+      for name in self.names(in: folder.fd) {
+        if let final = Self.uploadName(ofPartial: name) {
+          addPartial(name, final: final)
+          continue
+        }
+        guard !onlyPartial, Self.isShown(name),
+              let opened = self.open(name, in: folder.fd),
+              !(opened.viaDropBox && !asker.seesDropBoxes) else {
+          continue
+        }
+        add(self.item(opened.file, kind: opened.kind, named: name), named: name)
+      }
+    }
     // An upload that hasn't finished is listed only while nothing else has its name.
     let names = Set(items.map(\.name))
-    let isChanging = !partial.isEmpty
     items += partial.filter { !names.contains($0.name) }
     items.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    let listed = Array(items.prefix(Self.maxListed))
-    // Not while uploads are going into it, which grow as they're listed.
-    if let key, !isChanging {
-      self.keep(listed, as: key)
-    }
-    return listed
+    return (Array(items.prefix(Self.maxListed)), !partial.isEmpty)
   }
 
   /// What a folder's listing is kept by: the folder, as it was last changed, the changes the
@@ -1059,6 +1103,252 @@ public final class HotlineServerShare: Sendable {
       names.append(name)
     }
     return names
+  }
+
+  /// Something in a folder, as it's read without opening it: its name on disk, what it is, its
+  /// Finder info's type, creator and flags, its file system's flags, its forks' sizes, how many
+  /// things a folder has, and its dates.
+  struct Entry: Sendable, Equatable {
+    var name: String
+    var kind: EntryKind
+    var fileID: UInt64 = 0
+    var type: UInt32 = 0
+    var creator: UInt32 = 0
+    var finderFlags: UInt16 = 0
+    var flags: UInt32 = 0
+    var dataSize: UInt64 = 0
+    var resourceSize: UInt64 = 0
+    var itemCount: UInt32 = 0
+    var created = Date(timeIntervalSince1970: 0)
+    var modified = Date(timeIntervalSince1970: 0)
+  }
+
+  /// What something in a folder is: a plain file or folder, shown as it is, a symlink, followed
+  /// only to somewhere inside, something this Mac's account can't read, which can't be opened, so
+  /// isn't shown, as before, or anything else, which never is.
+  enum EntryKind: Sendable, Equatable {
+    case file, folder, link, unreadable, other
+  }
+
+  /// What's in a folder, read many at a time with `getattrlistbulk`, rather than opening each, as
+  /// many as `maxRead`, leaving out any whose names aren't UTF-8, as `names(in:)` does. Nil unless
+  /// it was all read cleanly, with everything a listing needs, so a disk that can't be read this
+  /// way, or leaves anything out, and any error, have it read by opening each thing in it instead,
+  /// and never kept.
+  func entries(in dir: Int32) -> [Entry]? {
+    let own = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    guard own >= 0 else {
+      return nil
+    }
+    defer { close(own) }
+    var request = attrlist()
+    request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+    request.commonattr = Self.commonAttributes
+    request.dirattr = attrgroup_t(truncatingIfNeeded: ATTR_DIR_ENTRYCOUNT)
+    request.fileattr = attrgroup_t(truncatingIfNeeded: ATTR_FILE_DATALENGTH) | attrgroup_t(truncatingIfNeeded: ATTR_FILE_RSRCLENGTH)
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 128 * 1024, alignment: 8)
+    defer { buffer.deallocate() }
+    var entries: [Entry] = []
+    reading: while entries.count < Self.maxRead {
+      let count = getattrlistbulk(own, &request, buffer.baseAddress, buffer.count, 0)
+      if count < 0 {
+        return nil
+      }
+      if count == 0 {
+        break
+      }
+      var start = 0
+      for _ in 0..<count {
+        guard start + 4 <= buffer.count else {
+          return nil
+        }
+        let length = Int(buffer.loadUnaligned(fromByteOffset: start, as: UInt32.self))
+        guard length > 4, start + length <= buffer.count else {
+          return nil
+        }
+        switch Self.entry(in: UnsafeRawBufferPointer(rebasing: buffer[start..<(start + length)])) {
+        case .unusable:
+          return nil
+        case .skipped:
+          break
+        case .entry(var entry, let accessKnown):
+          // Asked, where the disk didn't say whether it can be read, and for every folder, as what
+          // the sandbox allows matters too, which the disk doesn't count.
+          if entry.kind == .folder || (entry.kind == .file && !accessKnown), faccessat(own, entry.name, R_OK, AT_SYMLINK_NOFOLLOW) != 0 {
+            entry.kind = .unreadable
+          }
+          entries.append(entry)
+          if entries.count >= Self.maxRead {
+            break reading
+          }
+        }
+        start += length
+      }
+    }
+    return entries
+  }
+
+  /// What's asked of each thing in a folder: which of these it has, any error reading it, its name,
+  /// what it is, its dates, Finder info and flags, whether this Mac's account can read it, and its
+  /// file ID. Each comes back in that order, after its length.
+  private static let commonAttributes: attrgroup_t = [
+    ATTR_CMN_ERROR, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_CRTIME, ATTR_CMN_MODTIME, ATTR_CMN_FNDRINFO, ATTR_CMN_FLAGS,
+    ATTR_CMN_USERACCESS, ATTR_CMN_FILEID,
+  ].reduce(attrgroup_t(truncatingIfNeeded: ATTR_CMN_RETURNED_ATTRS)) { $0 | attrgroup_t(truncatingIfNeeded: $1) }
+
+  /// What a record from `getattrlistbulk` holds.
+  enum Record: Equatable {
+    /// Something in the folder, with whether the disk said if it can be read.
+    case entry(Entry, accessKnown: Bool)
+    /// Something left out, as `names(in:)` and opening it would leave it out: its name isn't UTF-8,
+    /// or the disk couldn't read it.
+    case skipped
+    /// A record without all a listing needs, or that runs past its end, so the folder's read by
+    /// opening each thing in it instead.
+    case unusable
+  }
+
+  /// One thing read by `getattrlistbulk`, from its record: its length, which attributes it has,
+  /// its error, if there was one, then the rest in the order asked for, each read only within the
+  /// record. Anything a listing goes by that the disk leaves out makes it unusable, rather than
+  /// taken as nothing, which would show what Finder hides, or a file too big to send.
+  static func entry(in record: UnsafeRawBufferPointer) -> Record {
+    var offset = 4
+    func take<T>(_ type: T.Type) -> T? {
+      let size = MemoryLayout<T>.size
+      guard offset + size <= record.count else {
+        return nil
+      }
+      defer { offset += size }
+      return record.loadUnaligned(fromByteOffset: offset, as: T.self)
+    }
+    func has(_ attributes: attrgroup_t, _ attribute: some BinaryInteger) -> Bool {
+      attributes & attrgroup_t(truncatingIfNeeded: attribute) != 0
+    }
+    guard let returned = take(attribute_set_t.self) else {
+      return .unusable
+    }
+    let common = returned.commonattr
+    if has(common, ATTR_CMN_ERROR) {
+      guard let error = take(UInt32.self) else {
+        return .unusable
+      }
+      if error != 0 {
+        return .skipped
+      }
+    }
+    let needed = [ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_CRTIME, ATTR_CMN_MODTIME, ATTR_CMN_FNDRINFO, ATTR_CMN_FLAGS, ATTR_CMN_FILEID]
+    guard needed.allSatisfy({ has(common, $0) }) else {
+      return .unusable
+    }
+    // The name's where its reference says, from the reference, with its NUL at the end.
+    let referenceAt = offset
+    guard let reference = take(attrreference_t.self) else {
+      return .unusable
+    }
+    let nameStart = referenceAt + Int(reference.attr_dataoffset)
+    let nameEnd = nameStart + Int(reference.attr_length)
+    guard nameStart >= offset, nameEnd <= record.count, nameEnd > nameStart else {
+      return .unusable
+    }
+    guard let name = String(validating: record[nameStart..<nameEnd].prefix { $0 != 0 }, as: UTF8.self), !name.isEmpty else {
+      return .skipped
+    }
+    var entry = Entry(name: name, kind: .other)
+    guard let type = take(fsobj_type_t.self) else {
+      return .unusable
+    }
+    switch type {
+    case VREG.rawValue:
+      entry.kind = .file
+    case VDIR.rawValue:
+      entry.kind = .folder
+    case VLNK.rawValue:
+      entry.kind = .link
+    default:
+      entry.kind = .other
+    }
+    guard let created = take(timespec.self), let modified = take(timespec.self), offset + 32 <= record.count else {
+      return .unusable
+    }
+    entry.created = Self.date(created)
+    entry.modified = Self.date(modified)
+    let info = Array(record[offset..<(offset + 32)])
+    entry.type = info[0..<4].reduce(0) { $0 << 8 | UInt32($1) }
+    entry.creator = info[4..<8].reduce(0) { $0 << 8 | UInt32($1) }
+    entry.finderFlags = UInt16(info[8]) << 8 | UInt16(info[9])
+    offset += 32
+    guard let flags = take(UInt32.self) else {
+      return .unusable
+    }
+    entry.flags = flags
+    var accessKnown = false
+    if has(common, ATTR_CMN_USERACCESS) {
+      guard let access = take(UInt32.self) else {
+        return .unusable
+      }
+      accessKnown = true
+      // Not opened, as before, when it can't be read.
+      if access & UInt32(R_OK) == 0, entry.kind == .file || entry.kind == .folder {
+        entry.kind = .unreadable
+      }
+    }
+    guard let id = take(UInt64.self) else {
+      return .unusable
+    }
+    entry.fileID = id
+    // A folder's count, and a file's forks' sizes, which a listing shows, and goes by.
+    switch entry.kind {
+    case .folder:
+      guard has(returned.dirattr, ATTR_DIR_ENTRYCOUNT), let count = take(UInt32.self) else {
+        return .unusable
+      }
+      entry.itemCount = count
+    case .file:
+      guard has(returned.fileattr, ATTR_FILE_DATALENGTH), has(returned.fileattr, ATTR_FILE_RSRCLENGTH),
+            let data = take(off_t.self), let resource = take(off_t.self) else {
+        return .unusable
+      }
+      entry.dataSize = UInt64(max(0, data))
+      entry.resourceSize = UInt64(max(0, resource))
+    case .link, .unreadable, .other:
+      break
+    }
+    return .entry(entry, accessKnown: accessKnown)
+  }
+
+  /// What's known about something read without opening it, as `item(_:kind:named:)` has it for
+  /// something open. Nil for what isn't shown: an item Finder hides, a Finder alias, or a file too
+  /// big to send.
+  static func item(_ entry: Entry, kind: Kind) -> Item? {
+    // Hidden by Finder, either way it hides things.
+    if entry.finderFlags & 0x4000 != 0 || entry.flags & UInt32(UF_HIDDEN) != 0 {
+      return nil
+    }
+    switch kind {
+    case .folder:
+      return Item(
+        name: Self.shownName(entry.name), isFolder: true, type: HotlineServerFileTypes.code("fldr"), creator: 0,
+        dataSize: 0, resourceSize: 0, itemCount: entry.itemCount, created: entry.created, modified: entry.modified, isPartial: false
+      )
+    case .file:
+      // A Finder alias, which is no use to anyone elsewhere.
+      if entry.finderFlags & 0x8000 != 0 {
+        return nil
+      }
+      guard entry.dataSize <= Self.largestFile, entry.dataSize + entry.resourceSize <= Self.largestFile else {
+        return nil
+      }
+      var type = entry.type
+      var creator = entry.creator
+      if type == 0 {
+        (type, creator) = HotlineServerFileTypes.codes(forName: entry.name)
+      }
+      return Item(
+        name: Self.shownName(entry.name), isFolder: false, type: type, creator: creator,
+        dataSize: entry.dataSize, resourceSize: entry.resourceSize, itemCount: 0, created: entry.created, modified: entry.modified, isPartial: false
+      )
+    }
   }
 
   /// What can be opened.
