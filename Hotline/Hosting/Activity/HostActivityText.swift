@@ -159,7 +159,21 @@ enum HostActivityText {
       )
 
     case .boardPost:
-      return HostActivityLine(symbol: "note.text", title: entry.detail ?? "", subtitle: everyone ? "\(subject), on the message board" : "On the message board", isQuote: true)
+      // The host's own, from Settings, go under the server's name, and are theirs.
+      let by = entry.visitor == HotlineServerVisitor.host ? "You" : subject
+      return HostActivityLine(symbol: "note.text", title: entry.detail ?? "", subtitle: everyone ? "\(by), on the message board" : "On the message board", isQuote: true)
+    case .boardPostEdited:
+      let parts = entry.parts
+      let whose = parts.first.map { $0.isEmpty ? "a post" : "\($0)’s post" } ?? "a post"
+      let line = "Edited \(whose) on the message board"
+      let says = parts.count > 1 ? self.firstLine(of: parts[1]) : nil
+      return HostActivityLine(symbol: "pencil", title: everyone ? "You \(self.lowercasedFirst(line))" : line, subtitle: says.map { "“\($0)”" })
+    case .boardPostHidden, .boardPostShown:
+      let parts = entry.parts
+      let whose = parts.first.map { $0.isEmpty ? "a post" : "\($0)’s post" } ?? "a post"
+      let line = entry.kind == .boardPostHidden ? "Hid \(whose) on the message board" : "Showed \(whose) on the message board again"
+      let says = parts.count > 1 ? self.firstLine(of: parts[1]) : nil
+      return HostActivityLine(symbol: entry.kind == .boardPostHidden ? "eye.slash" : "eye", title: everyone ? "You \(self.lowercasedFirst(line))" : line, subtitle: says.map { "“\($0)”" })
     case .boardPostDeleted:
       let parts = entry.parts
       let whose = parts.first.map { $0.isEmpty ? "a post" : "\($0)’s post" } ?? "a post"

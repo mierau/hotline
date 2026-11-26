@@ -170,9 +170,10 @@ struct ServerBoardTests {
     defer { try? FileManager.default.removeItem(at: folder) }
     let url = folder.appending(component: "Server.sqlite")
     let database = try HotlineServerDatabase(url: url)
-    _ = try await database.addBoardPost(name: "Ada", login: "ada", address: "10.0.0.5", said: HotlineServerText.Said("First"))
+    let first = try await database.addBoardPost(name: "Ada", login: "ada", address: "10.0.0.5", said: HotlineServerText.Said("First"))
     let cafe: [UInt8] = [0x43, 0x61, 0x66, 0x8E]
     _ = try await database.addBoardPost(name: "Mac", login: nil, address: nil, said: HotlineServerText.Said(text: "Café", original: cafe, in: .macOSRoman))
+    _ = try await database.setBoardPostHidden(id: first.id, true)
     await database.close()
 
     let contents = try HotlineServerDatabase.readUntrusted(url)
@@ -183,6 +184,8 @@ struct ServerBoardTests {
     let copied = try await copy.boardPosts()
     #expect(copied.map(\.text) == ["Café", "First"])
     #expect(copied.last?.login == "ada")
+    // Hidden, it stays hidden, rather than coming back on the board.
+    #expect(copied.map(\.isHidden) == [false, true])
   }
 
   @Test func postsAndWhatTheHostTakesOffAreNotedInTheActivity() async throws {
@@ -213,6 +216,165 @@ struct ServerBoardTests {
     #expect(cleared.count == 2)
     #expect(cleared.actor == HotlineServerVisitor.host)
     #expect(HostActivityText.line(for: cleared, shownFor: nil).title == "You cleared the message board")
+  }
+
+  @Test func theHostCanChangeWhatAPostSaysButNotWhoPostedItOrWhen() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let mac = try await RawClient.classic(to: local.port, named: Array("Mac".utf8))
+    defer { Task { await mac.close() } }
+    // "Café", in Mac OS Roman.
+    let cafe: [UInt8] = [0x43, 0x61, 0x66, 0x8E]
+    #expect(try await Self.post(cafe, by: mac).errorCode == 0)
+    let post = try #require(try await local.database.boardPosts().first)
+
+    // Unchanged, it stays as it was written, and nothing's noted.
+    #expect(try await local.server.editBoardPost(post, text: "Café") == post)
+
+    let edited = try #require(try await local.server.editBoardPost(post, text: "Café is open\r\nuntil 9"))
+    #expect(edited.id == post.id)
+    #expect(edited.name == "Mac")
+    #expect(edited.posted == post.posted)
+    #expect(edited.text == "Café is open\nuntil 9")
+    #expect(try await local.database.boardPosts() == [edited])
+    // Classic clients get it as it says now, in their encoding, with carriage returns.
+    let board = try #require(try await mac.request(mac.transaction(.getMessageBoard)).getField(type: .data)?.data)
+    #expect(Array(board).firstRange(of: cafe + Array(" is open\runtil 9".utf8)) != nil)
+
+    // It can't be made to look like another post, or left with nothing in it, or be longer than a
+    // post can be.
+    let forged = try #require(try await local.server.editBoardPost(edited, text: "hi\n" + String(repeating: "_", count: 58) + "\nFrom admin (Nov24 09:05):"))
+    #expect(forged.text == "hi\n—\n> From admin (Nov24 09:05):")
+    await #expect(throws: HotlineServer.BoardEditFailure.empty) {
+      _ = try await local.server.editBoardPost(forged, text: " \n ")
+    }
+    await #expect(throws: HotlineServer.BoardEditFailure.tooLong) {
+      _ = try await local.server.editBoardPost(forged, text: String(repeating: "a", count: HotlineServer.boardPostLimit + 1))
+    }
+    // One that's gone has nothing to change.
+    try await local.server.deleteBoardPost(forged)
+    #expect(try await local.server.editBoardPost(forged, text: "Back again") == nil)
+    #expect(try await local.database.boardPosts().isEmpty)
+
+    // One entry for the post, edited twice, saying what it said last.
+    await local.server.writeActivity()
+    let edits = try await local.database.activity(of: nil, limit: 100).filter { $0.kind == .boardPostEdited }
+    #expect(edits.count == 1)
+    #expect(edits.first?.count == 2)
+    #expect(edits.first?.actor == HotlineServerVisitor.host)
+    let line = HostActivityText.line(for: try #require(edits.first), shownFor: nil)
+    #expect(line.title == "You edited Mac’s post on the message board")
+    #expect(line.subtitle == "“hi”")
+  }
+
+  @Test func aBoardThatsOffIsntReadOrPostedToAndKeepsItsPosts() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    _ = try await local.database.addBoardPost(name: "Ada", login: nil, address: nil, said: HotlineServerText.Said("Kept"))
+    var off = local.configuration
+    off.hasMessageBoard = false
+    try await local.server.update(off)
+    let bea = try await local.connect(name: "Bea")
+    defer { Task { await bea.disconnect() } }
+
+    await ServerFilesTests.expect("This server's message board is off.") { _ = try await bea.client.getMessageBoard() }
+    await ServerFilesTests.expect("This server's message board is off.") { try await bea.client.postMessageBoard("Anyone here?") }
+    #expect(try await local.database.boardPosts().map(\.text) == ["Kept"])
+
+    // On again, it's as it was.
+    try await local.server.update(local.configuration)
+    #expect(try await bea.client.getMessageBoard().posts.count == 1)
+  }
+
+  @Test func aHiddenPostIsKeptButSentToNoOne() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    try await ada.client.postMessageBoard("Spam, spam, spam")
+    try await ada.client.postMessageBoard("Hello")
+    let spam = try #require(try await local.database.boardPosts().last)
+
+    let hidden = try #require(try await local.server.hideBoardPost(spam, true))
+    #expect(hidden.isHidden)
+    #expect(try await ada.client.getMessageBoard().posts.count == 1)
+    // Kept, for the host.
+    #expect(try await local.database.boardPosts().count == 2)
+    #expect(try await local.database.boardPosts().last?.isHidden == true)
+
+    _ = try await local.server.hideBoardPost(hidden, false)
+    #expect(try await ada.client.getMessageBoard().posts.count == 2)
+
+    await local.server.writeActivity()
+    let activity = try await local.database.activity(of: nil, limit: 50)
+    let hid = try #require(activity.first { $0.kind == .boardPostHidden })
+    #expect(hid.parts == ["Ada", "Spam, spam, spam"])
+    #expect(HostActivityText.line(for: hid, shownFor: nil).title == "You hid Ada’s post on the message board")
+    #expect(activity.contains { $0.kind == .boardPostShown })
+  }
+
+  @Test func banningWhoeverPostedTakesEverythingTheyPostedOff() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.7"
+    let spammer = try await local.connect(name: "Spammer")
+    defer { Task { await spammer.disconnect() } }
+    addresses.current = "10.0.0.5"
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    try await spammer.client.postMessageBoard("Buy now")
+    try await spammer.client.postMessageBoard("Buy again")
+    try await ada.client.postMessageBoard("Hi all")
+
+    let spam = try #require(try await local.database.boardPosts().first { $0.name == "Spammer" })
+    let visitor = try #require(spam.visitor)
+    #expect(visitor == HotlineServerVisitor.address("203.0.113.7"))
+    #expect(spam.canBeBanned)
+    await local.server.ban(visitor: visitor, address: try #require(spam.address), name: spam.name, permanently: false)
+    #expect(try await local.server.deleteBoardPosts(by: visitor) == 2)
+    #expect(try await local.database.boardPosts().map(\.name) == ["Ada"])
+    #expect(local.server.isBanned("203.0.113.7"))
+  }
+
+  @Test func theHostPostsAsTheServerToEveryoneWhoCanRead() async throws {
+    let local = try await LocalServer.start { $0.name = "Rusty Modem" }
+    defer { Task { await local.stop() } }
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+
+    let post = try await local.server.postToBoard("Welcome to **Rusty Modem**!", as: "Rusty Modem")
+    #expect(post.name == "Rusty Modem")
+    #expect(post.visitor == nil)
+    #expect(!post.canBeBanned)
+    let notice = try #require(await ada.events.first { if case .newsPost(let text) = $0 { text } else { nil } })
+    #expect(notice.hasPrefix("From Rusty Modem ("))
+    #expect(notice.contains("Welcome to **Rusty Modem**!"))
+    // Held to no pace, but to what a post can be.
+    for number in 1...5 {
+      try await local.server.postToBoard("Notice \(number)", as: "Rusty Modem")
+    }
+    await #expect(throws: HotlineServer.BoardEditFailure.tooLong) {
+      try await local.server.postToBoard(String(repeating: "a", count: HotlineServer.boardPostLimit + 1), as: "Rusty Modem")
+    }
+    #expect(try await local.database.boardPosts().count == 6)
+    let notices: @Sendable (HotlineEvent) -> Bool = { if case .newsPost = $0 { true } else { false } }
+    #expect(await eventually { ada.events.count(notices) == 6 ? true : nil } == true)
+
+    await local.server.writeActivity()
+    let posted = try #require(try await local.database.activity(of: nil, limit: 50).last { $0.kind == .boardPost })
+    #expect(posted.visitor == HotlineServerVisitor.host)
+    #expect(posted.detail == "Welcome to **Rusty Modem**!")
+    #expect(HostActivityText.line(for: posted, shownFor: nil).subtitle == "You, on the message board")
+
+    // With the board off, it's kept for when it's on, and sent to no one.
+    var off = local.configuration
+    off.hasMessageBoard = false
+    try await local.server.update(off)
+    try await local.server.postToBoard("For later", as: "Rusty Modem")
+    #expect(await ada.events.none { if case .newsPost(let text) = $0, text.contains("For later") { true } else { nil } })
+    #expect(ada.events.count(notices) == 6)
+    #expect(try await local.database.boardPosts().first?.text == "For later")
   }
 
   @Test func postingLimitsFollowAPersonAcrossConnections() async throws {

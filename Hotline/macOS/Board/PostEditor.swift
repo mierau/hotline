@@ -31,10 +31,15 @@ struct PostEditor: NSViewRepresentable {
   }
 
   func makeNSView(context: Context) -> NSScrollView {
-    // The system's, for its scroll view and text container, with a text view of our own in it, for
-    // what it pastes.
-    let scrollView = NSTextView.scrollablePlainDocumentContentTextView()
-    let factory = scrollView.documentView as! NSTextView
+    // The system's, for how its scroll view and text container are set up, with a scroll view and
+    // text view of our own, for how it scrolls, and what it pastes.
+    let made = NSTextView.scrollablePlainDocumentContentTextView()
+    let scrollView = PostScrollView(frame: made.frame)
+    scrollView.hasVerticalScroller = made.hasVerticalScroller
+    scrollView.hasHorizontalScroller = made.hasHorizontalScroller
+    scrollView.borderType = made.borderType
+    scrollView.autoresizingMask = made.autoresizingMask
+    let factory = made.documentView as! NSTextView
     let textView = PostTextView(frame: factory.frame, textContainer: factory.textContainer)
     textView.autoresizingMask = factory.autoresizingMask
     textView.isVerticallyResizable = factory.isVerticallyResizable
@@ -154,6 +159,19 @@ struct PostEditor: NSViewRepresentable {
     override func textDidEndEditing(_ notification: Notification) {
       self.onEndEditing?()
     }
+  }
+}
+
+/// The post's scroll view, which scrolls what it's in, as a page does, while all of what's written
+/// fits in it, as when it's as tall as what's written, among other posts, rather than holding on to
+/// scrolling it has no use for.
+final class PostScrollView: NSScrollView {
+  override func scrollWheel(with event: NSEvent) {
+    guard let document = self.documentView, document.frame.height <= self.contentView.bounds.height + 0.5, let next = self.nextResponder else {
+      super.scrollWheel(with: event)
+      return
+    }
+    next.scrollWheel(with: event)
   }
 }
 
@@ -364,6 +382,8 @@ struct PostRoomLeft: View {
   let room: Int
   /// What's written, as its help calls it: "A post", "An article", "A message".
   let what: String
+  /// The most there can be, as its help says, which is less than a field holds on some servers.
+  var most = Markdown.maximumLength
 
   var body: some View {
     if self.room < Self.shown {
@@ -372,7 +392,7 @@ struct PostRoomLeft: View {
         .foregroundStyle(self.room >= 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
         // All of it, as the bar would cut it short otherwise, and widen Cancel.
         .fixedSize()
-        .help("\(self.what) can be up to \(Markdown.maximumLength.formatted()) characters long, and fewer with emoji or accented letters, which take more room.")
+        .help("\(self.what) can be up to \(self.most.formatted()) characters long, and fewer with emoji or accented letters, which take more room.")
     }
   }
 }
@@ -384,11 +404,13 @@ struct PostCancelButton: View {
   let room: Int
   /// What's written, as the room's help calls it.
   let what: String
+  /// The most there can be, as the room's help says.
+  var most = Markdown.maximumLength
   let action: () -> Void
 
   var body: some View {
     HStack(spacing: 12) {
-      PostRoomLeft(room: self.room, what: self.what)
+      PostRoomLeft(room: self.room, what: self.what, most: self.most)
       Button("Cancel", action: self.action)
         // Escape, as it'd be on its own there.
         .keyboardShortcut(.cancelAction)

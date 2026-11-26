@@ -30,7 +30,7 @@ public actor HotlineServerDatabase {
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 2
+  static let currentVersion: Int32 = 3
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -200,7 +200,7 @@ public actor HotlineServerDatabase {
         try self.add(counts, to: hour)
       }
       for post in contents.boardPosts.prefix(Self.boardPostsKept).reversed() {
-        _ = try self.writeBoardPost(name: post.name, login: post.login, address: post.address, said: post.said, at: post.posted)
+        _ = try self.writeBoardPost(name: post.name, login: post.login, address: post.address, said: post.said, at: post.posted, hidden: post.isHidden)
       }
       try self.writeNews(contents.newsItems, contents.newsArticles)
     }
@@ -518,6 +518,10 @@ public actor HotlineServerDatabase {
     INSERT INTO news_items (parent, kind, name, name_key, guid, created)
       VALUES (0, 3, 'General', 'general', randomblob(16), (julianday('now') - 2440587.5) * 86400.0);
     """,
+    // A post the host hides is kept, for them, but sent to no one.
+    """
+    ALTER TABLE board_posts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+    """,
   ]
 }
 
@@ -615,7 +619,10 @@ extension HotlineServerDatabase {
         contents.statistics = Dictionary(rows, uniquingKeysWith: +)
       }
       if tables.contains("board_posts") {
-        contents.boardPosts = try Self.select("SELECT id, posted, name, login, address, text, original, original_encoding FROM board_posts ORDER BY id DESC LIMIT \(Self.boardPostsKept)", on: db) { row in
+        // Hidden, as one from before posts could be has none.
+        let columns = Set(try Self.select("SELECT name FROM pragma_table_info('board_posts')", on: db) { $0.text(0) }.compactMap { $0 })
+        let hidden = columns.contains("hidden") ? "hidden" : "0"
+        contents.boardPosts = try Self.select("SELECT id, posted, name, login, address, text, original, original_encoding, \(hidden) FROM board_posts ORDER BY id DESC LIMIT \(Self.boardPostsKept)", on: db) { row in
           Self.untrustedBoardPost(from: row)
         }.compactMap { $0 }
       }
@@ -639,7 +646,8 @@ extension HotlineServerDatabase {
     }
     return HotlineServerBoardPost(
       id: 0, posted: posted, name: HotlineServerText.name(row.text(2) ?? ""),
-      login: row.text(3).map { HotlineServerText.name($0) }, address: row.text(4).map { HotlineServerText.name($0) }, said: said
+      login: row.text(3).map { HotlineServerText.name($0) }, address: row.text(4).map { HotlineServerText.name($0) }, said: said,
+      isHidden: row.int64(8) != 0
     )
   }
 

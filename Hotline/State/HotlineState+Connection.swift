@@ -597,6 +597,7 @@ extension HotlineState {
     self.unreadBoardPosts = 0
     self.messageBoard = []
     self.messageBoardLoaded = false
+    self.messageBoardRefusal = nil
     self.news = []
     self.newsLoaded = false
     self.newsLookup = [:]

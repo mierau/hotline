@@ -91,6 +91,9 @@ final class ServerHost {
   private(set) var keepsMacAwake: Bool
   /// Whether it's ever been on, on this Mac. Until it has, Settings welcomes the host to it.
   private(set) var hasStarted: Bool
+  /// The name the host last posted to the board under, from Settings, or empty for the server's
+  /// own, which then follows the server's as it's renamed.
+  private(set) var boardPostName: String
 
   @ObservationIgnored private(set) var server: HotlineServer?
   @ObservationIgnored private var preparing: Task<HotlineServer, any Error>?
@@ -117,6 +120,7 @@ final class ServerHost {
     self.showsMenuBarItem = affectsThisMac && defaults.bool(forKey: Self.menuBarKey)
     self.keepsMacAwake = affectsThisMac && defaults.bool(forKey: Self.awakeKey)
     self.hasStarted = affectsThisMac && defaults.bool(forKey: Self.startedKey)
+    self.boardPostName = affectsThisMac ? defaults.string(forKey: Self.boardPostNameKey) ?? "" : ""
     // The internet side takes the settings now, so a domain in use is where people connect from
     // the start, as Domain name says, rather than once the server's first on. Nothing's asked of
     // the router or the internet while it's off.
@@ -162,6 +166,7 @@ final class ServerHost {
   private static let startedKey = "server has started"
   private static let menuBarKey = "server in menu bar"
   private static let awakeKey = "server keeps mac awake"
+  private static let boardPostNameKey = "server board post name"
 
   func start() async {
     guard self.state == .stopped, !self.isImporting else {
@@ -385,6 +390,17 @@ final class ServerHost {
     self.showsMenuBarItem = shows
     if self.affectsThisMac {
       UserDefaults.standard.set(shows, forKey: Self.menuBarKey)
+    }
+  }
+
+  /// Keeps the name the host posted to the board under for their next post: empty when it's the
+  /// server's own, so it goes on being the server's as that's renamed.
+  func rememberBoardPostName(_ name: String) {
+    let name = name.trimmingCharacters(in: .whitespaces)
+    let kept = name == self.configuration.name ? "" : name
+    self.boardPostName = kept
+    if self.affectsThisMac {
+      UserDefaults.standard.set(kept, forKey: Self.boardPostNameKey)
     }
   }
 

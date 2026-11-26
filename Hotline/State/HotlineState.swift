@@ -451,6 +451,8 @@ class HotlineState: Equatable {
   // Message Board
   var messageBoard: [MessageBoardPost] = []
   var messageBoardLoaded: Bool = false
+  /// Why the server wouldn't give the board, as it said, as when its board is off, or nil.
+  var messageBoardRefusal: String?
   var messageBoardSignature: String?
   /// The line between the board's posts, when the server has one of its own, which new posts come
   /// with, to take off them.

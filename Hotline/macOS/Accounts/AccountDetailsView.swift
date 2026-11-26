@@ -318,10 +318,12 @@ struct AccountDetailsView: View {
       }
       .disabled(!self.isEditable)
       
-      Section("News") {
-        Toggle("Read Articles", isOn: self.$account.access.bind(.canReadMessageBoard))
+      // Hotline has one permission for reading the board and news, and one for posting to them,
+      // on every server, as the board was its news before news had topics.
+      Section("Message Board and News") {
+        Toggle("Read the Board and News", isOn: self.$account.access.bind(.canReadMessageBoard))
 //          .disabled(model.access?.contains(.canReadMessageBoard) == false)
-        Toggle("Post Articles", isOn: self.$account.access.bind(.canPostMessageBoard))
+        Toggle("Post to the Board and News", isOn: self.$account.access.bind(.canPostMessageBoard))
 //          .disabled(model.access?.contains(.canPostMessageBoard) == false)
         Toggle("Delete Articles", isOn: self.$account.access.bind(.canDeleteNewsArticles))
 //          .disabled(model.access?.contains(.canDeleteNewsArticles) == false)

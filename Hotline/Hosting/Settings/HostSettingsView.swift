@@ -31,6 +31,8 @@ struct HostSettingsView: View {
             HostAppearancePage(host: self.host)
           case .files:
             HostFilesPage(host: self.host)
+          case .board:
+            HostBoardPage(host: self.host)
           case .news:
             HostNewsPage(host: self.host)
           case .advanced:
@@ -72,6 +74,11 @@ private struct HostSettingsHome: View {
         }
         NavigationLink(value: HostSettingsPage.files) {
           HostSetupRow(symbol: "folder.fill", color: .blue, title: "Files", summary: self.host.filesSummary, warns: self.host.filesProblem != nil)
+        }
+        // Yellow, as Hotline's own icon for the board is a note pinned up, and the pin's how its
+        // window posts to it.
+        NavigationLink(value: HostSettingsPage.board) {
+          HostSetupRow(symbol: "pin.fill", color: .yellow, title: "Message Board", summary: self.host.boardSummary)
         }
         // In a color of its own, as Audience's can be orange, blue or green.
         NavigationLink(value: HostSettingsPage.news) {
@@ -1018,7 +1025,7 @@ extension HotlineServerConfiguration {
 
 extension View {
   /// Asks how long to ban someone for: until the server stops, while it's on, or for good.
-  func hostBanConfirmation(name: String?, isPresented: Binding<Bool>, offersForNow: Bool = true, ban: @escaping (_ permanently: Bool) -> Void) -> some View {
+  func hostBanConfirmation(name: String?, isPresented: Binding<Bool>, offersForNow: Bool = true, message: String = "Anyone connecting from where they are is turned away, and anyone on from there now is disconnected.", ban: @escaping (_ permanently: Bool) -> Void) -> some View {
     self.confirmationDialog(name.map { "Ban \($0)?" } ?? "Ban them?", isPresented: isPresented) {
       if offersForNow {
         Button("Ban Until the Server Stops") {
@@ -1029,7 +1036,7 @@ extension View {
         ban(true)
       }
     } message: {
-      Text("Anyone connecting from where they are is turned away, and anyone on from there now is disconnected.")
+      Text(message)
     }
   }
 }

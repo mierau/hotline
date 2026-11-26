@@ -26,7 +26,15 @@ struct MessageBoardView: View {
       self.model.markBoardAsRead()
     }
     .overlay {
-      if self.model.messageBoard.isEmpty && (self.model.access?.contains(.canReadMessageBoard) != true) {
+      // Why the server wouldn't give it, as it said.
+      if let refusal = self.model.messageBoardRefusal {
+        ContentUnavailableView {
+          Label("No Message Board", systemImage: "quote.bubble")
+        } description: {
+          Text(refusal)
+        }
+      }
+      else if self.model.messageBoard.isEmpty && (self.model.access?.contains(.canReadMessageBoard) != true) {
         self.disabledBoardView
       }
       else if self.model.messageBoardLoaded && self.model.messageBoard.isEmpty {
@@ -49,12 +57,14 @@ struct MessageBoardView: View {
         } label: {
           Image(systemName: "pin")
         }
-        .disabled(!self.canPost)
+        .disabled(!self.canPost || self.model.messageBoardRefusal != nil)
         .help("Post to Message Board")
       }
     }
+    // Read once, or again each time it's shown after the server wouldn't give it, as its board may
+    // be back on.
     .task {
-      if !self.model.messageBoardLoaded {
+      if !self.model.messageBoardLoaded || self.model.messageBoardRefusal != nil {
         let _ = try? await self.model.getMessageBoard()
       }
     }

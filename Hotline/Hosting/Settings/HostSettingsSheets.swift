@@ -451,6 +451,106 @@ struct HostSheetHeader: View {
   }
 }
 
+/// A space on your server, like its message board or news, as the top of its page has it: what
+/// it's called and what it's for, with the big switch that turns all of it on and off, and while
+/// guests can come in, what they can do there, with the way to change that, as the cards under it
+/// are drawn.
+struct HostSpaceCard: View {
+  let host: ServerHost
+  /// Its name, which the switch is named for, as System Settings names a feature's, and what it's
+  /// for, in a line.
+  let title: String
+  let line: String
+  let isOn: Binding<Bool>
+  /// What it says guests can do there, from what their account allows.
+  let guests: (HotlineUserAccessOptions) -> String
+
+  @State private var guestAccount: HotlineAccount?
+  @State private var editingGuests: HotlineAccount?
+
+  /// How far in its words are from its edges, as a post's are.
+  private static let inset = NSSize(width: 20, height: 12)
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(self.title)
+          // As small as the line under a form's row is, on every other page.
+          Text(self.line)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+        }
+        Spacer(minLength: 8)
+        // Big, as the switch for the whole of it, as file sharing's is.
+        Toggle(self.title, isOn: self.isOn)
+          .toggleStyle(.switch)
+          .labelsHidden()
+          .controlSize(.regular)
+      }
+      .padding(.horizontal, Self.inset.width)
+      .padding(.vertical, Self.inset.height)
+
+      // What anyone at all can do there, while guests can come in.
+      if self.host.configuration.allowsGuests {
+        // In from both ends, as a form's lines between rows are.
+        Divider()
+          .padding(.horizontal, Self.inset.width)
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Guests")
+            Text(self.guestAccount.map { self.guests($0.access) } ?? " ")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+          }
+          Spacer(minLength: 8)
+          Button("Edit…") {
+            self.editingGuests = self.guestAccount
+          }
+          .disabled(self.guestAccount == nil)
+          .help("Change What Guests Can Do")
+        }
+        .padding(.horizontal, Self.inset.width)
+        .padding(.vertical, Self.inset.height)
+      }
+    }
+    .serverBackground(.post)
+    .clipShape(.rect(cornerRadius: 12))
+    .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
+    .task(id: self.host.accountsVersion) {
+      self.guestAccount = await self.host.guestAccount()
+    }
+    .sheet(item: self.$editingGuests) { account in
+      AccountDetailsView(account: account) { saved in
+        self.guestAccount = saved
+        self.editingGuests = nil
+      }
+      .environment(\.accountManager, self.host)
+      .frame(width: 480)
+      .frame(minHeight: 300, idealHeight: 400)
+      .presentationSizing(.fitted)
+    }
+  }
+}
+
+/// What guests can do, as the Guests rows say it, for each part of your server.
+enum HostGuestAccess {
+  // Every page's says it the same way: what guests can do there, naming what it's done to, then
+  // what they can't, of the two things the page is for, as "Can read the board, but not post".
+
+  /// With the message board: "Can read and post to the board", or "Can read the board, but not
+  /// post". Hotline has one permission for reading the board and news, and one for posting to
+  /// them, as the account editor says.
+  static func board(_ access: HotlineUserAccessOptions) -> String {
+    switch (access.contains(.canReadMessageBoard), access.contains(.canPostMessageBoard)) {
+    case (true, true): "Can read and post to the board"
+    case (true, false): "Can read the board, but not post"
+    case (false, true): "Can post to the board, but not read it"
+    case (false, false): "Can't read or post to the board"
+    }
+  }
+}
+
 /// A form section's footnote.
 struct HostFootnote: View {
   let text: String

@@ -133,10 +133,23 @@ extension HotlineState {
       throw HotlineClientError.notConnected
     }
 
-    let result = try await client.getMessageBoard()
+    let result: (posts: [String], dividerSignature: String?, delimiter: String?)
+    do {
+      result = try await client.getMessageBoard()
+    } catch {
+      // Turned away, as when the server's board is off, which is said where the board would be,
+      // rather than waited for.
+      if case HotlineClientError.serverError(_, let message) = error {
+        self.messageBoard = []
+        self.messageBoardRefusal = message.flatMap { $0.isEmpty ? nil : $0 } ?? "This server's message board isn't available."
+        self.messageBoardLoaded = true
+      }
+      throw error
+    }
     self.messageBoard = MessageBoardPost.adjustDates(result.posts.map { MessageBoardPost.parse($0) })
     self.messageBoardSignature = result.dividerSignature
     self.messageBoardDelimiter = result.delimiter
+    self.messageBoardRefusal = nil
     self.messageBoardLoaded = true
     return self.messageBoard
   }

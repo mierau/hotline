@@ -35,6 +35,9 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
   public var encryption = Encryption()
   /// Whether guests, who log in without an account, can get in.
   public var allowsGuests: Bool = true
+  /// Whether there's a message board. Off, nothing's read from it or posted to it, and its posts are
+  /// kept for when it's on again.
+  public var hasMessageBoard: Bool = true
   /// Whether swearing and slurs are hidden from everyone, in what the server sends: chat, private
   /// messages, names, and the board's posts and news's articles. What's kept stays as written.
   public var hidesOffensiveWords: Bool = false
@@ -437,6 +440,7 @@ public struct HotlineServerConfiguration: Codable, Sendable, Equatable {
     self.encryption = try container.decodeIfPresent(Encryption.self, forKey: .encryption) ?? defaults.encryption
     self.allowsGuests = try container.decodeIfPresent(Bool.self, forKey: .allowsGuests) ?? defaults.allowsGuests
     self.hidesOffensiveWords = try container.decodeIfPresent(Bool.self, forKey: .hidesOffensiveWords) ?? defaults.hidesOffensiveWords
+    self.hasMessageBoard = try container.decodeIfPresent(Bool.self, forKey: .hasMessageBoard) ?? defaults.hasMessageBoard
     self.advertisesOnNetwork = try container.decodeIfPresent(Bool.self, forKey: .advertisesOnNetwork) ?? defaults.advertisesOnNetwork
     self.listsOnTrackers = try container.decodeIfPresent(Bool.self, forKey: .listsOnTrackers) ?? defaults.listsOnTrackers
     self.trackers = Array((try container.decodeIfPresent([Tracker].self, forKey: .trackers) ?? defaults.trackers).prefix(Self.maxTrackers))

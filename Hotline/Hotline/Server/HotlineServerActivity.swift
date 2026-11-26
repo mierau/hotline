@@ -54,6 +54,12 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case transferRefused
     /// A post to the message board, as `detail`.
     case boardPost
+    /// A post the host changed, by who posted it, and what it says now, in `detail`'s parts.
+    case boardPostEdited
+    /// A post the host hid from everyone, keeping it, or showed again, by who posted it, and what
+    /// it says, in `detail`'s parts.
+    case boardPostHidden
+    case boardPostShown
     /// A post the host took off the board, by who posted it, and what it said, in `detail`'s parts,
     /// or every post, as many as `count`.
     case boardPostDeleted

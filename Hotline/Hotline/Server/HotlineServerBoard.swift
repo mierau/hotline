@@ -12,14 +12,35 @@ public struct HotlineServerBoardPost: Sendable, Equatable, Identifiable {
   public let address: String?
   /// What it says, with carriage returns for its line breaks, as boards have them.
   let said: HotlineServerText.Said
+  /// Whether the host's hidden it, which keeps it, for them, but sends it to no one.
+  public let isHidden: Bool
 
-  init(id: Int64, posted: Date, name: String, login: String?, address: String?, said: HotlineServerText.Said) {
+  init(id: Int64, posted: Date, name: String, login: String?, address: String?, said: HotlineServerText.Said, isHidden: Bool = false) {
     self.id = id
     self.posted = posted
     self.name = name
     self.login = login
     self.address = address
     self.said = said
+    self.isHidden = isHidden
+  }
+
+  /// Who posted it, as the server's activity knows them: by their account, or for a guest, where
+  /// they posted from, or nil if neither was kept.
+  public var visitor: HotlineServerVisitor.ID? {
+    if let login = self.login, HotlineServerAccount.key(for: login) != HotlineServerAccount.key(for: HotlineServer.guestLogin) {
+      return HotlineServerVisitor.account(login)
+    }
+    return self.address.map(HotlineServerVisitor.address)
+  }
+
+  /// Whether whoever made it can be banned, by where they posted it from, which this Mac never
+  /// can be.
+  public var canBeBanned: Bool {
+    guard let address = self.address, self.visitor != nil else {
+      return false
+    }
+    return !HotlineServerGate.isLoopback(address)
   }
 
   /// What it says, with newlines for its line breaks.

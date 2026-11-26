@@ -7,6 +7,7 @@ enum HostSettingsPage: Hashable {
   case audience
   case appearance
   case files
+  case board
   case news
   case advanced
 }

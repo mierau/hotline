@@ -1,26 +1,89 @@
 import SwiftUI
 
-/// Writing a post for the board, across all of the sheet, as a post is across the board, with your
-/// name and icon at the top as everyone's are, so it's your post as it'll be. The board shows
+/// Writing a post for the board of the server you're on, as yourself, with your name and icon at
+/// the top as everyone's are. Once it's posted, the board goes to it. See `BoardPostSheet`.
+struct MessageBoardEditorView: View {
+  @Environment(HotlineState.self) private var model: HotlineState
+
+  var body: some View {
+    @Bindable var model = self.model
+    BoardPostSheet(text: $model.boardDraft, placeholder: self.placeholder) {
+      UserIconView(iconID: self.model.ownIconID)
+      Text(self.model.ownUser?.name ?? Prefs.shared.username)
+        .fontWeight(.semibold)
+        .lineLimit(1)
+    } post: { text in
+      do {
+        try await self.model.postToMessageBoard(text: text)
+      } catch HotlineClientError.timeout {
+        // A server that never said may have posted it anyway, and then it went.
+        guard await self.isOnBoard(text) else {
+          throw HotlineClientError.timeout
+        }
+      }
+    } posted: { text in
+      // Yours, at the top, as the board shows it, or what's at the top if it's gone by another name.
+      Task {
+        let _ = try? await self.model.getMessageBoard()
+        let posted = self.model.messageBoard.first(where: { $0.body == text }) ?? self.model.messageBoard.first
+        self.model.boardPostToReveal = posted?.reference
+      }
+    }
+  }
+
+  /// What the post says before anything's written in it: who it's for, by the server's name, as the
+  /// window has it, or else the board.
+  private var placeholder: String {
+    self.model.serverTitle.isBlank ? "Write a post for the board…" : "Write a post for \(self.model.serverTitle)…"
+  }
+
+  /// Whether a post that the server never answered for is on the board anyway, as some servers
+  /// post without saying so, and posting it again would put it there twice.
+  private func isOnBoard(_ text: String) async -> Bool {
+    guard (try? await self.model.getMessageBoard()) != nil else {
+      return false
+    }
+    return self.model.messageBoard.contains { $0.body == text }
+  }
+}
+
+/// Writing a post for a board, across all of the sheet, as a post is across the board, with who
+/// it's from at the top, as the board will show them, so it's the post as it'll be. The board shows
 /// Markdown's bold, italic, underline, strikethrough, code, code blocks, links, headings, quotes and
 /// lists, and so does what you write, as you write it, with the marks kept but faint, and code
 /// blocks colored as chat colors them. The buttons at the bottom on the left, and their keys, put
 /// the marks around what's selected, or take them away, as they do for a private message. A picture
 /// dropped in becomes a drawing of it, in characters, as ASCII art. Cancel throws away what's
-/// written, and asks first, once you've written something. A post is only as long as a Hotline
-/// field holds, and near that, it says how much more there's room for, beside Cancel.
-struct MessageBoardEditorView: View {
+/// written, and asks first, once you've written something. A post is only as long as the board
+/// takes, and near that, it says how much more there's room for, beside Cancel. If it isn't posted,
+/// it says why, when the board said, and it's still here to try again.
+///
+/// It's yours on a server you're on, or your own server's, from Settings.
+struct BoardPostSheet<Poster: View>: View {
   @Environment(\.dismiss) private var dismiss
-  @Environment(HotlineState.self) private var model: HotlineState
+
+  @Binding var text: String
+  /// What it says before anything's written in it.
+  let placeholder: String
+  /// The most a post can be, in bytes, on the board it's for.
+  var limit = Markdown.maximumLength
+  /// Who it's from, as the board will show them, at the top of it.
+  @ViewBuilder let poster: () -> Poster
+  /// Posts what's written, or throws why it wasn't.
+  let post: (String) async throws -> Void
+  /// Once it's posted, with what it says.
+  var posted: (String) -> Void = { _ in }
 
   /// How far in from the sheet's edges the post is, as far as a post on the board is in from its
   /// card's.
-  private static let inset = NSSize(width: 24, height: 24)
+  private static var inset: NSSize {
+    NSSize(width: 24, height: 24)
+  }
 
   @State private var editor = MarkdownEditor()
   @State private var posting: Bool = false
   @State private var failed: Bool = false
-  /// Why the server turned the post away, when it said, to say so.
+  /// Why it wasn't posted, when the board said, to say so.
   @State private var refusal: String?
   /// What it opened with, like a quote, which isn't something you've written.
   @State private var openedWith = ""
@@ -34,21 +97,19 @@ struct MessageBoardEditorView: View {
   @State private var shown = ShownSize()
 
   /// As small as there's room for the post in.
-  private static let smallest = CGSize(width: 440, height: 380)
+  private static var smallest: CGSize {
+    CGSize(width: 440, height: 380)
+  }
 
   var body: some View {
-    @Bindable var model = self.model
-    let post = MessageBoardPost.cleaned(self.model.boardDraft)
-    let room = Markdown.maximumLength - post.utf8.count
+    let post = MessageBoardPost.cleaned(self.text)
+    let room = self.limit - post.utf8.count
 
     // The post, as it'll be on the board, which is all there is to say what it's for: its header,
     // as tall as the board's, and what it says, under it, to the bottom bar, with its formatting.
     VStack(spacing: 0) {
       HStack(spacing: 8) {
-        UserIconView(iconID: self.model.ownIconID)
-        Text(self.model.ownUser?.name ?? Prefs.shared.username)
-          .fontWeight(.semibold)
-          .lineLimit(1)
+        self.poster()
         Spacer()
         // When it is, or if it didn't go through, that it didn't.
         if self.failed {
@@ -66,9 +127,9 @@ struct MessageBoardEditorView: View {
       .padding(.horizontal, Self.inset.width)
       .serverBackground(.postHeader)
 
-      PostEditor(text: $model.boardDraft, controller: self.editor, inset: Self.inset)
+      PostEditor(text: self.$text, controller: self.editor, inset: Self.inset)
         .overlay(alignment: .topLeading) {
-          if self.model.boardDraft.isEmpty {
+          if self.text.isEmpty {
             Text(self.placeholder)
               .foregroundStyle(.tertiary)
               .padding(.horizontal, Self.inset.width)
@@ -88,10 +149,10 @@ struct MessageBoardEditorView: View {
     // As big as it's meant to be, as above.
     .presentationSizing(.fitted)
     .onAppear {
-      self.openedWith = self.model.boardDraft
+      self.openedWith = self.text
     }
     .discardConfirmation("Discard this post?", isPresented: self.$confirmingDiscard, discard: self.discard)
-    // Why the server turned it away, as it's for them to put right: shorten it, or wait.
+    // Why it was turned away, as it's for you to put right: shorten it, or wait.
     .alert("Your post wasn’t posted", isPresented: Binding {
       self.refusal != nil
     } set: { shown in
@@ -118,8 +179,8 @@ struct MessageBoardEditorView: View {
       }
 
       ToolbarItem(placement: .cancellationAction) {
-        PostCancelButton(room: room, what: "A post") {
-          if self.model.boardDraft.isWritten(besides: self.openedWith) {
+        PostCancelButton(room: room, what: "A post", most: self.limit) {
+          if self.text.isWritten(besides: self.openedWith) {
             self.confirmingDiscard = true
           }
           else {
@@ -130,7 +191,7 @@ struct MessageBoardEditorView: View {
 
       ToolbarItem(placement: .confirmationAction) {
         Button("Post") {
-          self.post()
+          self.send()
         }
         .buttonStyle(.borderedProminent)
         // Return is for new lines.
@@ -141,31 +202,16 @@ struct MessageBoardEditorView: View {
     }
   }
 
-  /// What the post says before anything's written in it: who it's for, by the server's name, as the
-  /// window has it, or else the board.
-  private var placeholder: String {
-    self.model.serverTitle.isBlank ? "Write a post for the board…" : "Write a post for \(self.model.serverTitle)…"
-  }
-
   /// Throws away what's written, and puts the sheet away.
   private func discard() {
-    self.model.boardDraft = ""
+    self.text = ""
     self.dismiss()
   }
 
-  /// Whether a post that the server never answered for is on the board anyway, as some servers
-  /// post without saying so, and posting it again would put it there twice.
-  private func isOnBoard(_ text: String) async -> Bool {
-    guard (try? await self.model.getMessageBoard()) != nil else {
-      return false
-    }
-    return self.model.messageBoard.contains { $0.body == text }
-  }
-
-  /// Posts it, and once it's on the board, goes to it there. If it doesn't go through, it's still
-  /// here to try again.
-  private func post() {
-    let text = MessageBoardPost.cleaned(self.model.boardDraft)
+  /// Posts it, and once it's on the board, puts the sheet away. If it doesn't go through, it's
+  /// still here to try again, saying why, when the board said.
+  private func send() {
+    let text = MessageBoardPost.cleaned(self.text)
     guard !text.isEmpty else {
       return
     }
@@ -176,33 +222,25 @@ struct MessageBoardEditorView: View {
     }
     Task {
       do {
-        try await self.model.postToMessageBoard(text: text)
+        try await self.post(text)
       }
       catch {
-        // A server that never said may have posted it anyway, and then it went.
-        var wentAnyway = false
-        if case HotlineClientError.timeout = error {
-          wentAnyway = await self.isOnBoard(text)
+        self.posting = false
+        withAnimation(.easeOut(duration: 0.15)) {
+          self.failed = true
         }
-        if !wentAnyway {
-          self.posting = false
-          withAnimation(.easeOut(duration: 0.15)) {
-            self.failed = true
-          }
-          if case HotlineClientError.serverError(_, let message?) = error, !message.isEmpty {
-            self.refusal = message
-          }
-          return
+        if case HotlineClientError.serverError(_, let message?) = error, !message.isEmpty {
+          self.refusal = message
         }
+        else if let reason = (error as? LocalizedError)?.errorDescription, !reason.isEmpty {
+          self.refusal = reason
+        }
+        return
       }
-      self.model.boardDraft = ""
+      self.text = ""
       self.posting = false
       self.dismiss()
-
-      // Yours, at the top, as the board shows it, or what's at the top if it's gone by another name.
-      let _ = try? await self.model.getMessageBoard()
-      let posted = self.model.messageBoard.first(where: { $0.body == text }) ?? self.model.messageBoard.first
-      self.model.boardPostToReveal = posted?.reference
+      self.posted(text)
     }
   }
 }

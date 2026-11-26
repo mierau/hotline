@@ -4,8 +4,10 @@ import Foundation
 /// The message board: its posts, the newest first, as one piece of text, and each new one sent to
 /// everyone who can read the board as it's posted, as classic servers do.
 extension HotlineServer {
+  /// What anyone who reads the board, or posts to it, is told while it's off.
+  static let boardIsOff = "This server's message board is off."
   /// The most a post can be, in bytes, as 1.9 takes.
-  static let boardPostLimit = 8_192
+  public static let boardPostLimit = 8_192
   /// How many posts, or articles, someone can make one after another, and then how many a second.
   static let postBurst = 3
   static let postsPerSecond = 0.1
@@ -21,6 +23,10 @@ extension HotlineServer {
     guard let session = self.sessions[id] else {
       return
     }
+    guard self.configuration.hasMessageBoard else {
+      self.replyError(to: request, in: id, Self.boardIsOff)
+      return
+    }
     guard session.access.contains(.canReadMessageBoard) else {
       self.replyError(to: request, in: id, "You can't read the message board on this server.")
       return
@@ -31,7 +37,7 @@ extension HotlineServer {
     let limit = HotlineTransactionField.maximumDataSize
     var board = Data()
     var before: Int64?
-    reading: while let page = try? await self.database.boardPosts(limit: Self.boardPage, before: before), !page.isEmpty {
+    reading: while let page = try? await self.database.boardPosts(limit: Self.boardPage, before: before, includingHidden: false), !page.isEmpty {
       for post in page {
         let text = post.boardText(for: encoding, hidingWords: hidesWords)
         guard board.count + text.count <= limit else {
@@ -57,6 +63,10 @@ extension HotlineServer {
   /// is answered, as Hotline asks for the board straight after, and would show it twice otherwise.
   func postToBoard(_ request: HotlineTransaction, from id: Int) async {
     guard let session = self.sessions[id] else {
+      return
+    }
+    guard self.configuration.hasMessageBoard else {
+      self.replyError(to: request, in: id, Self.boardIsOff)
       return
     }
     guard session.access.contains(.canPostMessageBoard) else {
@@ -100,11 +110,106 @@ extension HotlineServer {
 
   // MARK: - For the App
 
+  /// Posts to the board as the server's host, from the app, by `name`, or the server's own name
+  /// if that's blank: tidied as anyone's post is, and no longer than one can be, but held to no
+  /// posting pace. It goes at the top, and to everyone who can read the board, while it's on.
+  /// It's given back as it's kept.
+  @discardableResult
+  public func postToBoard(_ text: String, as name: String) async throws -> HotlineServerBoardPost {
+    let said = HotlineServerBoardPost.unforgeable(HotlineServerText.Said(HotlineServerText.text(text)))
+    guard !said.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw BoardEditFailure.empty
+    }
+    guard said.text.utf8.count <= Self.boardPostLimit else {
+      throw BoardEditFailure.tooLong
+    }
+    let given = HotlineServerText.name(name).trimmingCharacters(in: .whitespaces)
+    let name = given.isEmpty ? self.configuration.name : given
+    let post = try await self.database.addBoardPost(name: name, login: nil, address: nil, said: said)
+    if self.configuration.hasMessageBoard {
+      for reader in self.activeSessions() where reader.access.contains(.canReadMessageBoard) {
+        var notice = self.newTransaction(.newMessage)
+        notice.setFieldData(type: .data, val: post.boardText(for: reader.textEncoding, hidingWords: self.configuration.hidesOffensiveWords))
+        self.send(notice, to: reader)
+      }
+    }
+    self.activity.note(HotlineServerActivity(kind: .boardPost, visitor: HotlineServerVisitor.host, name: name.isEmpty ? nil : name, detail: HotlineServerText.kept(said.text)))
+    return post
+  }
+
   /// Takes a post off the board, as the server's host can, noting whose it was and what it said.
   /// Clients see it gone when they next read the board.
   public func deleteBoardPost(_ post: HotlineServerBoardPost) async throws {
     try await self.database.deleteBoardPost(id: post.id)
     self.activity.note(HotlineServerActivity(kind: .boardPostDeleted, detail: HotlineServerActivity.detail(post.name, post.said.text), actor: HotlineServerVisitor.host))
+  }
+
+  /// Changes what a post says, as the server's host can, as 1.9's hosts did in the board's file,
+  /// keeping who posted it and when, and noting whose it was. It's tidied as anyone's post is, so
+  /// it can't look like another post. Clients see the change when they next read the board. It's
+  /// given back as it is now, or nil if it's no longer on the board.
+  public func editBoardPost(_ post: HotlineServerBoardPost, text: String) async throws -> HotlineServerBoardPost? {
+    let said = HotlineServerBoardPost.unforgeable(HotlineServerText.Said(HotlineServerText.text(text)))
+    guard !said.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw BoardEditFailure.empty
+    }
+    guard said.text.utf8.count <= Self.boardPostLimit else {
+      throw BoardEditFailure.tooLong
+    }
+    // Unchanged, it stays as it was, with the bytes a classic client wrote it in.
+    guard said.text != post.said.text else {
+      return post
+    }
+    guard let edited = try await self.database.updateBoardPost(id: post.id, said: said) else {
+      return nil
+    }
+    // One entry for a post edited over and over, as it's saved as it's written, saying what it says
+    // now.
+    self.activity.count(.boardPostEdited, visitor: nil, key: "post \(post.id)", lull: .seconds(300)) { entry in
+      entry.detail = HotlineServerActivity.detail(post.name, said.text)
+      entry.actor = HotlineServerVisitor.host
+    }
+    return edited
+  }
+
+  /// Why a post couldn't be changed.
+  public enum BoardEditFailure: LocalizedError, Equatable {
+    /// There's nothing left in it. Deleting it is how it's taken off.
+    case empty
+    /// It's longer than `boardPostLimit`.
+    case tooLong
+
+    public var errorDescription: String? {
+      switch self {
+      case .empty: "A post needs something in it. To take it off the board, delete it."
+      case .tooLong: "Posts can be up to \(HotlineServer.boardPostLimit.formatted()) bytes."
+      }
+    }
+  }
+
+  /// Hides a post from everyone, as the server's host can, keeping it, for them, and the activity,
+  /// or shows it again, noting whose it is. Clients see it gone, or back, when they next read the
+  /// board. It's given back as it is now, or nil if it's no longer on the board.
+  public func hideBoardPost(_ post: HotlineServerBoardPost, _ hidden: Bool) async throws -> HotlineServerBoardPost? {
+    guard post.isHidden != hidden else {
+      return post
+    }
+    guard let changed = try await self.database.setBoardPostHidden(id: post.id, hidden) else {
+      return nil
+    }
+    self.activity.note(HotlineServerActivity(kind: hidden ? .boardPostHidden : .boardPostShown, detail: HotlineServerActivity.detail(post.name, post.said.text), actor: HotlineServerVisitor.host))
+    return changed
+  }
+
+  /// Takes every post `visitor` made off the board, as when they're banned for what they posted,
+  /// noting each, and says how many there were.
+  @discardableResult
+  public func deleteBoardPosts(by visitor: HotlineServerVisitor.ID) async throws -> Int {
+    let theirs = try await self.database.boardPosts().filter { $0.visitor == visitor }
+    for post in theirs {
+      try await self.deleteBoardPost(post)
+    }
+    return theirs.count
   }
 
   /// Takes every post off the board, as the server's host can, noting how many there were.

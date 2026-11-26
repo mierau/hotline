@@ -42,6 +42,18 @@ extension ServerHost: AccountManaging {
     try await self.prepare().deleteAccount(login: login)
   }
 
+  /// Guests' account, as the account screens have it, for what guests can do to be shown, and
+  /// changed, where it matters, or nil if it can't be read.
+  func guestAccount() async -> HotlineAccount? {
+    guard let server = try? await self.prepare(), let account = try? await server.database.account(login: HotlineServer.guestLogin) else {
+      return nil
+    }
+    var listed = HotlineAccount(account.name, account.login, account.access)
+    listed.password = ""
+    listed.persisted = true
+    return listed
+  }
+
   /// A password's hash, worked out on the server's threads, or nil for no password.
   private static func hash(_ password: String?) async throws -> HotlineServerPassword? {
     guard let password, !password.isEmpty else {
