@@ -126,8 +126,6 @@ extension HotlineServer {
   struct FolderUpload: Sendable {
     let name: String
     let path: HotlineServerShare.Path
-    /// Whether it adds to a folder of its name that's there already.
-    let merging: Bool
     /// How many things in it the client said it's sending, folders and files.
     let count: Int
     let shownPath: String

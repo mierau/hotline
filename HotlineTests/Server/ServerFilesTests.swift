@@ -18,7 +18,7 @@ struct ServerFilesTests {
     try shared.file(".secret")
     try shared.file("Icon\r")
     try shared.file("Hidden by Finder.txt", invisible: true)
-    try shared.file(".Movie.mov.hotline-upload", "Half a mov")
+    ServerTransfersTests.mark(try shared.file(".Movie.mov.hotline-upload", "Half a mov"), as: "address 10.0.0.9")
     try shared.pipe("Pipe")
     try shared.link("Link", to: "Pictures")
     try shared.link("Escape", to: "/private/etc")

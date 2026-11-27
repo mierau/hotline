@@ -201,7 +201,8 @@ struct ServerAuditTests {
 
     #expect(try await ada.client.getFileList(path: ["Drop Box"]).map(\.name) == ["Mine.txt"])
     #expect(try await bea.client.getFileList(path: ["Drop Box"]).isEmpty)
-    await ServerFilesTests.expect("That file or folder can't be found.") {
+    // Told only that the name's taken, as a new one of it would be.
+    await ServerFilesTests.expect("Something with that name is already there.") {
       _ = try await bea.client.uploadFile(name: "Mine.txt", path: ["Drop Box"], size: 0, resuming: true)
     }
     await ServerFilesTests.expect("Something with that name is already there.") {
@@ -213,6 +214,8 @@ struct ServerAuditTests {
   @Test func aFolderUploadCantReachIntoADropBoxInsideWhatItAddsTo() async throws {
     let shared = try SharedFolder()
     try shared.file("Uploads/Class/Drop Box/Grades.txt", "A+")
+    // From an upload of the guest's that stopped, as guests from this Mac are.
+    ServerTransfersTests.mark(shared.folder.appending(path: "Uploads/Class"), as: "address 127.0.0.1")
     let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
@@ -234,6 +237,8 @@ struct ServerAuditTests {
     let shared = try SharedFolder()
     let partial = try shared.file("Uploads/Album/.Two.bin.hotline-upload", data: ServerTransfersTests.bytes(1_000))
     _ = setxattr(partial.path(percentEncoded: false), HotlineServerShare.uploaderName, "address 10.0.0.9", 16, 0, 0)
+    // In a folder from an upload of the guest's that stopped, as guests from this Mac are.
+    ServerTransfersTests.mark(shared.folder.appending(path: "Uploads/Album"), as: "address 127.0.0.1")
     let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()

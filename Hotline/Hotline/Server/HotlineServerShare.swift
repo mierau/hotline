@@ -376,8 +376,8 @@ public final class HotlineServerShare: Sendable {
     var items: [Item] = []
     var partial: [Item] = []
     let staleBefore = Date.now.addingTimeInterval(-Self.partialKeptFor)
-    // An upload that hasn't finished, under the name it'll have, unless it's stale, or someone
-    // else's in a drop box they can't see into.
+    // An upload that hasn't finished, under the name it'll have, unless it's stale, no one's marked
+    // it, or it's someone else's in a drop box they can't see into.
     func addPartial(_ name: String, final: String) {
       guard let opened = self.open(name, in: folder.fd), opened.kind == .file,
             var item = self.item(opened.file, kind: .file, named: final) else {
@@ -393,8 +393,10 @@ public final class HotlineServerShare: Sendable {
         }
         return
       }
-      // In a drop box, only whoever started it sees it, to pick it up again.
-      if onlyPartial, Self.uploader(of: opened.file.fd) != asker.person {
+      // One no one's marked can't be picked up again, so it isn't shown, and one sent by its name
+      // takes its place. In a drop box, only whoever started it sees it, to pick it up again.
+      let uploader = Self.uploader(of: opened.file.fd)
+      if uploader == nil || (onlyPartial && uploader != asker.person) {
         return
       }
       item.isPartial = true
@@ -670,8 +672,10 @@ public final class HotlineServerShare: Sendable {
   /// allowed, an account that can upload, and, unless it can upload anywhere, a folder for
   /// uploads, as classic servers have it, which the shared folder itself never is. Into a drop
   /// box is fine, but not anywhere inside one, for someone who can't see into them. Nothing's
-  /// ever replaced. One picked up again, `resuming`, has to be theirs, with some of it there.
-  func incoming(named name: String, in path: Path, resuming: Bool, folder: Bool = false, merging: Bool = false, as asker: Asker) throws -> Incoming {
+  /// ever replaced. Only an upload that's marked as theirs and hasn't finished is picked up again:
+  /// a file's, when that's asked, with `resuming`, or a folder's, whether or not it's asked, as
+  /// there's no starting a folder over.
+  func incoming(named name: String, in path: Path, resuming: Bool, folder: Bool = false, as asker: Asker) throws -> Incoming {
     let place = try self.place(path, as: asker)
     if place.isInsideDropBox, !asker.seesDropBoxes {
       throw HotlineServerShareFailure.dropBox
@@ -689,13 +693,12 @@ public final class HotlineServerShare: Sendable {
     }
     var info = stat()
     if fstatat(place.folder.fd, diskName, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-      // In a drop box they can't see into, all anyone's told is that the name's taken.
-      if place.isDropBox, !asker.seesDropBoxes {
-        throw HotlineServerShareFailure.exists
-      }
-      // Only a folder's added to, and only when that's asked, as classic servers have it, and
-      // never one Finder hides.
-      guard folder, merging, info.st_mode & S_IFMT == S_IFDIR, !Self.isHidden(diskName, in: place.folder.fd) else {
+      // Only a folder upload of theirs that hasn't finished is added to, passing by what's in it
+      // already. Anything else has the name, and in a drop box they can't see into, that's all
+      // they're told.
+      guard folder, info.st_mode & S_IFMT == S_IFDIR,
+            let there = Open(openat(place.folder.fd, diskName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)),
+            Self.isUnfinished(there, by: asker) else {
         throw HotlineServerShareFailure.exists
       }
       // Adding to a drop box would tell what's in it.
@@ -707,13 +710,18 @@ public final class HotlineServerShare: Sendable {
       throw HotlineServerShareFailure.notFound
     }
     // Someone else's upload of it that hasn't finished is theirs to pick up again.
-    if !resuming, !folder, let old = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false), !Self.isTheirs(old, asker) {
+    if !resuming, !folder, let old = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false), Self.isSomeoneElses(old, asker) {
       throw HotlineServerShareFailure.exists
     }
     var resume: HotlineFileResumeData?
     if resuming {
-      guard let partial = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false), Self.isTheirs(partial, asker) else {
+      // Only by whoever started it. Someone else's has the name, and one no one's marked isn't
+      // shown, as no one can pick it up.
+      guard let partial = Self.openPartial(Self.partialName(for: diskName), in: place.folder.fd, writing: false) else {
         throw HotlineServerShareFailure.notFound
+      }
+      guard Self.isTheirs(partial, asker) else {
+        throw Self.isSomeoneElses(partial, asker) ? HotlineServerShareFailure.exists : HotlineServerShareFailure.notFound
       }
       resume = Self.resumeData(of: partial)
     }
@@ -741,21 +749,14 @@ public final class HotlineServerShare: Sendable {
   }
 
   /// Opens the file an upload's written to, once it's checked again that the upload's allowed.
-  /// A new one starts from nothing, letting go of any of theirs that didn't finish, but not of one
-  /// someone else started, or one that's being written. One picked up again, from `resume`, has to
-  /// have just what it was said to.
+  /// A new one starts from nothing, letting go of any of theirs that didn't finish, or one no one
+  /// marked, but not of one someone else started, or one that's being written. One picked up
+  /// again, from `resume`, has to have just what it was said to.
   func receiving(named name: String, in path: Path, resume: HotlineFileResumeData?, as asker: Asker) throws -> Receiving {
     try self.changing.withLock {
       let incoming = try self.incoming(named: name, in: path, resuming: resume != nil, as: asker)
-      let partialName = Self.partialName(for: incoming.diskName)
-      if resume == nil, let old = Self.openPartial(partialName, in: incoming.folder.fd, writing: false) {
-        guard Self.isTheirs(old, asker) else {
-          throw HotlineServerShareFailure.exists
-        }
-        guard flock(old.fd, LOCK_EX | LOCK_NB) == 0 else {
-          throw HotlineServerShareFailure.busy
-        }
-        unlinkat(incoming.folder.fd, partialName, 0)
+      if resume == nil {
+        try self.letGoOfPartial(incoming.diskName, in: incoming.folder, as: asker)
       }
       return try self.openReceiving(incoming.diskName, in: incoming.folder, shownPath: incoming.shownPath, resume: resume, as: asker)
     }
@@ -765,8 +766,27 @@ public final class HotlineServerShare: Sendable {
   /// found, as it goes.
   func receiving(_ diskName: String, in folder: Open, shownPath: String, resume: HotlineFileResumeData?, as asker: Asker) throws -> Receiving {
     try self.changing.withLock {
-      try self.openReceiving(diskName, in: folder, shownPath: shownPath, resume: resume, as: asker)
+      if resume == nil {
+        try self.letGoOfPartial(diskName, in: folder, as: asker)
+      }
+      return try self.openReceiving(diskName, in: folder, shownPath: shownPath, resume: resume, as: asker)
     }
+  }
+
+  /// Lets go of an upload of `diskName` into `folder` that didn't finish, for a new one to start
+  /// from nothing: theirs, or one no one marked, but never someone else's, or one being written.
+  private func letGoOfPartial(_ diskName: String, in folder: Open, as asker: Asker) throws {
+    let partialName = Self.partialName(for: diskName)
+    guard let old = Self.openPartial(partialName, in: folder.fd, writing: false) else {
+      return
+    }
+    guard !Self.isSomeoneElses(old, asker) else {
+      throw HotlineServerShareFailure.exists
+    }
+    guard flock(old.fd, LOCK_EX | LOCK_NB) == 0 else {
+      throw HotlineServerShareFailure.busy
+    }
+    unlinkat(folder.fd, partialName, 0)
   }
 
   /// Opens the file an upload of `diskName` into `folder` is written to, locked while it's
@@ -835,14 +855,18 @@ public final class HotlineServerShare: Sendable {
   static let minimumFree: Int64 = 1024 * 1024 * 1024
   /// How long an upload that didn't finish is kept to be picked up again.
   static let partialKeptFor: TimeInterval = 7 * 86_400
-  /// The extended attribute an upload that hasn't finished is marked with, saying who started it.
+  /// The extended attribute an upload that hasn't finished is marked with, saying who started it:
+  /// the hidden file a file's written to, or the folder a folder upload made. It's only ever on
+  /// this Mac's disk, and it comes off once all of it's in.
   static let uploaderName = "co.goodmake.hotline.uploader"
 
-  /// Who started the upload that hasn't finished open as `fd`, or nil for one no one's marked.
+  /// Who started the upload that hasn't finished open as `fd`, a file, or a folder a folder upload
+  /// made, or nil for one no one's marked, as with one made in Finder. A mark that's empty is no
+  /// one's too, so someone who somehow has no name is never taken for someone else.
   static func uploader(of fd: Int32) -> String? {
     var bytes = [UInt8](repeating: 0, count: 1_024)
     let size = fgetxattr(fd, Self.uploaderName, &bytes, bytes.count, 0, 0)
-    guard size >= 0 else {
+    guard size > 0 else {
       return nil
     }
     return String(decoding: bytes.prefix(size), as: UTF8.self)
@@ -853,10 +877,31 @@ public final class HotlineServerShare: Sendable {
     _ = bytes.withUnsafeBytes { fsetxattr(fd, Self.uploaderName, $0.baseAddress, bytes.count, 0, 0) }
   }
 
-  /// Whether an upload that hasn't finished is `asker`'s to pick up again, or start over: theirs,
-  /// or one no one's marked, as a classic server's would be.
+  /// Whether an upload that hasn't finished is `asker`'s to pick up again: marked as theirs. One
+  /// no one's marked, from a disk that can't keep the mark, or that lost it, is never picked up,
+  /// though a new one of its name takes its place.
   static func isTheirs(_ partial: Open, _ asker: Asker) -> Bool {
-    Self.uploader(of: partial.fd).map { $0 == asker.person } ?? true
+    Self.uploader(of: partial.fd) == asker.person
+  }
+
+  /// Whether an upload that hasn't finished is someone else's: marked, but not as `asker`'s.
+  static func isSomeoneElses(_ partial: Open, _ asker: Asker) -> Bool {
+    Self.uploader(of: partial.fd).map { $0 != asker.person } ?? false
+  }
+
+  /// Whether `folder` was made by a folder upload of `asker`'s that hasn't all come yet: marked as
+  /// theirs, and worked on in the last week, as an unfinished file's kept, after which it's as
+  /// finished as it'll be. Never one Finder hides.
+  static func isUnfinished(_ folder: Open, by asker: Asker, now: Date = .now) -> Bool {
+    var info = stat()
+    guard fstat(folder.fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, !Self.isHidden(folder),
+          Self.uploader(of: folder.fd) == asker.person else {
+      return false
+    }
+    // Marking it again as it's picked up changes it, so this is when it last was, or when what's
+    // in it last changed.
+    let changed = Date(timeIntervalSince1970: TimeInterval(info.st_ctimespec.tv_sec))
+    return changed >= now.addingTimeInterval(-Self.partialKeptFor)
   }
 
   /// How much of each fork an upload that hasn't finished has.
@@ -1003,11 +1048,31 @@ public final class HotlineServerShare: Sendable {
   }
 
   /// Opens the folder a folder upload goes into, once it's checked again that the upload's
-  /// allowed, making it if it isn't there yet.
-  func receivingFolder(named name: String, in path: Path, merging: Bool, as asker: Asker) throws -> (folder: Open, shownPath: String) {
+  /// allowed, making it if it isn't there yet, and says whether it was made. `marking` it, for
+  /// one with things to come, marks it as theirs until they've all come, so if the upload stops,
+  /// they can pick it up again, and only they can.
+  func receivingFolder(named name: String, in path: Path, marking: Bool, as asker: Asker) throws -> (folder: Open, shownPath: String, isNew: Bool) {
     try self.changing.withLock {
-      let incoming = try self.incoming(named: name, in: path, resuming: false, folder: true, merging: merging, as: asker)
-      return (try self.makeFoldersNow([incoming.diskName], in: incoming.folder, as: asker).folder, incoming.shownPath)
+      let incoming = try self.incoming(named: name, in: path, resuming: false, folder: true, as: asker)
+      let made = try self.makeFoldersNow([incoming.diskName], in: incoming.folder, as: asker)
+      let isNew = made.made > 0
+      // The very folder that was checked, still theirs.
+      guard isNew || Self.isUnfinished(made.folder, by: asker) else {
+        throw HotlineServerShareFailure.exists
+      }
+      if marking {
+        // Again, for one picked up, which starts its week over.
+        Self.setUploader(asker.person, on: made.folder.fd)
+      }
+      return (made.folder, incoming.shownPath, isNew)
+    }
+  }
+
+  /// Takes the mark off a folder a folder upload made, once everything in it's come, as it's
+  /// finished.
+  func finished(folder: Open) {
+    self.changing.withLock {
+      _ = fremovexattr(folder.fd, Self.uploaderName, 0)
     }
   }
 
@@ -1059,7 +1124,8 @@ public final class HotlineServerShare: Sendable {
   }
 
   /// What a folder upload does about `diskName` in `folder`. Someone else's upload that hasn't
-  /// finished, or one being written, is passed by, as one that's there.
+  /// finished, or one being written, is passed by, as one that's there. One no one marked is
+  /// taken all over again, as no one can pick it up.
   func arrival(of diskName: String, in folder: Open, as asker: Asker) -> Arrival {
     self.changing.withLock {
       var info = stat()
@@ -1069,11 +1135,11 @@ public final class HotlineServerShare: Sendable {
       guard let partial = Self.openPartial(Self.partialName(for: diskName), in: folder.fd, writing: false) else {
         return .new
       }
-      guard Self.isTheirs(partial, asker), flock(partial.fd, LOCK_EX | LOCK_NB) == 0 else {
+      guard !Self.isSomeoneElses(partial, asker), flock(partial.fd, LOCK_EX | LOCK_NB) == 0 else {
         return .there
       }
       flock(partial.fd, LOCK_UN)
-      return .partly(Self.resumeData(of: partial))
+      return Self.isTheirs(partial, asker) ? .partly(Self.resumeData(of: partial)) : .new
     }
   }
 

@@ -173,6 +173,7 @@ struct ServerTransfersTests {
   @Test func uploadsGoOnlyWhereTheyreAllowedAndNeverOverAnything() async throws {
     let shared = try SharedFolder()
     try shared.file("Uploads/Taken.txt")
+    try shared.file("Uploads/Made in Finder/Thing.txt")
     try shared.file("Drop Box/Inner/Deep.txt")
     try shared.file("Other/Thing.txt")
     let local = try await Self.serve(shared) { $0.files.uploads = .init(atOnce: 0, atOncePerPerson: 0) }
@@ -187,6 +188,15 @@ struct ServerTransfersTests {
     #expect(try await guest.client.uploadFile(name: "New.txt", path: ["Drop Box"], size: 100) != nil)
     // Into a drop box, but not anywhere inside one.
     await ServerFilesTests.expect("You can't see inside drop boxes.") { _ = try await guest.client.uploadFile(name: "New.txt", path: ["Drop Box", "Inner"], size: 100) }
+    // A folder that's there isn't added to, when it isn't from an upload of theirs that stopped,
+    // as one made in Finder isn't, asked or not.
+    for (name, path) in [("Made in Finder", ["Uploads"]), ("Inner", ["Drop Box"])] {
+      for resuming in [true, false] {
+        await ServerFilesTests.expect("Something with that name is already there.") {
+          _ = try await guest.client.uploadFolder(name: name, path: path, fileCount: 1, totalSize: 100, resuming: resuming)
+        }
+      }
+    }
     // Nothing's replaced, and two never go to one place.
     await ServerFilesTests.expect("Something with that name is already there.") { _ = try await guest.client.uploadFile(name: "Taken.txt", path: ["Uploads"], size: 100) }
     await ServerFilesTests.expect("That file is already being uploaded.") { _ = try await guest.client.uploadFile(name: "New.txt", path: ["Uploads"], size: 100) }
@@ -609,29 +619,151 @@ struct ServerTransfersTests {
     #expect(activity.contains { $0.kind == .uploaded && $0.transfer?.path == "Uploads/Album" && $0.transfer?.isFolder == true })
   }
 
-  @Test func aFolderUploadAddsToOneThatsThereOnlyWhenAskedAndPicksUpWhatsPartlyThere() async throws {
+  @Test func aFolderUploadThatStopsIsPickedUpOnlyByWhoeverStartedIt() async throws {
     let shared = try SharedFolder()
+    try FileManager.default.createDirectory(at: shared.folder.appending(component: "Uploads"), withIntermediateDirectories: true)
+    let addresses = TestAddresses()
+    let local = try await Self.serve(shared, addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "10.0.0.1"
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    addresses.current = "10.0.0.2"
+    let bea = try await local.connect(name: "Bea")
+    defer { Task { await bea.disconnect() } }
+    let here = try SharedFolder()
     let two = Self.bytes(120_000)
-    try shared.file("Uploads/Album/One.txt", "kept as it is")
-    try shared.file("Uploads/Album/.Two.bin.hotline-upload", data: two.prefix(50_000))
+    let one = try HotlineFlattenedFile(file: try here.file("Album/One.txt", "one"))
+    let partly = try HotlineFlattenedFile(file: try here.file("Album/Two.bin", data: two))
+    let album = here.folder.appending(component: "Album")
+
+    // Ada's, which stops partway through its second file.
+    addresses.current = "10.0.0.1"
+    let reference = try #require(try await ada.client.uploadFolder(name: "Album", path: ["Uploads"], fileCount: 2, totalSize: 200_000))
+    let socket = try await Self.transfer(reference, on: local)
+    #expect(try await socket.read(2) == HotlineServer.folderAction(.nextFile))
+    try await socket.write(ServerAuditTests.folderItem(["One.txt"], isFolder: false))
+    #expect(try await socket.read(2) == HotlineServer.folderAction(.sendFile))
+    var size = Data()
+    size.append(UInt32(one.size), endian: .big)
+    try await socket.write(size)
+    try await one.send(over: socket) { _, _ in }
+    #expect(try await socket.read(2) == HotlineServer.folderAction(.nextFile))
+    try await socket.write(ServerAuditTests.folderItem(["Two.bin"], isFolder: false))
+    #expect(try await socket.read(2) == HotlineServer.folderAction(.sendFile))
+    var start = Data()
+    start.append(UInt32(partly.size), endian: .big)
+    start.append(HotlineFileHeader(forkCount: partly.forkCount).data())
+    start.append(HotlineFileForkHeader(type: HotlineFileForkType.info.rawValue, dataSize: UInt32(partly.info.count)).data())
+    start.append(partly.info)
+    start.append(HotlineFileForkHeader(type: HotlineFileForkType.data.rawValue, dataSize: UInt32(two.count)).data())
+    try await socket.write(start + two.prefix(50_000))
+    await socket.close()
+    await Self.settled(local)
+    // Marked as hers until all of it's in.
+    let arrived = shared.folder.appending(path: "Uploads/Album")
+    #expect(Self.attribute(HotlineServerShare.uploaderName, of: arrived) == Data("address 10.0.0.1".utf8))
+
+    // Not Bea's to add to, whether or not she asks to pick it up.
+    addresses.current = "10.0.0.2"
+    for resuming in [true, false] {
+      await ServerFilesTests.expect("Something with that name is already there.") {
+        _ = try await bea.client.uploadFolder(name: "Album", path: ["Uploads"], fileCount: 2, totalSize: 200_000, resuming: resuming)
+      }
+    }
+
+    // Ada picks it up where it stopped: what's there is passed by, and the rest of what's partly
+    // there is asked for.
+    addresses.current = "10.0.0.1"
+    let again = try #require(try await ada.client.uploadFolder(name: "Album", path: ["Uploads"], fileCount: 2, totalSize: 200_000, resuming: true))
+    let resumed = try await Self.transfer(again, on: local)
+    #expect(try await resumed.read(2) == HotlineServer.folderAction(.nextFile))
+    try await resumed.write(ServerAuditTests.folderItem(["One.txt"], isFolder: false))
+    #expect(try await resumed.read(2) == HotlineServer.folderAction(.nextFile))
+    try await resumed.write(ServerAuditTests.folderItem(["Two.bin"], isFolder: false))
+    let resumeData = HotlineServerFlattened.resumeData(HotlineFileResumeData(dataOffset: 50_000))
+    var asked = HotlineServer.folderAction(.resumeFile)
+    asked.append(contentsOf: [UInt8](UInt16(resumeData.count), endian: .big))
+    asked.append(resumeData)
+    #expect(try await resumed.read(asked.count) == asked)
+    // Stopped again, it's still hers, and she finishes it with Hotline's own client.
+    await resumed.close()
+    await Self.settled(local)
+    #expect(Self.attribute(HotlineServerShare.uploaderName, of: arrived) == Data("address 10.0.0.1".utf8))
+    try await Self.upload(folder: album, to: ["Uploads"], by: ada, on: local, resuming: true)
+    await Self.settled(local)
+    #expect(try String(contentsOf: arrived.appending(path: "One.txt"), encoding: .utf8) == "one")
+    #expect(try Data(contentsOf: arrived.appending(path: "Two.bin")) == two)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: arrived.path(percentEncoded: false)).sorted() == ["One.txt", "Two.bin"])
+    #expect(try await Self.entry(for: "Uploads/Album", on: local)?.transfer?.status == .finished)
+
+    // Finished, it's not marked, and no one's to add to, not even hers, nor to make again empty.
+    #expect(Self.attribute(HotlineServerShare.uploaderName, of: arrived) == nil)
+    await ServerFilesTests.expect("Something with that name is already there.") {
+      _ = try await ada.client.uploadFolder(name: "Album", path: ["Uploads"], fileCount: 2, totalSize: 200_000, resuming: true)
+    }
+    await ServerFilesTests.expect("Something with that name is already there.") {
+      _ = try await ada.client.uploadFolder(name: "Album", path: ["Uploads"], fileCount: 0, totalSize: 0)
+    }
+  }
+
+  @Test func aFolderUploadThatStoppedIsOnlyPickedUpForAWeek() throws {
+    let shared = try SharedFolder()
+    try shared.file("Album/One.txt")
+    try shared.file("Hidden/One.txt")
+    try shared.file("Unmarked/One.txt")
+    for name in ["Album", "Hidden"] {
+      Self.mark(shared.folder.appending(component: name), as: "address 10.0.0.1")
+    }
+    ServerShareIndexTests.setFinderInfo(of: shared.folder.appending(component: "Hidden"), flags: 0x40)
+    func folder(_ name: String) throws -> HotlineServerShare.Open {
+      try #require(HotlineServerShare.Open(open(shared.folder.appending(component: name).path(percentEncoded: false), O_RDONLY | O_DIRECTORY)))
+    }
+    let ada = HotlineServerShare.Asker(access: [], person: "address 10.0.0.1")
+    let bea = HotlineServerShare.Asker(access: [], person: "address 10.0.0.2")
+
+    #expect(HotlineServerShare.isUnfinished(try folder("Album"), by: ada))
+    // Only hers, and only for a week from when it was last worked on.
+    #expect(!HotlineServerShare.isUnfinished(try folder("Album"), by: bea))
+    #expect(!HotlineServerShare.isUnfinished(try folder("Album"), by: ada, now: .now.addingTimeInterval(8 * 86_400)))
+    // Never one Finder hides, nor one no one marked, as with one made in Finder.
+    #expect(!HotlineServerShare.isUnfinished(try folder("Hidden"), by: ada))
+    #expect(!HotlineServerShare.isUnfinished(try folder("Unmarked"), by: ada))
+    // Nor one marked with no one, even for someone who somehow has no name.
+    Self.mark(shared.folder.appending(component: "Unmarked"), as: "")
+    #expect(!HotlineServerShare.isUnfinished(try folder("Unmarked"), by: HotlineServerShare.Asker(access: [])))
+  }
+
+  @Test func anUnfinishedUploadNoOneMarkedIsntShownOrPickedUpButIsReplaced() async throws {
+    let shared = try SharedFolder()
+    try shared.file("Uploads/.Old.bin.hotline-upload", data: Self.bytes(1_000))
+    Self.mark(try shared.file("Uploads/.Theirs.bin.hotline-upload", data: Self.bytes(1_000)), as: "address 10.0.0.9")
     let local = try await Self.serve(shared)
     defer { Task { await local.stop() } }
     let guest = try await local.connect()
     defer { Task { await guest.disconnect() } }
-    let here = try SharedFolder()
-    try here.file("Album/One.txt", "one")
-    try here.file("Album/Two.bin", data: two)
-    let album = here.folder.appending(component: "Album")
 
-    await ServerFilesTests.expect("Something with that name is already there.") {
-      _ = try await guest.client.uploadFolder(name: "Album", path: ["Uploads"], fileCount: 2, totalSize: 200_000)
+    // Someone else's is shown, as it's theirs to pick up, but one no one marked isn't.
+    let listed = try await guest.client.getFileList(path: ["Uploads"])
+    #expect(listed.map(\.name) == ["Theirs.bin"] && listed.first?.type == "HTft")
+    // Neither is picked up by anyone else.
+    await ServerFilesTests.expect("That file or folder can't be found.") {
+      _ = try await guest.client.uploadFile(name: "Old.bin", path: ["Uploads"], size: 0, resuming: true)
     }
-    try await Self.upload(folder: album, to: ["Uploads"], merging: true, by: guest, on: local)
-    let arrived = shared.folder.appending(path: "Uploads/Album")
-    // What was there stays, and what was partly there is finished.
-    #expect(try String(contentsOf: arrived.appending(path: "One.txt"), encoding: .utf8) == "kept as it is")
-    #expect(try Data(contentsOf: arrived.appending(path: "Two.bin")) == two)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: arrived.path(percentEncoded: false)).sorted() == ["One.txt", "Two.bin"])
+    await ServerFilesTests.expect("Something with that name is already there.") {
+      _ = try await guest.client.uploadFile(name: "Theirs.bin", path: ["Uploads"], size: 0, resuming: true)
+    }
+    await ServerFilesTests.expect("Something with that name is already there.") {
+      _ = try await guest.client.uploadFile(name: "Theirs.bin", path: ["Uploads"], size: 1_000)
+    }
+
+    // A new one of the name of one no one marked takes its place.
+    let here = try SharedFolder()
+    let body = Self.bytes(3_000)
+    try await Self.upload(try here.file("Old.bin", data: body), as: "Old.bin", to: ["Uploads"], by: guest, on: local)
+    #expect(try Data(contentsOf: shared.folder.appending(path: "Uploads/Old.bin")) == body)
+    let left = try FileManager.default.contentsOfDirectory(atPath: shared.folder.appending(component: "Uploads").path(percentEncoded: false))
+    #expect(left.sorted() == [".Theirs.bin.hotline-upload", "Old.bin"])
   }
 
   @Test func aFolderUploadsNamesStayInsideIt() async throws {
@@ -824,8 +956,8 @@ struct ServerTransfersTests {
   // MARK: - Helpers
 
   /// A server sharing `shared`, with anything else as `configure` has it.
-  static func serve(_ shared: SharedFolder, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
-    let local = try await LocalServer.start {
+  static func serve(_ shared: SharedFolder, addresses: TestAddresses? = nil, _ configure: (inout HotlineServerConfiguration) -> Void = { _ in }) async throws -> LocalServer {
+    let local = try await LocalServer.start(addresses: addresses) {
       $0.files.isOn = true
       configure(&$0)
     }
@@ -848,9 +980,9 @@ struct ServerTransfersTests {
   }
 
   /// Uploads the folder at `url`, with everything in it, into `path`, with Hotline's own client.
-  static func upload(folder url: URL, to path: [String], merging: Bool = false, by client: TestClient, on local: LocalServer) async throws {
+  static func upload(folder url: URL, to path: [String], by client: TestClient, on local: LocalServer, resuming: Bool = false) async throws {
     let (size, count, _) = try #require(FileManager.default.getFolderSize(url))
-    let reference = try #require(try await client.client.uploadFolder(name: url.lastPathComponent, path: path, fileCount: count, totalSize: UInt32(clamping: size), resuming: merging))
+    let reference = try #require(try await client.client.uploadFolder(name: url.lastPathComponent, path: path, fileCount: count, totalSize: UInt32(clamping: size), resuming: resuming))
     let upload = try #require(HotlineFolderUploadClient(folderURL: url, address: "127.0.0.1", port: Int(local.port), reference: reference))
     try await upload.upload()
   }
@@ -886,6 +1018,12 @@ struct ServerTransfersTests {
 
   static func bytes(_ count: Int) -> Data {
     Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 / 251) })
+  }
+
+  /// Marks `url` as an upload of `person`'s that hasn't finished, as the server does.
+  nonisolated static func mark(_ url: URL, as person: String) {
+    let bytes = Array(person.utf8)
+    #expect(setxattr(url.path(percentEncoded: false), HotlineServerShare.uploaderName, bytes, bytes.count, 0, 0) == 0)
   }
 
   static func attribute(_ name: String, of url: URL) -> Data? {

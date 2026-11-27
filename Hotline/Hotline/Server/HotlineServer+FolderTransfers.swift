@@ -78,8 +78,10 @@ extension HotlineServer {
   }
 
   /// 213: a folder to upload, with everything in it, which goes only where uploads are allowed. One
-  /// that's there already is added to only when that's asked, as classic servers have it, keeping
-  /// what's there, and picking up files that are partly there. One with nothing in it is just made.
+  /// that's there already is added to only when it's from an upload of theirs that stopped before
+  /// everything came, and was worked on in the last week, whether or not that's asked, keeping
+  /// what's there, and picking up files that are partly there. Any other has the name. One with
+  /// nothing in it is just made.
   func uploadFolder(_ request: HotlineTransaction, from id: Int) async {
     guard let session = self.sessions[id] else {
       return
@@ -94,7 +96,6 @@ extension HotlineServer {
       return
     }
     let name = self.text(Array(field.data), from: session)
-    let merging = request.getField(type: .fileTransferOptions)?.getInteger() == 1
     let count = max(0, request.getField(type: .folderItemCount)?.getInteger() ?? 0)
     let size = Int64(request.getField(type: .transferSize)?.getInteger() ?? 0)
     guard count <= HotlineServerShare.maxFolderItems else {
@@ -106,15 +107,13 @@ extension HotlineServer {
       return
     }
     let asker = self.asker(session)
-    let found = await Self.attempt { () throws -> HotlineServerShare.Incoming in
-      let incoming = try share.incoming(named: name, in: path, resuming: false, folder: true, merging: merging, as: asker)
+    let found = await Self.attempt { () throws -> (incoming: HotlineServerShare.Incoming, isNew: Bool) in
+      let incoming = try share.incoming(named: name, in: path, resuming: false, folder: true, as: asker)
       guard share.hasRoom(for: size) else {
         throw HotlineServerShareFailure.noRoom
       }
-      if count == 0 {
-        _ = try share.receivingFolder(named: name, in: path, merging: merging, as: asker)
-      }
-      return incoming
+      let isNew = count == 0 ? try share.receivingFolder(named: name, in: path, marking: false, as: asker).isNew : false
+      return (incoming, isNew)
     }
     guard self.sessions[id] != nil else {
       return
@@ -122,14 +121,17 @@ extension HotlineServer {
     let incoming: HotlineServerShare.Incoming
     switch found {
     case .success(let found):
-      incoming = found
+      incoming = found.incoming
+      // With nothing in it, it's done, and noted, if there wasn't one already.
+      if count == 0 {
+        self.reply(to: request, in: id)
+        if found.isNew {
+          self.noteChange(.folderMade, HotlineServerShare.Changed(isFolder: true, from: incoming.shownPath, to: incoming.shownPath), by: id)
+        }
+        return
+      }
     case .failure(let failure):
       self.refuseTransfer(request, from: id, isFolder: true, saying: Self.saying(failure))
-      return
-    }
-    if count == 0 {
-      self.reply(to: request, in: id)
-      self.noteChange(.folderMade, HotlineServerShare.Changed(isFolder: true, from: incoming.shownPath, to: incoming.shownPath), by: id)
       return
     }
     if self.isUploading(to: incoming.key) {
@@ -140,7 +142,7 @@ extension HotlineServer {
       self.refuseTransfer(request, from: id, isFolder: true, saying: refusal)
       return
     }
-    let upload = FolderUpload(name: name, path: path, merging: merging, count: count, shownPath: incoming.shownPath, key: incoming.key, size: size)
+    let upload = FolderUpload(name: name, path: path, count: count, shownPath: incoming.shownPath, key: incoming.key, size: size)
     guard let reference = self.offer(.folderUpload(upload), to: id) else {
       return
     }
@@ -218,12 +220,13 @@ extension HotlineServer {
   /// Takes in a folder: tells the client it's ready, then for each thing it sends a header for,
   /// makes the folder, or says what it wants of the file: nothing, as it's there already, the rest
   /// of it, from where it is, or all of it, and takes that in. It says it's ready again after each.
+  /// The folder's marked as theirs until it's all in, so if it stops, only they can pick it up.
   /// Gives back where the folder is, and how much of its files came.
   nonisolated func receiveFolder(_ upload: FolderUpload, for job: Job, over socket: NetSocket) async throws -> (shownPath: String, bytes: Int64) {
     let share = job.share
     let asker = job.asker
     let target = try await HotlineServerWork.run {
-      try share.receivingFolder(named: upload.name, in: upload.path, merging: upload.merging, as: asker)
+      try share.receivingFolder(named: upload.name, in: upload.path, marking: true, as: asker)
     }
     var bytes: Int64 = 0
     // Folders it's made, which are few, as each has to be said, and which use the disk too.
@@ -288,6 +291,9 @@ extension HotlineServer {
       bytes += try await self.takeFlattened(into: receiving, size: size, share: share, for: job, over: socket)
       self.statistics.count(\.uploads)
       try await self.write(Self.folderAction(.nextFile), for: job, over: socket)
+    }
+    try await HotlineServerWork.run {
+      share.finished(folder: target.folder)
     }
     return (target.shownPath, bytes)
   }
