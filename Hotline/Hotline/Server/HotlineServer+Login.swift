@@ -85,6 +85,8 @@ extension HotlineServer {
       await self.changeAccount(transaction, from: id)
     case .deleteUser:
       await self.deleteAccount(transaction, from: id)
+    case .updateUser:
+      await self.saveAccounts(transaction, from: id)
     case .getFileNameList:
       await self.listFiles(transaction, from: id)
     case .getFileInfo:
@@ -144,7 +146,12 @@ extension HotlineServer {
     guard var session = self.sessions[id], session.encodingShown != .sure else {
       return
     }
-    let textFields: [HotlineTransactionFieldType] = [.data, .userName, .chatSubject, .quotingMessage, .automaticResponse]
+    // Not the data field of a change to accounts, which is the inverted login an account had, or,
+    // saving them all at once, a list of them, neither of which says how anyone writes.
+    var textFields: [HotlineTransactionFieldType] = [.userName, .chatSubject, .quotingMessage, .automaticResponse]
+    if transaction.type != .setUser, transaction.type != .updateUser {
+      textFields.append(.data)
+    }
     fields: for field in transaction.fields where textFields.contains(field.type) {
       switch HotlineTextEncoding.evidence(in: field.data) {
       case nil:

@@ -229,6 +229,235 @@ extension HotlineServer {
     await self.endSessions(of: account)
   }
 
+  // MARK: - Accounts, Saved All at Once
+
+  /// The most changes saved at once: more than anyone makes in one go, while keeping how many
+  /// passwords one save can have worked out to seconds' worth.
+  static let maxAccountEdits = 100
+
+  /// One change from a classic admin window, with any password it sets worked out.
+  private enum AccountEdit {
+    case delete(login: String)
+    /// To the account that had `login`, which can be given another. Its password is left as it
+    /// was for nil, or else removed or replaced.
+    case change(login: String, newLogin: String, name: String, access: HotlineUserAccessOptions?, password: HotlineServerPassword??)
+    case create(login: String, name: String, access: HotlineUserAccessOptions, password: HotlineServerPassword?)
+  }
+
+  /// What saving a change did, for what's done once it's saved.
+  private enum AccountSaved {
+    case created(HotlineServerAccount)
+    case changed(from: HotlineServerAccount, to: HotlineServerAccount)
+    case deleted(HotlineServerAccount)
+  }
+
+  /// Why changes to accounts can't be saved, as whoever sent them is told.
+  private struct AccountRefusal: Error {
+    let message: String
+  }
+
+  /// 349: every change made in a classic admin window, saved at once, as a list of accounts, each
+  /// its own little list of fields, as they're listed. One with only the login an account had, in
+  /// its data field, deletes it; one with that and more changes it, its login too; and one without
+  /// it makes a new one. Each is checked as it would be on its own, one after another, and they're
+  /// saved all together, or, if any can't be, none are, where classic servers save as far as they
+  /// get.
+  func saveAccounts(_ request: HotlineTransaction, from id: Int) async {
+    await self.accountChanges.take(isolation: self) {
+      await self.saveAccountsNow(request, from: id)
+    }
+  }
+
+  private func saveAccountsNow(_ request: HotlineTransaction, from id: Int) async {
+    guard let session = self.sessions[id] else {
+      return
+    }
+    let records = request.getFieldList(type: .data)
+    guard records.count <= Self.maxAccountEdits else {
+      self.replyError(to: request, in: id, "That's more changes than can be saved at once.")
+      return
+    }
+    var edits: [AccountEdit] = []
+    for record in records {
+      let fields = HotlineTransaction.fields(in: record.data)
+      func field(_ type: HotlineTransactionFieldType) -> HotlineTransactionField? {
+        fields.first { $0.type == type }
+      }
+      let had = field(.data).flatMap { HotlineServerText.deobfuscated($0) }.flatMap { $0.isEmpty ? nil : $0 }
+      // With neither a login nor a name, only the login it had, it's deleted.
+      guard field(.userLogin)?.data.isEmpty == false || field(.userName)?.data.isEmpty == false else {
+        guard let had else {
+          self.replyError(to: request, in: id, "A change was sent without the account it's for.")
+          return
+        }
+        guard session.access.contains(.canDeleteUsers) else {
+          self.replyError(to: request, in: id, "You can't delete accounts on this server.")
+          return
+        }
+        edits.append(.delete(login: had))
+        continue
+      }
+      // Checked before any password's worked out, so no one who can't is kept waiting for it.
+      guard session.access.contains(had == nil ? .canCreateUsers : .canModifyUsers) else {
+        self.replyError(to: request, in: id, had == nil ? "You can't make accounts on this server." : "You can't change accounts on this server.")
+        return
+      }
+      let login = HotlineServerText.name(field(.userLogin).flatMap { HotlineServerText.deobfuscated($0) } ?? "")
+      guard !login.isEmpty else {
+        self.replyError(to: request, in: id, "An account needs a login.")
+        return
+      }
+      let name = HotlineServerText.name(self.said(field(.userName), limit: 1_024, from: id)?.text ?? "")
+      let access = field(.userAccess)?.getUInt64().map(Self.access)
+      guard let had else {
+        guard let hash = await self.hashForAccount(field(.userPassword).flatMap { HotlineServerText.deobfuscated($0) } ?? "", replying: request, in: id) else {
+          return
+        }
+        edits.append(.create(login: login, name: name, access: access ?? [], password: hash))
+        continue
+      }
+      // As a change on its own: none removes the password, and a single zero byte leaves it.
+      var password: HotlineServerPassword??
+      switch field(.userPassword) {
+      case nil:
+        password = .some(nil)
+      case let sent? where sent.data == [0]:
+        password = nil
+      case let sent?:
+        guard let hash = await self.hashForAccount(HotlineServerText.deobfuscated(sent) ?? "", replying: request, in: id) else {
+          return
+        }
+        password = .some(hash)
+      }
+      edits.append(.change(login: had, newLogin: login, name: name, access: access, password: password))
+    }
+
+    let planned: (changes: [HotlineServerDatabase.AccountChange], saved: [AccountSaved])
+    do {
+      let accounts = try await self.database.accounts()
+      planned = try Self.plan(edits, on: accounts, by: session.access)
+    } catch let refusal as AccountRefusal {
+      self.replyError(to: request, in: id, refusal.message)
+      return
+    } catch {
+      self.replyError(to: request, in: id, "The accounts couldn't be saved.")
+      return
+    }
+    do {
+      try await self.database.apply(planned.changes)
+    } catch {
+      self.replyError(to: request, in: id, "The accounts couldn't be saved.")
+      return
+    }
+    self.reply(to: request, in: id)
+    for saved in planned.saved {
+      switch saved {
+      case .created(let account):
+        self.noteAccount(.accountCreated, account.login, by: session)
+      case .changed(let old, let new):
+        self.noteAccount(.accountChanged, new.login, was: old.login, by: session)
+        self.applyAccountChange(from: old, to: new)
+      case .deleted(let account):
+        self.noteAccount(.accountDeleted, account.login, by: session)
+        await self.endSessions(of: account)
+      }
+    }
+    if !planned.saved.isEmpty {
+      self.eventSink.yield(.accountsChanged)
+    }
+  }
+
+  /// What `edits` come to, made one after another to `accounts`, by someone who can do `access`,
+  /// each checked as it would be sent on its own: the changes to save, and what each does. Throws
+  /// why, for the first that can't be made, and then none are.
+  private static func plan(_ edits: [AccountEdit], on accounts: [HotlineServerAccount], by access: HotlineUserAccessOptions) throws -> (changes: [HotlineServerDatabase.AccountChange], saved: [AccountSaved]) {
+    var state = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var changes: [HotlineServerDatabase.AccountChange] = []
+    var saved: [AccountSaved] = []
+    func isLastManager(_ account: HotlineServerAccount) -> Bool {
+      let managers = state.values.filter(\.managesAccounts)
+      return managers.count <= 1 && managers.first?.id == account.id
+    }
+    for edit in edits {
+      switch edit {
+      case .delete(let login):
+        guard let account = state[HotlineServerAccount.key(for: login)] else {
+          throw AccountRefusal(message: "There's no account called \(HotlineServerText.name(login)).")
+        }
+        guard account.access.isSubset(of: access) else {
+          throw AccountRefusal(message: "You can't delete an account that can do more than you can.")
+        }
+        guard !account.isGuests else {
+          throw AccountRefusal(message: AccountFailure.guestsStay.localizedDescription)
+        }
+        guard !(account.managesAccounts && isLastManager(account)) else {
+          throw AccountRefusal(message: "That's the last account that can manage accounts, so it can't be deleted.")
+        }
+        state[account.id] = nil
+        changes.append(.delete(login: account.login))
+        saved.append(.deleted(account))
+
+      case .change(let login, let newLogin, let name, let newAccess, let password):
+        guard let existing = state[HotlineServerAccount.key(for: login)] else {
+          throw AccountRefusal(message: "There's no account called \(HotlineServerText.name(login)).")
+        }
+        // No one can change an account that can do more than they can, or give it more than that.
+        guard existing.access.isSubset(of: access) else {
+          throw AccountRefusal(message: "You can't change an account that can do more than you can.")
+        }
+        // Guests have no login of their own, nor a password.
+        let givesPassword = if case .some(.some) = password { true } else { false }
+        if existing.isGuests, HotlineServerAccount.key(for: newLogin) != existing.id || givesPassword {
+          throw AccountRefusal(message: AccountFailure.guestsHaveNoLogin.localizedDescription)
+        }
+        var account = existing
+        account.login = newLogin
+        account.name = name.isEmpty ? existing.name : name
+        if let newAccess {
+          guard newAccess.isSubset(of: access) else {
+            throw AccountRefusal(message: "You can't give an account access you don't have.")
+          }
+          account.access = newAccess
+        }
+        if let password {
+          account.password = password
+        }
+        if existing.managesAccounts, !account.managesAccounts, isLastManager(existing) {
+          throw AccountRefusal(message: AccountFailure.lastAccountManager.localizedDescription)
+        }
+        guard !Self.needsPassword(account) else {
+          throw AccountRefusal(message: AccountFailure.needsPassword.localizedDescription)
+        }
+        guard account.id == existing.id || state[account.id] == nil else {
+          throw AccountRefusal(message: "There's already an account called \(newLogin).")
+        }
+        state[existing.id] = nil
+        state[account.id] = account
+        changes.append(.update(account, login: existing.login))
+        saved.append(.changed(from: existing, to: account))
+
+      case .create(let login, let name, let newAccess, let password):
+        guard state.count < Self.maxAccounts else {
+          throw AccountRefusal(message: AccountFailure.tooManyAccounts.localizedDescription)
+        }
+        guard newAccess.isSubset(of: access) else {
+          throw AccountRefusal(message: "You can't give an account access you don't have.")
+        }
+        let account = HotlineServerAccount(login: login, name: name.isEmpty ? login : name, access: newAccess, password: password)
+        guard !Self.needsPassword(account) else {
+          throw AccountRefusal(message: AccountFailure.needsPassword.localizedDescription)
+        }
+        guard state[account.id] == nil else {
+          throw AccountRefusal(message: "There's already an account called \(login).")
+        }
+        state[account.id] = account
+        changes.append(.insert(account))
+        saved.append(.created(account))
+      }
+    }
+    return (changes, saved)
+  }
+
   /// Notes an account was made, changed or deleted, by someone on the server, or the host for nil.
   ///
   /// - Parameter old: Its login before, if a change gave it a new one.

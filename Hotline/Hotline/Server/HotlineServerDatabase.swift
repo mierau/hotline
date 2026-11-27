@@ -131,6 +131,35 @@ public actor HotlineServerDatabase {
     try self.run("DELETE FROM accounts WHERE login_key = ?1", [.text(HotlineServerAccount.key(for: login))])
   }
 
+  /// A change to the accounts, as several are made at once.
+  public enum AccountChange: Sendable {
+    case insert(HotlineServerAccount)
+    /// The account that had `login`, as it is now.
+    case update(HotlineServerAccount, login: String)
+    case delete(login: String)
+  }
+
+  /// Makes several changes to the accounts, one after another, as one: all of them, or, if any
+  /// can't be made, none.
+  public func apply(_ changes: [AccountChange]) throws {
+    // Closed, nothing's saved, which isn't to pass for having saved it.
+    guard self.db != nil else {
+      throw Failure.sqlite(code: SQLITE_MISUSE, message: "The database is closed.")
+    }
+    try self.transaction {
+      for change in changes {
+        switch change {
+        case .insert(let account):
+          try self.insert(account)
+        case .update(let account, let login):
+          try self.update(account, login: login)
+        case .delete(let login):
+          try self.deleteAccount(login: login)
+        }
+      }
+    }
+  }
+
   private static func values(for account: HotlineServerAccount) -> [Value] {
     [
       .text(account.id),
