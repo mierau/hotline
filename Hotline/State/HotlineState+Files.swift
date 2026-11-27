@@ -960,12 +960,12 @@ extension HotlineState {
     }
   }
 
-  /// An upload of `name` that didn't finish, among what's listed of the folder it's going to: a file
-  /// of type 'HTft' and creator 'HTLC', as classic servers and Mobius list one, under its name, or
-  /// from a Windows server, with ".hpf" after it.
+  /// An upload of `name` that didn't finish, among what's listed of the folder it's going to: an
+  /// incomplete file, of type 'HTft' and creator 'HTLC', as classic servers and Mobius list one,
+  /// under its name, or from a Windows server, with ".hpf" after it.
   static func unfinishedUpload(named name: String, in files: [FileInfo]) -> FileInfo? {
     files.first { file in
-      !file.isFolder && file.type == "HTft" && file.creator == "HTLC" && (file.name == name || file.name == name + ".hpf")
+      file.isIncomplete && (file.name == name || file.name == name + ".hpf")
     }
   }
 

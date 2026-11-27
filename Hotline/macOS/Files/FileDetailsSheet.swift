@@ -30,7 +30,7 @@ struct FileDetailsSheet: View {
       let rows: [(String, String)] = [
         ("Type", self.details.type),
         ("Creator", self.details.creator),
-        ("Size", self.formattedSize(byteCount: self.details.size)),
+        ("Size", self.isIncomplete ? "Incomplete – \(self.formattedSize(byteCount: self.details.size))" : self.formattedSize(byteCount: self.details.size)),
         ("Created", Self.dateFormatter.string(from: self.details.created)),
         ("Modified", Self.dateFormatter.string(from: self.details.modified))
       ]
@@ -125,18 +125,24 @@ struct FileDetailsSheet: View {
     return self.filename != self.details.name || self.comment != self.details.comment
   }
   
+  /// An upload that's still on its way to the server, which keeps its name and comment until it's
+  /// all there.
+  private var isIncomplete: Bool {
+    self.details.type == "HTft" && self.details.creator == "HTLC"
+  }
+
   private var canRename: Bool {
     if self.isFolder {
       return self.model.access?.contains(.canRenameFolders) == true
     }
-    return self.model.access?.contains(.canRenameFiles) == true
+    return !self.isIncomplete && self.model.access?.contains(.canRenameFiles) == true
   }
-  
+
   private var canSetComment: Bool {
     if self.isFolder {
       return self.model.access?.contains(.canSetFolderComment) == true
     }
-    return self.model.access?.contains(.canSetFileComment) == true
+    return !self.isIncomplete && self.model.access?.contains(.canSetFileComment) == true
   }
   
   static var dateFormatter: DateFormatter = {

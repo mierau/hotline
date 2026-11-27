@@ -290,6 +290,21 @@ struct TransferResumeTests {
     #expect(HotlineState.unfinishedUpload(named: "New.mp3", in: files) == nil)
   }
 
+  @Test func incompleteFilesAreToldApartAndCantBeLookedAt() {
+    let incomplete = FileInfo(hotlineFile: HotlineFile(type: "HTft", creator: "HTLC", fileSize: 600, fileName: "Report.pdf"))
+    let finished = FileInfo(hotlineFile: HotlineFile(type: "PDF ", creator: "CARO", fileSize: 600, fileName: "Report.pdf"))
+    #expect(incomplete.isIncomplete && !finished.isIncomplete)
+    // Only by its codes, both of them, and never a folder.
+    #expect(!FileInfo(hotlineFile: HotlineFile(type: "HTft", creator: "ttxt", fileSize: 600, fileName: "Odd.pdf")).isIncomplete)
+    #expect(!FileInfo(hotlineFile: HotlineFile(type: "fldr", creator: "", fileSize: 3, fileName: "Album")).isIncomplete)
+    // Not looked at, though one all there of the same name is.
+    #expect(!incomplete.isPreviewable && finished.isPreviewable)
+    // One that's only begun is incomplete, with nothing yet, rather than unavailable.
+    let begun = FileInfo(hotlineFile: HotlineFile(type: "HTft", creator: "HTLC", fileSize: 0, fileName: "Song.mp3"))
+    #expect(begun.isIncomplete && !begun.isUnavailable)
+    #expect(FileInfo(hotlineFile: HotlineFile(type: "TEXT", creator: "ttxt", fileSize: 0, fileName: "Empty.txt")).isUnavailable)
+  }
+
   @Test func foldersOfTheSameNameAreFound() {
     let files = [
       FileInfo(hotlineFile: HotlineFile(type: "fldr", creator: "", fileSize: 3, fileName: "Album")),

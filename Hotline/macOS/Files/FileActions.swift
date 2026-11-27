@@ -73,9 +73,10 @@ struct FileActions {
     }
   }
 
-  /// Whether they can all be downloaded, files and folders by the rights you have for each.
+  /// Whether they can all be downloaded, files and folders by the rights you have for each, and
+  /// none of them incomplete, as they're still on their way to the server.
   func canDownload(_ files: [FileInfo]) -> Bool {
-    !files.isEmpty && files.allSatisfy { !$0.isUnavailable && self.model.access?.contains($0.isFolder ? .canDownloadFolders : .canDownloadFiles) == true }
+    !files.isEmpty && files.allSatisfy { !$0.isUnavailable && !$0.isIncomplete && self.model.access?.contains($0.isFolder ? .canDownloadFolders : .canDownloadFiles) == true }
   }
 
   /// Whether they can all be deleted, files and folders by the rights you have for each.
@@ -83,9 +84,10 @@ struct FileActions {
     !files.isEmpty && files.allSatisfy { self.model.access?.contains($0.isFolder ? .canDeleteFolders : .canDeleteFiles) == true }
   }
 
-  /// Whether it can be moved into another folder on the server.
+  /// Whether it can be moved into another folder on the server, which one that's incomplete can't,
+  /// as whoever's sending it couldn't pick it up again.
   func canMove(_ file: FileInfo) -> Bool {
-    self.canMove(isFolder: file.isFolder)
+    !file.isIncomplete && self.canMove(isFolder: file.isFolder)
   }
 
   func canMove(isFolder: Bool) -> Bool {
@@ -107,9 +109,10 @@ struct FileActions {
     self.model.access?.contains(.canUploadFiles) == true
   }
 
-  /// Whether it can be renamed, by the rights you have for files or folders.
+  /// Whether it can be renamed, by the rights you have for files or folders, unless it's incomplete,
+  /// as it keeps the name it's being sent by.
   func canRename(_ file: FileInfo) -> Bool {
-    self.model.access?.contains(file.isFolder ? .canRenameFolders : .canRenameFiles) == true
+    !file.isIncomplete && self.model.access?.contains(file.isFolder ? .canRenameFolders : .canRenameFiles) == true
   }
 
   /// Renames it, and lists again the folder it's in, as the server has it then. False when the

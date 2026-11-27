@@ -39,6 +39,7 @@ struct FileItemView: View {
         else {
           FileIconView(filename: file.name, fileType: file.type)
             .frame(width: 16, height: 16)
+            .opacity(file.isIncomplete ? 0.5 : 1.0)
         }
       }
       .frame(width: 16)
@@ -53,7 +54,7 @@ struct FileItemView: View {
         Text(self.rename?.name(of: self.file) ?? self.file.name.hidingOffensiveWords)
           .lineLimit(1)
           .truncationMode(.tail)
-          .opacity(file.isUnavailable ? 0.5 : 1.0)
+          .opacity(file.isUnavailable || file.isIncomplete ? 0.5 : 1.0)
           // Where its name is, for a click on it, once it's selected, to rename it.
           .filePlace(self.file, in: self.namePlaces)
       }
@@ -61,6 +62,13 @@ struct FileItemView: View {
       Spacer()
       if file.isServerBookmark && !file.isUnavailable {
         self.serverBookmarkButtons
+      }
+      else if file.isIncomplete {
+        // In place of its size, which is only how much has come so far.
+        Text("Incomplete")
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .padding(.trailing, 6)
       }
       else if !file.isUnavailable {
         Text(formattedFileSize(file.fileSize))
@@ -163,6 +171,29 @@ private struct FileRowCapsuleButtonStyle: ButtonStyle {
     HStack(spacing: 12) {
       FileGridItemView(file: bookmark, isSelected: false, isDragTarget: false, places: FilePlaces(space: nil))
       FileGridItemView(file: other, isSelected: false, isDragTarget: false, places: FilePlaces(space: nil))
+    }
+  }
+  .padding()
+  .frame(width: 360)
+  .environment(model)
+}
+
+#Preview("Incomplete files") {
+  let incomplete = FileInfo(hotlineFile: HotlineFile(type: "HTft", creator: "HTLC", fileSize: 1_250_000, fileName: "Report.pdf"))
+  let begun = FileInfo(hotlineFile: HotlineFile(type: "HTft", creator: "HTLC", fileSize: 0, fileName: "Song.mp3"))
+  let finished = FileInfo(hotlineFile: HotlineFile(type: "PDF ", creator: "CARO", fileSize: 4_800_000, fileName: "Summary.pdf"))
+  let model = HotlineState()
+  model.access = [.canDownloadFiles]
+  return VStack(alignment: .leading, spacing: 12) {
+    List {
+      FileItemView(file: finished, depth: 0)
+      FileItemView(file: incomplete, depth: 0)
+      FileItemView(file: begun, depth: 0)
+    }
+    .frame(height: 96)
+    HStack(spacing: 12) {
+      FileGridItemView(file: finished, isSelected: false, isDragTarget: false, places: FilePlaces(space: nil))
+      FileGridItemView(file: incomplete, isSelected: false, isDragTarget: false, places: FilePlaces(space: nil))
     }
   }
   .padding()

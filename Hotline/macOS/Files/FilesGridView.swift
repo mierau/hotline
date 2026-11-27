@@ -102,10 +102,11 @@ struct FileGridItemView: View {
           // Where its name is, for a click on it, once it's selected, to rename it.
           .filePlace(self.file, in: self.namePlaces)
           .frame(width: 90, alignment: .center)
-          .help(self.file.name.count > 10 ? self.file.name : "")
+          .help(self.file.isIncomplete ? "Incomplete" : self.file.name.count > 10 ? self.file.name : "")
+          .accessibilityValue(self.file.isIncomplete ? "Incomplete" : "")
       }
     }
-    .opacity(self.file.isUnavailable ? 0.5 : 1.0)
+    .opacity(self.file.isUnavailable || self.file.isIncomplete ? 0.5 : 1.0)
     .frame(width: 100, height: 90, alignment: .top)
   }
 

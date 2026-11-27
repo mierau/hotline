@@ -85,6 +85,14 @@ import UniformTypeIdentifiers
     !self.isFolder && (self.type == "HTbm" || (self.name as NSString).pathExtension.lowercased() == "hlbm")
   }
 
+  /// An upload that hasn't finished, as servers list one, under the name it'll have, or from a
+  /// Windows server, with ".hpf" after it: of type 'HTft' and creator 'HTLC', which Hotline has
+  /// always called an Incomplete File. It's still on its way to the server, so it can't be
+  /// downloaded, looked at, renamed or moved, only looked into and deleted.
+  var isIncomplete: Bool {
+    !self.isFolder && self.type == "HTft" && self.creator == "HTLC"
+  }
+
   /// What a server bookmark file's for, as a bookmark: its name, without its extension.
   var serverBookmarkName: String {
     (self.name as NSString).pathExtension.lowercased() == "hlbm" ? (self.name as NSString).deletingPathExtension : self.name
@@ -96,6 +104,10 @@ import UniformTypeIdentifiers
   }
 
   var isPreviewable: Bool {
+    // Not one that's only partly there.
+    guard !self.isIncomplete else {
+      return false
+    }
     let fileExtension = self.fileExtension
     if self.archiveKind != nil {
       return true
@@ -143,9 +155,10 @@ import UniformTypeIdentifiers
     self.creator = hotlineFile.creator
     self.fileSize = UInt(hotlineFile.fileSize)
     self.isFolder = hotlineFile.isFolder
-    self.isUnavailable = (!self.isFolder && (self.fileSize == 0))
+    // Though one that's only begun coming in is incomplete, with nothing yet.
+    let isIncomplete = !hotlineFile.isFolder && hotlineFile.type == "HTft" && hotlineFile.creator == "HTLC"
+    self.isUnavailable = (!self.isFolder && (self.fileSize == 0)) && !isIncomplete
 
-    print(self.name, self.type, self.creator, self.isUnavailable)
     if self.isFolder {
       self.children = []
     }

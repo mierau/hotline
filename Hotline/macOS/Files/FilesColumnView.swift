@@ -750,10 +750,11 @@ private struct FileColumnRow: View {
         Text(name)
           .lineLimit(1)
           .truncationMode(.middle)
-          .opacity(self.file.isUnavailable ? 0.5 : 1)
+          .opacity(self.file.isUnavailable || self.file.isIncomplete ? 0.5 : 1)
           // Where its name is, for a click on it, once it's selected, to rename it.
           .filePlace(self.file, in: self.namePlaces)
           .help(name.count > 24 ? name : "")
+          .accessibilityValue(self.file.isIncomplete ? "Incomplete" : "")
       }
 
       Spacer(minLength: 0)
@@ -824,6 +825,7 @@ private struct FileColumnIcon: View {
     }
     else {
       FileIconView(filename: self.file.name, fileType: self.file.type)
+        .opacity(self.file.isIncomplete ? 0.5 : 1)
     }
   }
 }
@@ -921,7 +923,7 @@ private struct FileColumnDetails: View {
     return Text("^[\(files) \("file")](inflect: true) – \(size)\n^[\(folders) \("folder")](inflect: true)")
   }
 
-  /// What kind of file it is, and how big.
+  /// What kind of file it is, and how big, or, for one that's incomplete, how much of it has come.
   private static func summary(of file: FileInfo) -> String {
     if file.isUnavailable {
       return "Unavailable"
@@ -931,6 +933,9 @@ private struct FileColumnDetails: View {
     }
     let kind = FileIconView.contentType(filename: file.name, fileType: file.type).localizedDescription ?? "Document"
     let size = ByteCountFormatter.string(fromByteCount: Int64(file.fileSize), countStyle: .file)
+    if file.isIncomplete {
+      return "\(kind)\nIncomplete – \(size)"
+    }
     return "\(kind) – \(size)"
   }
 
@@ -964,7 +969,8 @@ private struct FileColumnDetails: View {
       }
       .disabled(!self.actions.canDownload([file]))
     }
-    else if let file = self.file, !file.isUnavailable {
+    // Nothing for one that's incomplete, which can't be downloaded or looked at until it's all come.
+    else if let file = self.file, !file.isUnavailable, !file.isIncomplete {
       VStack(spacing: 8) {
         Button("Download") {
           self.actions.download([file])
