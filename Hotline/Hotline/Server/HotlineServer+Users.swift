@@ -43,6 +43,11 @@ extension HotlineServer {
     if let response = target.automaticResponse, target.options.contains(.automaticResponse), !response.isEmpty {
       lines.append("Away: \(self.hidingWords(response.text))")
     }
+    // What they're downloading and uploading, as classic servers list it, though not what's in a
+    // drop box, for someone who can't see into them, unless it's their own.
+    if let owner = self.userConnections[userID] {
+      lines += self.transferLines(for: owner, seesInsideDropBoxes: session.access.contains(.canViewDropBoxes) || userID == session.userID)
+    }
     let text = lines.joined(separator: "\r")
     self.reply(to: request, in: id) { reply, encoding in
       reply.setFieldData(type: .userName, val: Data(target.spokenName.bytes(for: encoding)))

@@ -766,6 +766,91 @@ extension HotlineServer {
     }.sorted { $0.started < $1.started }
   }
 
+  // MARK: - In Someone's Info
+
+  /// What someone's downloading, waiting to, and uploading, for their info, the first they asked
+  /// for first, each by where it is in the shared folder, and how far it's come. For someone who
+  /// can't see into drop boxes, what's in one is only shown as being in it.
+  func transferLines(for owner: Int, seesInsideDropBoxes: Bool) -> [String] {
+    var downloading: [String] = []
+    var waiting: [String] = []
+    var uploading: [String] = []
+    for offer in self.offers.values.filter({ $0.owner == owner }).sorted(by: { $0.order < $1.order }) {
+      // Where it is, and how big: what's sent in all, and its size as it's shown.
+      let it: (path: String, total: Int64, size: Int64, notes: String)
+      switch offer.kind {
+      case .banner:
+        continue
+      case .download(let download):
+        it = (download.shownPath, download.size, download.fileSize, download.isPreview ? " (preview)" : "")
+      case .upload(let upload):
+        it = (upload.shownPath, upload.size, upload.size, "")
+      case .folderDownload(let folder):
+        it = (folder.shownPath, folder.size, folder.size, " (folder)")
+      case .folderUpload(let folder):
+        it = (folder.shownPath, folder.size, folder.size, " (folder)")
+      }
+      let shown = "  " + Self.shownTransferPath(it.path, seesInsideDropBoxes: seesInsideDropBoxes) + it.notes
+      let line: String
+      switch offer.state {
+      case .waiting(let place):
+        waiting.append(shown + (place > 0 ? ", \(Self.ordinal(place)) in line" : ""))
+        continue
+      case .ready:
+        line = shown + ", starting"
+      case .running(let id):
+        line = shown + ", " + Self.howFar(self.running[id]?.progress.done ?? 0, of: it.total, size: it.size)
+      }
+      if offer.isUpload {
+        uploading.append(line)
+      } else {
+        downloading.append(line)
+      }
+    }
+    var lines: [String] = []
+    for (title, items) in [("Downloading:", downloading), ("Waiting to download:", waiting), ("Uploading:", uploading)] where !items.isEmpty {
+      lines.append("")
+      lines.append(title)
+      lines += items
+    }
+    return lines
+  }
+
+  /// The most of a path shown in someone's info, its end, where its name is.
+  static let shownTransferPathLength = 100
+
+  /// A transfer's path as someone's info shows it: as far as the first drop box on it, for someone
+  /// who can't see into them, and no longer than `shownTransferPathLength`.
+  static func shownTransferPath(_ path: String, seesInsideDropBoxes: Bool) -> String {
+    var shown = path
+    // Names can have "/" in them, so this can stop short, but never goes past a drop box.
+    let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+    if !seesInsideDropBoxes, let box = parts.firstIndex(where: { HotlineServerShare.isDropBox(String($0)) }), box < parts.count - 1 {
+      shown = parts[...box].joined(separator: "/") + "/…"
+    }
+    guard shown.count > Self.shownTransferPathLength else {
+      return shown
+    }
+    return "…" + shown.suffix(Self.shownTransferPathLength - 1)
+  }
+
+  /// How far a transfer's come: the part of all of it, and its size, or, with no size, how much.
+  static func howFar(_ done: Int64, of total: Int64, size: Int64) -> String {
+    guard total > 0 else {
+      return ByteCountFormatter.string(fromByteCount: done, countStyle: .file) + " so far"
+    }
+    let percent = min(100, max(0, done * 100 / total))
+    return "\(percent)% of " + ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+  }
+
+  /// A place in line, in English, as the rest of someone's info is: "1st", "2nd", "11th".
+  static func ordinal(_ place: Int) -> String {
+    let formatter = NumberFormatter()
+    formatter.numberStyle = .ordinal
+    formatter.locale = Locale(identifier: "en_US")
+    return formatter.string(from: NSNumber(value: place)) ?? "\(place)"
+  }
+
   /// Ends a download or upload, as its host can. An upload's kept to be picked up again.
   public func cancelTransfer(_ id: Int) async {
     guard self.running[id] != nil else {

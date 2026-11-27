@@ -851,6 +851,45 @@ struct ServerTransfersTests {
     #expect(try await local.database.activity(of: nil, limit: 100).count { $0.transfer?.path == "Small.txt" } == 1)
   }
 
+  @Test func someonesInfoListsTheirTransfersButNotWhatsInADropBox() async throws {
+    let shared = try SharedFolder()
+    try shared.file("Big.bin", data: Self.bytes(2_000_000))
+    try shared.file("Small.txt", data: Self.bytes(1_000))
+    try FileManager.default.createDirectory(at: shared.folder.appending(component: "Drop Box"), withIntermediateDirectories: true)
+    let local = try await Self.serve(shared) {
+      $0.files.downloads = .init(atOnce: 0, atOncePerPerson: 1)
+      $0.files.downloads.bytesPerSecondPerPerson = 50_000
+    }
+    defer { Task { await local.stop() } }
+    try await local.database.insert(HotlineServerAccount(login: "mod", name: "Mod", access: [.canGetClientInfo], password: HotlineServerPassword("pw", iterations: 1_000)))
+    let ada = try await local.connect(name: "Ada")
+    let host = try await local.connectAsAdmin()
+    let mod = try await local.connect(name: "Mod", login: "mod", password: "pw")
+    defer { Task { await ada.disconnect(); await host.disconnect(); await mod.disconnect() } }
+    let adaID = try await local.userID(of: "Ada")
+
+    // One going, slowly, one waiting its turn behind it, and one about to go into a drop box.
+    let big = try #require(try await ada.client.downloadFile(name: "Big.bin", path: []))
+    let socket = try await Self.transfer(big.referenceNumber, on: local)
+    _ = try await socket.read(upTo: 1_000)
+    _ = try #require(try await ada.client.downloadFile(name: "Small.txt", path: []))
+    _ = try #require(try await ada.client.uploadFile(name: "Secret.pdf", path: ["Drop Box"], size: 1_000))
+    #expect(await eventually { await local.server.offers.values.contains { $0.place == 1 } ? true : nil } == true)
+    #expect(await eventually { await local.server.transfers().first { $0.done > 0 } } != nil)
+
+    let seen = try #require(try await host.client.getClientInfoText(for: adaID)).details
+    #expect(seen.contains("Downloading:") && seen.contains("Big.bin, ") && seen.contains("% of 2 MB"))
+    #expect(seen.contains("Waiting to download:") && seen.contains("Small.txt, 1st in line"))
+    #expect(seen.contains("Uploading:") && seen.contains("Drop Box/Secret.pdf, starting"))
+    // Someone who can't see into drop boxes sees only that it's going into one.
+    let modSees = try #require(try await mod.client.getClientInfoText(for: adaID)).details
+    #expect(modSees.contains("Drop Box/…, starting") && !modSees.contains("Secret.pdf"))
+    #expect(modSees.contains("Big.bin, "))
+    // Though anyone sees their own.
+    #expect(try #require(try await ada.client.getClientInfoText(for: adaID)).details.contains("Drop Box/Secret.pdf"))
+    await socket.close()
+  }
+
   @Test func transfersThatNeverGoSayWhyTheyEnded() async throws {
     let shared = try SharedFolder()
     for name in ["One.txt", "Two.txt", "Three.txt", "Four.txt"] {
