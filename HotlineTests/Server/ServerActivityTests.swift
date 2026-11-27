@@ -452,6 +452,13 @@ struct ServerActivityTests {
 
   // MARK: - How It Reads
 
+  @Test func bansForAWhileSayForHowLong() {
+    var ban = HotlineServerActivity(id: 1, kind: .bannedForAWhile, name: "Spammers", address: "203.0.113.0/24", detail: "86400", actor: HotlineServerVisitor.host)
+    #expect(HostActivityText.line(for: ban, shownFor: nil).title == "You banned Spammers for 1 day")
+    ban.detail = "3600"
+    #expect(HostActivityText.line(for: ban, shownFor: nil).title == "You banned Spammers for 1 hour")
+  }
+
   @Test func activityReadsForWhoItsShownFor() {
     let ada = HotlineServerVisitor.address("203.0.113.20")
     let ban = HotlineServerActivity(id: 1, kind: .bannedForGood, visitor: ada, name: "Ada", address: "203.0.113.20", actor: HotlineServerVisitor.host, actorName: "Dustin")

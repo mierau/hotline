@@ -249,6 +249,397 @@ struct HostTrackersSheet: View {
   }
 }
 
+// MARK: - Banned
+
+/// Everyone banned from your server, and every range of addresses, the newest first: who, why,
+/// for how long, by whom, and when, to let back in, one or several at once, with + to ban an
+/// address or a range by hand, in a header as Accounts has.
+struct HostBansSheet: View {
+  let host: ServerHost
+
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.headerDrawsGlass) private var drawsGlass
+  @State private var bans: [HotlineServerBan] = []
+  @State private var selection: Set<HotlineServerBan.ID> = []
+  @State private var addingBan = false
+
+  var body: some View {
+    // Ends shown as they come nearer, and those whose time is up gone, as the minutes pass.
+    TimelineView(.everyMinute) { context in
+      let shown = self.bans.filter { $0.expires.map { $0 > context.date } ?? true }
+      VStack(spacing: 8) {
+        self.header(count: shown.count)
+          .padding(.horizontal, 16)
+          .padding(.top, 20)
+        List(selection: self.$selection) {
+          ForEach(shown) { ban in
+            HostBanRow(ban: ban, now: context.date)
+              .tag(ban.id)
+          }
+        }
+        // Not behind the note that there's none.
+        .alternatingRowBackgrounds(shown.isEmpty ? .disabled : .enabled)
+        .contextMenu(forSelectionType: HotlineServerBan.ID.self) { ids in
+          if !ids.isEmpty {
+            Button(ids.count == 1 ? "Lift Ban" : "Lift \(ids.count) Bans") {
+              self.lift(ids)
+            }
+            if ids.count == 1, let ban = self.bans.first(where: { ids.contains($0.id) }) {
+              Button("Copy Address") {
+                ServerHost.copy(ban.address)
+              }
+            }
+          }
+        }
+        .onDeleteCommand {
+          self.lift(self.selection)
+        }
+        .overlay {
+          if shown.isEmpty {
+            ContentUnavailableView {
+              Label("Nobody Is Banned", systemImage: "nosign")
+            } description: {
+              Text("People you or your admins ban show up here.")
+            }
+          }
+        }
+      }
+    }
+    .listStyle(.inset)
+    // Six before it scrolls, with Done under them still inside Settings.
+    .frame(width: 520, height: 400)
+    .toolbar {
+      ToolbarItem(placement: .confirmationAction) {
+        Button("Done") {
+          self.dismiss()
+        }
+      }
+    }
+    .sheet(isPresented: self.$addingBan) {
+      HostBanAddressSheet(host: self.host)
+    }
+    .task(id: self.host.bansVersion) {
+      self.bans = await self.host.bans()
+      self.selection.formIntersection(self.bans.map(\.id))
+    }
+  }
+
+  /// What the sheet's for, and how many there are, with what can be done across from it, as
+  /// Accounts has it: the selected ones lifted, and last, at the edge, in the accent, a new one.
+  private func header(count: Int) -> some View {
+    HStack(alignment: .center, spacing: 12) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Banned")
+          .font(.headline)
+        Text("^[\(count) ban](inflect: true)")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+      }
+
+      Spacer(minLength: 0)
+
+      // Drawn together, as glass can't show the glass beside it.
+      if self.drawsGlass {
+        GlassEffectContainer(spacing: GlassHeaderButtonStyle.spacing) {
+          self.headerButtons
+        }
+      } else {
+        self.headerButtons
+      }
+    }
+  }
+
+  /// The selected ones lifted, and a new one.
+  private var headerButtons: some View {
+    HStack(spacing: GlassHeaderButtonStyle.spacing) {
+      Button {
+        self.lift(self.selection)
+      } label: {
+        Label(self.liftTitle, systemImage: "trash")
+          .labelStyle(.iconOnly)
+      }
+      .buttonStyle(GlassHeaderButtonStyle())
+      .disabled(self.selection.isEmpty)
+      .help(self.liftTitle)
+
+      Button {
+        self.addingBan = true
+      } label: {
+        Label("Ban an Address", systemImage: "plus")
+          .labelStyle(.iconOnly)
+      }
+      .buttonStyle(GlassHeaderButtonStyle(prominent: true))
+      .help("Ban an Address")
+    }
+  }
+
+  private var liftTitle: String {
+    self.selection.count > 1 ? "Lift \(self.selection.count) Bans" : "Lift Ban"
+  }
+
+  /// Lifts these bans, at once in the list, and then on the server.
+  private func lift(_ ids: Set<HotlineServerBan.ID>) {
+    let lifting = self.bans.filter { ids.contains($0.id) }
+    guard !lifting.isEmpty else {
+      return
+    }
+    self.bans.removeAll { ids.contains($0.id) }
+    self.selection.subtract(ids)
+    Task {
+      await self.host.liftBans(lifting)
+    }
+  }
+}
+
+/// One ban, as Banned lists it: who, or what addresses, with how long it lasts beside it, then why,
+/// on a line of its own, when whoever banned them said, and then where they were, how many
+/// addresses a range is, who banned them, and when.
+private struct HostBanRow: View {
+  let ban: HotlineServerBan
+  let now: Date
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: self.symbol)
+        .font(.title2)
+        .symbolRenderingMode(.hierarchical)
+        .foregroundStyle(.secondary)
+        .frame(width: 26)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .firstTextBaseline) {
+          Text(self.title)
+            .fontWeight(.medium)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          Spacer(minLength: 8)
+          Text(self.length)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        if let reason = self.reason {
+          Text(reason)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+        }
+        Text(self.details)
+          .font(.caption)
+          .foregroundStyle(.tertiary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+      }
+    }
+    .padding(.vertical, 4)
+  }
+
+  /// What kind of ban it is: someone, a range of addresses, or the server's own, for flooding.
+  private var symbol: String {
+    if self.ban.isForFlooding {
+      return "exclamationmark.bubble"
+    }
+    // A network wider than one person's, as an IPv6 address is banned by its /64.
+    if let range = self.ban.range, range.isIPv4 ? range.prefix < 32 : range.prefix < 64 {
+      return "network"
+    }
+    return "person.crop.circle.badge.xmark"
+  }
+
+  /// Who it is, as they were named, or else the addresses.
+  private var title: String {
+    self.ban.name.flatMap { $0.isEmpty ? nil : $0 } ?? self.ban.address
+  }
+
+  /// Why, as whoever banned them said, or the server, for flooding.
+  private var reason: String? {
+    self.ban.reason ?? (self.ban.isForFlooding ? "Sent too much, too fast" : nil)
+  }
+
+  private var length: String {
+    if let expires = self.ban.expires {
+      return "Ends \(expires.formatted(.relative(presentation: .named)))"
+    }
+    return self.ban.isForNow ? "Until the server stops" : "Forever"
+  }
+
+  /// Where they were, if a name's shown above, how many addresses a range is, and who banned
+  /// them, when: "203.0.113.7 · Banned by Ada 2 hours ago".
+  private var details: String {
+    var parts: [String] = []
+    if self.ban.name?.isEmpty == false {
+      parts.append(self.ban.address)
+    }
+    if let count = self.ban.range?.count, count > 1 {
+      parts.append("\(count.formatted()) addresses")
+    }
+    let by = self.ban.bannedBy.map { "Banned by \($0)" } ?? (self.ban.isForFlooding ? "Banned automatically" : "Banned by you")
+    // Not counting the seconds, which go by unseen between the minutes it's drawn on.
+    let when = self.now.timeIntervalSince(self.ban.created) < 60 ? "just now" : self.ban.created.formatted(.relative(presentation: .named))
+    parts.append("\(by) \(when)")
+    return parts.joined(separator: " · ")
+  }
+}
+
+/// Banning an address, or a range of them, by hand: what, for how long, and, if you like, a name
+/// to know it by, and why, which anyone on from there is told as they're disconnected.
+struct HostBanAddressSheet: View {
+  let host: ServerHost
+
+  @Environment(\.dismiss) private var dismiss
+  @State private var typed = ""
+  @State private var name = ""
+  @State private var reason = ""
+  @State private var length: HotlineServerBan.Length = .forGood
+  /// Why what was typed wasn't banned, once Ban was pressed.
+  @State private var refusal: String?
+  @State private var banning = false
+  @FocusState private var typingAddress: Bool
+
+  var body: some View {
+    Form {
+      Section {
+        TextField("Address", text: self.$typed, prompt: Text("203.0.113.7 or 203.0.113.0/24"))
+          .focused(self.$typingAddress)
+        Picker("Duration", selection: self.$length) {
+          ForEach(self.lengths, id: \.self) { length in
+            Text(Self.title(of: length))
+              .tag(length)
+          }
+        }
+      } header: {
+        HostSheetHeader(title: "Ban an Address", explanation: "Keep someone out by their address, or many people at once by a range of addresses.")
+          .padding(.bottom, 4)
+      } footer: {
+        self.feedback
+          .font(.footnote)
+      }
+      // Across the whole row, as a reason can be a sentence, and the name beside it to match.
+      Section {
+        TextField("Name", text: self.$name, prompt: Text("Name (optional)"))
+          .labelsHidden()
+        TextField("Reason", text: self.$reason, prompt: Text("Reason (optional)"), axis: .vertical)
+          .lineLimit(1...4)
+          .labelsHidden()
+      } footer: {
+        Text("Anyone on from there is disconnected, and told the reason.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+    }
+    // As tall as what's in it, which a grouped form is by itself.
+    .formStyle(.grouped)
+    .frame(width: 440)
+    .toolbar {
+      ToolbarItem(placement: .cancellationAction) {
+        Button("Cancel") {
+          self.dismiss()
+        }
+      }
+      ToolbarItem(placement: .confirmationAction) {
+        Button("Ban", action: self.ban)
+          .disabled(self.target == nil || self.banning)
+      }
+    }
+    .onAppear {
+      self.typingAddress = true
+    }
+    .onChange(of: self.typed) {
+      self.refusal = nil
+    }
+    // Until the server stops is only while it's on.
+    .onChange(of: self.host.isRunning) { _, running in
+      if !running, self.length == .untilServerStops {
+        self.length = .forGood
+      }
+    }
+  }
+
+  /// How long a ban can be for: until the server stops only while it's on, when that means
+  /// anything.
+  private var lengths: [HotlineServerBan.Length] {
+    HotlineServerBan.Length.allCases.filter { $0 != .untilServerStops || self.host.isRunning }
+  }
+
+  static func title(of length: HotlineServerBan.Length) -> String {
+    switch length {
+    case .hour: "1 Hour"
+    case .day: "1 Day"
+    case .week: "1 Week"
+    case .untilServerStops: "Until the Server Stops"
+    case .forGood: "Forever"
+    }
+  }
+
+  /// The addresses what's typed would ban, or nil while it isn't something to ban.
+  private var target: HotlineServerAddressRange? {
+    try? HotlineServerBan.target(of: self.typed).get()
+  }
+
+  /// What's typed would ban, and who it would disconnect, or why it can't be, or what to type.
+  @ViewBuilder
+  private var feedback: some View {
+    let typed = self.typed.trimmingCharacters(in: .whitespaces)
+    if let refusal = self.refusal {
+      Text(refusal)
+        .foregroundStyle(.red)
+    } else if typed.isEmpty {
+      Text("An address, like 203.0.113.7, or a range, like 203.0.113.0/24 or 203.0.113.*.")
+        .foregroundStyle(.secondary)
+    } else {
+      switch HotlineServerBan.target(of: typed) {
+      case .success(let range):
+        Text(Self.covering(range, typed: typed, people: self.host.people))
+          .foregroundStyle(.secondary)
+      case .failure(let problem):
+        Text(problem.localizedDescription)
+          .foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  /// What banning `range` does, as typed: which addresses it keeps out, and who on now it
+  /// disconnects.
+  static func covering(_ range: HotlineServerAddressRange, typed: String, people: [HotlineServerPerson]) -> String {
+    var said = "Bans \(range.text)"
+    if let count = range.count, count > 1 {
+      said += ", \(count.formatted()) addresses"
+    } else if !range.isIPv4, !typed.contains("/"), !range.isOneAddress {
+      // An IPv6 address alone is banned with its network, as one person's is.
+      said += ", the network that address is on"
+    }
+    let on = people.filter { range.contains($0.address) }
+    switch on.count {
+    case 0:
+      return said + "."
+    case 1:
+      return said + ", and disconnects \(on[0].name)."
+    default:
+      return said + ", and disconnects \(on.count) people on from there."
+    }
+  }
+
+  private func ban() {
+    guard self.target != nil, !self.banning else {
+      return
+    }
+    let typed = self.typed
+    let name = self.name
+    let reason = self.reason
+    let length = self.length
+    self.banning = true
+    Task {
+      do {
+        try await self.host.ban(typed, name: name, reason: reason, for: length)
+        self.dismiss()
+      } catch let problem as HotlineServerBan.Problem {
+        self.refusal = problem.localizedDescription
+      } catch {
+        self.refusal = "The ban couldn't be saved."
+      }
+      self.banning = false
+    }
+  }
+}
+
 // MARK: - Messages
 
 /// A message from the server to one person.

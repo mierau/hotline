@@ -103,6 +103,9 @@ struct HostAudiencePage: View {
   /// How many from outside your network would be disconnected by making it just for your
   /// network, while that's being asked.
   @State private var outsidersToDisconnect: Int?
+  @State private var showingBans = false
+  /// Who's banned, for the row that opens them, as it says who.
+  @State private var bans: [HotlineServerBan] = []
 
   /// Where people on this network reach it, or will, with the address in it.
   private var networkAddressText: Text {
@@ -208,6 +211,17 @@ struct HostAudiencePage: View {
         }
       }
 
+      // Who's kept out, by name or address, which opens the list of them to let back in, or to
+      // ban more by hand.
+      Section {
+        HostDisclosureRow(help: "Show Banned") {
+          self.showingBans = true
+        } label: {
+          Text("Banned")
+          Text(self.bansSummary)
+        }
+      }
+
       // What people say, as everyone's shown it, from any app, as Hotline's own Privacy setting
       // does for the one person who has it on.
       Section {
@@ -219,6 +233,12 @@ struct HostAudiencePage: View {
     }
     .formStyle(.grouped)
     .navigationTitle("Audience")
+    .task(id: self.host.bansVersion) {
+      self.bans = await self.host.bans()
+    }
+    .sheet(isPresented: self.$showingBans) {
+      HostBansSheet(host: self.host)
+    }
     .sheet(isPresented: self.$showingInternet) {
       HostInternetSheet(host: self.host)
     }
@@ -265,6 +285,22 @@ struct HostAudiencePage: View {
       return
     }
     self.host.update { $0.hostReach = reach }
+  }
+
+  /// Who's banned, the newest first, by name, or their address when there's none: "Nobody", "Ada",
+  /// "Ada and 203.0.113.0/24", or "Ada, Bea and 3 more".
+  private var bansSummary: String {
+    let names = self.bans.map { $0.name.flatMap { $0.isEmpty ? nil : $0 } ?? $0.address }
+    switch names.count {
+    case 0:
+      return "Nobody"
+    case 1:
+      return names[0]
+    case 2:
+      return "\(names[0]) and \(names[1])"
+    default:
+      return "\(names[0]), \(names[1]) and \(names.count - 2) more"
+    }
   }
 
   private var trackersSummary: String {

@@ -217,7 +217,18 @@ extension HotlineServer {
     if banning != nil, target.connection.isLoopback {
       self.tell(id, "\(target.shownName) is on the server's own Mac, which can't be banned, so they were only disconnected.", fromServer: true)
     }
-    await self.remove(target, by: session, banning: banning)
+    await self.remove(target, by: session, banning: banning, because: banning == nil ? nil : self.reason(in: request, banning: target, from: id))
+  }
+
+  /// Why someone's banned, as an admin's client sends it with the ban, in its data field, which
+  /// classic servers keep with it. Classic clients, and Hotline, send who it is there, which says
+  /// nothing more, so that's no reason.
+  private func reason(in request: HotlineTransaction, banning target: Session, from id: Int) -> String? {
+    guard let said = HotlineServerBan.reason(self.said(request.getField(type: .data), limit: HotlineServerBan.reasonLimit * 4, from: id)?.text) else {
+      return nil
+    }
+    let isTheirName = [target.name, target.shownName].contains { $0.compare(said, options: [.caseInsensitive, .widthInsensitive]) == .orderedSame }
+    return isTheirName ? nil : said
   }
 
   /// Disconnects someone the server's host chose, banning them if they asked.
@@ -243,7 +254,10 @@ extension HotlineServer {
       self.banList.insert(banned)
       if permanently {
         _ = try? await self.database.add(HotlineServerBan(address: banned, name: name))
+      } else {
+        self.noteBanForNow(HotlineServerBan(address: banned, name: name))
       }
+      self.eventSink.yield(.bansChanged)
       self.activity.note(HotlineServerActivity(
         kind: permanently ? .bannedForGood : .bannedForNow, visitor: visitor, name: name,
         address: address, actor: HotlineServerVisitor.host
@@ -262,32 +276,45 @@ extension HotlineServer {
   /// - Parameters:
   ///   - admin: Who did it, or nil for the host, in the app.
   ///   - visitor: Who it's noted as being about, when it isn't who they are now.
-  private func remove(_ target: Session, by admin: Session?, banning asked: HotlineUserDisconnectOptions?, as visitor: HotlineServerVisitor.ID? = nil) async {
+  ///   - why: Why they're banned, as whoever banned them wrote it, which they're told, and is
+  ///     kept with the ban.
+  private func remove(_ target: Session, by admin: Session?, banning asked: HotlineUserDisconnectOptions?, as visitor: HotlineServerVisitor.ID? = nil, because why: String? = nil) async {
     let address = target.connection.address
     // This Mac is never banned, which would shut out its own Hotline, and anyone it passes
     // connections along from. They're only disconnected.
     let banning = target.connection.isLoopback ? nil : asked
     // An IPv6 address is banned by its network, which one machine usually has the whole of.
     let banned = HotlineServerGate.group(of: address)
+    // By an admin, or the host, in the app or in this Mac's own Hotline, which is no one else.
+    let by = admin.flatMap { $0.isHost ? nil : $0 }
+    let ban = HotlineServerBan(address: banned, name: target.name, login: target.login, reason: why, bannedBy: by?.name, bannedByLogin: by?.login)
     switch banning {
     case .temporarilyBan:
       // Until the server stops, as classic servers have it.
       self.banList.insert(banned)
+      self.noteBanForNow(ban)
+      self.eventSink.yield(.bansChanged)
     case .permanentlyBan:
       self.banList.insert(banned)
-      _ = try? await self.database.add(HotlineServerBan(address: banned, name: target.name, login: target.login))
+      _ = try? await self.database.add(ban)
+      self.eventSink.yield(.bansChanged)
     case nil:
       break
     }
 
-    let reason = banning == nil ? "You were disconnected" : "You were banned"
+    // Who did it, and why, when they said.
+    var told = banning == nil ? "You were disconnected" : "You were banned"
+    if let admin {
+      told += " by \(admin.name)"
+    }
+    told += banning != nil ? why.map { ": “\($0)”" } ?? "." : "."
     // A ban is for everyone from there, so whoever else they are there goes too.
     let leaving = banning == nil ? [target] : self.sessions.values.filter { other in
       other.connection.id == target.connection.id || !other.isHost && !other.connection.isLoopback && HotlineServerGate.group(of: other.connection.address) == banned
     }
     for session in leaving {
       var notice = self.newTransaction(.disconnectMessage)
-      notice.setFieldText(type: .data, val: admin.map { "\(reason) by \($0.name)." } ?? "\(reason).", encoding: session.textEncoding)
+      notice.setFieldText(type: .data, val: told, encoding: session.textEncoding)
       session.connection.send(notice)
     }
     var entry = self.entry(banning == nil ? .disconnected : banning == .permanentlyBan ? .bannedForGood : .bannedForNow, about: target)
@@ -314,6 +341,9 @@ extension HotlineServer {
     let banning = !target.connection.isLoopback && !isShared
     if banning {
       self.banList.insert(banned, until: .now + Self.floodBan)
+      let seconds = Double(Self.floodBan.components.seconds)
+      self.noteBanForNow(HotlineServerBan(address: banned, name: target.name, login: target.login, expires: .now.addingTimeInterval(seconds), isForFlooding: true))
+      self.eventSink.yield(.bansChanged)
     }
     let leaving = !banning ? [target] : self.sessions.values.filter { other in
       other.connection.id == id || !other.isHost && !other.connection.isLoopback && HotlineServerGate.group(of: other.connection.address) == banned
@@ -341,19 +371,121 @@ extension HotlineServer {
     return "You were sending too much, too fast. You can connect again in \(Self.waitText(ends - .now))."
   }
 
-  /// Lets an address in again, itself and its network, noting it as `visitor`'s, if one's given.
+  /// Lets an address in again, lifting every ban it's under: of it, its network, or a range it's
+  /// in, as letting someone back in is what's asked. It's noted as `visitor`'s, if one's given.
   public func liftBan(address: String, visitor: HotlineServerVisitor.ID? = nil, name: String? = nil) async {
-    let lifted: Set<String> = [address, HotlineServerGate.group(of: address)]
-    for banned in lifted {
-      self.banList.remove(banned)
+    let exactly: Set<String> = [address, HotlineServerGate.group(of: address)]
+    func covers(_ ban: HotlineServerBan) -> Bool {
+      exactly.contains(ban.address) || ban.range?.contains(address) == true
     }
-    for ban in (try? await self.database.bans()) ?? [] where lifted.contains(ban.address) {
+    for ban in (try? await self.database.bans()) ?? [] where covers(ban) {
       try? await self.database.removeBan(id: ban.id)
     }
+    self.bansForNow.removeAll(where: covers)
+    await self.refreshBanList()
+    self.eventSink.yield(.bansChanged)
     if let visitor {
       self.activity.note(HotlineServerActivity(kind: .unbanned, visitor: visitor, name: name, address: address, actor: HotlineServerVisitor.host))
       await self.writeActivity()
     }
+  }
+
+  // MARK: - Bans, as the Host Keeps Them
+
+  /// Every ban, the newest first: those saved, for good or for a while, and those for now, until it
+  /// stops, or after flooding, leaving out any whose time is up.
+  public func bans() async -> [HotlineServerBan] {
+    let now = Date.now
+    let saved = (try? await self.database.bans()) ?? []
+    return (saved + self.bansForNow)
+      .filter { $0.expires.map { $0 > now } ?? true }
+      .sorted { $0.created > $1.created }
+  }
+
+  /// Bans what the host typed, an address or a range of them, for `length`, as who `name` says, for
+  /// `reason`, and disconnects anyone on from there, though never this Mac's own, telling them why.
+  /// Throws why not, for what isn't an address, is too many of them, or takes in this Mac.
+  public func ban(_ typed: String, name: String? = nil, reason: String? = nil, for length: HotlineServerBan.Length) async throws {
+    let range = try HotlineServerBan.target(of: typed).get()
+    let name = name.map { HotlineServerText.name($0) }.flatMap { $0.isEmpty ? nil : $0 }
+    let reason = HotlineServerBan.reason(reason)
+    let expires = length.duration.map { Date.now.addingTimeInterval($0) }
+    let ban = HotlineServerBan(address: range.text, name: name, expires: expires, reason: reason, isForNow: length == .untilServerStops)
+    if length == .untilServerStops {
+      self.noteBanForNow(ban)
+    } else {
+      _ = try await self.database.add(ban)
+    }
+    await self.refreshBanList()
+    self.eventSink.yield(.bansChanged)
+
+    let kind: HotlineServerActivity.Kind = switch length {
+    case .forGood: .bannedForGood
+    case .untilServerStops: .bannedForNow
+    case .hour, .day, .week: .bannedForAWhile
+    }
+    self.activity.note(HotlineServerActivity(
+      kind: kind, name: name ?? range.text, address: range.text, detail: length.duration.map { String(Int($0)) }, actor: HotlineServerVisitor.host
+    ))
+    // Anyone on from there goes, as anyone banned does, told why, if there's a reason.
+    let leaving = self.sessions.values.filter { !$0.isHost && !$0.connection.isLoopback && range.contains($0.connection.address) }
+    let told = reason.map { "You were banned: “\($0)”" } ?? "You were banned."
+    for session in leaving {
+      var notice = self.newTransaction(.disconnectMessage)
+      notice.setFieldText(type: .data, val: told, encoding: session.textEncoding)
+      session.connection.send(notice)
+      var entry = self.entry(.disconnected, about: session)
+      entry.actor = HotlineServerVisitor.host
+      self.activity.note(entry)
+    }
+    for session in leaving {
+      await self.end(session.connection.id, closeAtOnce: false)
+    }
+    await self.writeActivity()
+  }
+
+  /// Lifts one ban, as the host chose it from them all, leaving any others as they are, though
+  /// they may cover the same addresses.
+  public func liftBan(_ ban: HotlineServerBan) async {
+    if ban.isForNow {
+      self.bansForNow.removeAll { $0.id == ban.id }
+    } else {
+      try? await self.database.removeBan(id: ban.id)
+    }
+    await self.refreshBanList()
+    self.eventSink.yield(.bansChanged)
+    self.activity.note(HotlineServerActivity(kind: .unbanned, name: ban.name ?? ban.address, address: ban.address, actor: HotlineServerVisitor.host))
+    await self.writeActivity()
+  }
+
+  /// Keeps a ban for now, until the server stops, or `expires`, in place of any for now of the
+  /// same addresses.
+  func noteBanForNow(_ ban: HotlineServerBan) {
+    var ban = ban
+    self.lastBanForNowID -= 1
+    ban.id = self.lastBanForNowID
+    ban.isForNow = true
+    self.bansForNow.removeAll { $0.address == ban.address }
+    self.bansForNow.append(ban)
+  }
+
+  /// Brings who's turned away up to date with every ban there is: those saved, and those for now.
+  func refreshBanList() async {
+    let now = Date.now
+    var forGood: [String] = []
+    var timed: [String: ContinuousClock.Instant] = [:]
+    for ban in ((try? await self.database.bans()) ?? []) + self.bansForNow {
+      guard let expires = ban.expires else {
+        forGood.append(ban.address)
+        continue
+      }
+      guard expires > now else {
+        continue
+      }
+      let until = ContinuousClock.now + .seconds(expires.timeIntervalSince(now))
+      timed[ban.address] = max(timed[ban.address] ?? until, until)
+    }
+    self.banList.replace(forGood: forGood, until: timed)
   }
 }
 #endif

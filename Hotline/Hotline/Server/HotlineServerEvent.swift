@@ -17,6 +17,8 @@ public enum HotlineServerEvent: Sendable {
   case personLeft(id: UInt16)
   /// An account was made, changed or deleted.
   case accountsChanged
+  /// Someone, or some addresses, were banned, or let back in.
+  case bansChanged
   /// It was listed on a tracker, or couldn't be.
   case trackerUpdated(id: UUID, result: HotlineServerTrackerResult)
   /// What's happened was written to its activity, which shows it there now.

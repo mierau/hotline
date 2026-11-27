@@ -21,7 +21,7 @@ struct AccountManagerView: View {
   @State private var askingAboutGuests = false
   /// Why guests couldn't be let in or kept out, as the server said.
   @State private var guestsFailure: String?
-  @Environment(\.accountsDrawGlass) private var drawsGlass
+  @Environment(\.headerDrawsGlass) private var drawsGlass
   
   private func newAccount() {
     self.creatorShown = true
@@ -245,7 +245,7 @@ struct AccountManagerView: View {
       
       // Drawn together, as glass can't show the glass beside it.
       if self.drawsGlass {
-        GlassEffectContainer(spacing: AccountHeaderButtonStyle.spacing) {
+        GlassEffectContainer(spacing: GlassHeaderButtonStyle.spacing) {
           self.headerButtons
         }
       } else {
@@ -256,7 +256,7 @@ struct AccountManagerView: View {
 
   /// The selected one's buttons, edit and delete, joined, and a new one's.
   private var headerButtons: some View {
-    HStack(spacing: AccountHeaderButtonStyle.spacing) {
+    HStack(spacing: GlassHeaderButtonStyle.spacing) {
       HStack(spacing: 0) {
         Button {
           if let account = self.selection {
@@ -265,7 +265,7 @@ struct AccountManagerView: View {
         } label: {
           Image(systemName: "pencil")
         }
-        .buttonStyle(AccountHeaderButtonStyle(joined: true))
+        .buttonStyle(GlassHeaderButtonStyle(joined: true))
         .help("Edit Account")
         
         Button {
@@ -275,19 +275,19 @@ struct AccountManagerView: View {
         } label: {
           Image(systemName: "trash")
         }
-        .buttonStyle(AccountHeaderButtonStyle(joined: true))
+        .buttonStyle(GlassHeaderButtonStyle(joined: true))
         .help("Delete Account")
       }
       .disabled(self.selection == nil)
-      .padding(.horizontal, AccountHeaderButtonStyle.joinedInset)
-      .accountHeaderJoined()
+      .padding(.horizontal, GlassHeaderButtonStyle.joinedInset)
+      .glassHeaderJoined()
       
       Button {
         self.newAccount()
       } label: {
         Image(systemName: "plus")
       }
-      .buttonStyle(AccountHeaderButtonStyle(prominent: true))
+      .buttonStyle(GlassHeaderButtonStyle(prominent: true))
       .help("New Account")
     }
   }
@@ -395,16 +395,16 @@ struct AccountManagerView: View {
 
 // MARK: - Header Buttons
 
-/// A symbol's button in the accounts' header, as a toolbar's are from macOS 26: round Liquid Glass
-/// that gives as it's clicked, in the text's color, and faint when it can't be clicked. Prominent,
-/// it's glass in the accent, or a server's theme's, with a white symbol, as a default button is.
-/// Joined with the buttons beside it, it's the symbol alone, on the one piece of glass that
-/// `accountHeaderJoined()` puts behind them all.
+/// A symbol's button in a sheet's header, as Accounts and Banned have them, and as a toolbar's are
+/// from macOS 26: round Liquid Glass that gives as it's clicked, in the text's color, and faint
+/// when it can't be clicked. Prominent, it's glass in the accent, or a server's theme's, with a
+/// white symbol, as a default button is. Joined with the buttons beside it, it's the symbol alone,
+/// on the one piece of glass that `glassHeaderJoined()` puts behind them all.
 ///
 /// Joined buttons don't each have glass of their own, joined with `glassEffectUnion`, as each one's
 /// glass that gives as it's clicked then takes clicks across the whole piece, and the last one's
 /// gets them all.
-private struct AccountHeaderButtonStyle: ButtonStyle {
+struct GlassHeaderButtonStyle: ButtonStyle {
   /// How big each button is, across and down.
   static let size: CGFloat = 32
   /// How wide each joined button is, wider than it's tall, so its symbol has room from the next
@@ -420,7 +420,7 @@ private struct AccountHeaderButtonStyle: ButtonStyle {
 
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.serverTheme) private var theme
-  @Environment(\.accountsDrawGlass) private var drawsGlass
+  @Environment(\.headerDrawsGlass) private var drawsGlass
 
   init(prominent: Bool = false) {
     self.prominent = prominent
@@ -460,22 +460,22 @@ private struct AccountHeaderButtonStyle: ButtonStyle {
   }
 }
 
-private extension View {
+extension View {
   /// Buttons joined into one piece: one capsule of glass behind them all.
-  func accountHeaderJoined() -> some View {
-    self.accountGlass(in: .capsule)
+  func glassHeaderJoined() -> some View {
+    self.headerGlass(in: .capsule)
   }
 
   /// Liquid Glass, or where it can't be drawn, as in pictures taken offscreen, a fill like it.
-  func accountGlass(in shape: some InsettableShape) -> some View {
-    self.modifier(AccountGlass(shape: shape))
+  func headerGlass(in shape: some InsettableShape) -> some View {
+    self.modifier(HeaderGlass(shape: shape))
   }
 }
 
 /// Liquid Glass, or a fill like it where glass can't be drawn.
-private struct AccountGlass<S: InsettableShape>: ViewModifier {
+struct HeaderGlass<S: InsettableShape>: ViewModifier {
   let shape: S
-  @Environment(\.accountsDrawGlass) private var drawsGlass
+  @Environment(\.headerDrawsGlass) private var drawsGlass
 
   func body(content: Content) -> some View {
     if self.drawsGlass {
@@ -593,14 +593,15 @@ private struct AccountGuestsCard: View {
     .padding(.leading, 8)
     .padding(.trailing, 10)
     .padding(.vertical, 8)
-    .accountGlass(in: .rect(cornerRadius: 16))
+    .headerGlass(in: .rect(cornerRadius: 16))
   }
 }
 
 extension EnvironmentValues {
   /// Where the account screens manage accounts.
   @Entry var accountManager: (any AccountManaging)? = nil
-  /// Whether the account screens' buttons and guests are on Liquid Glass, as they are everywhere
-  /// but in pictures of them taken offscreen, which can't draw glass, and so turn it off.
-  @Entry var accountsDrawGlass = true
+  /// Whether sheets' header buttons, as Accounts and Banned have them, and Accounts' guests, are on
+  /// Liquid Glass, as they are everywhere but in pictures of them taken offscreen, which can't draw
+  /// glass, and so turn it off.
+  @Entry var headerDrawsGlass = true
 }

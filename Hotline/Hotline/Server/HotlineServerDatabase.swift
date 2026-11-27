@@ -34,7 +34,7 @@ public actor HotlineServerDatabase {
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 6
+  static let currentVersion: Int32 = 7
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -188,14 +188,17 @@ public actor HotlineServerDatabase {
   // MARK: - Bans
 
   public func bans() throws -> [HotlineServerBan] {
-    try self.rows("SELECT id, address, name, login, created, expires FROM bans ORDER BY created DESC") { row in
+    try self.rows("SELECT id, address, name, login, created, expires, reason, by_name, by_login FROM bans ORDER BY created DESC") { row in
       HotlineServerBan(
         id: row.int64(0),
         address: row.text(1) ?? "",
         name: row.text(2),
         login: row.text(3),
         created: Date(timeIntervalSince1970: row.double(4)),
-        expires: row.optionalDouble(5).map(Date.init(timeIntervalSince1970:))
+        expires: row.optionalDouble(5).map(Date.init(timeIntervalSince1970:)),
+        reason: row.text(6),
+        bannedBy: row.text(7),
+        bannedByLogin: row.text(8)
       )
     }
   }
@@ -203,12 +206,15 @@ public actor HotlineServerDatabase {
   /// Saves a ban, and gives it back with its id.
   @discardableResult
   public func add(_ ban: HotlineServerBan) throws -> HotlineServerBan {
-    try self.run("INSERT INTO bans (address, name, login, created, expires) VALUES (?1, ?2, ?3, ?4, ?5)", [
+    try self.run("INSERT INTO bans (address, name, login, created, expires, reason, by_name, by_login) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", [
       .text(ban.address),
       ban.name.map(Value.text) ?? .null,
       ban.login.map(Value.text) ?? .null,
       .double(ban.created.timeIntervalSince1970),
       ban.expires.map { .double($0.timeIntervalSince1970) } ?? .null,
+      ban.reason.map(Value.text) ?? .null,
+      ban.bannedBy.map(Value.text) ?? .null,
+      ban.bannedByLogin.map(Value.text) ?? .null,
     ])
     var saved = ban
     saved.id = sqlite3_last_insert_rowid(self.db)
@@ -594,6 +600,13 @@ public actor HotlineServerDatabase {
     ALTER TABLE news_feeds ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE news_feeds ADD COLUMN feed_wait REAL;
     """,
+    // Why someone was banned, and who banned them: an admin, by the name they had then and their
+    // account, or the host, for neither.
+    """
+    ALTER TABLE bans ADD COLUMN reason TEXT;
+    ALTER TABLE bans ADD COLUMN by_name TEXT;
+    ALTER TABLE bans ADD COLUMN by_login TEXT;
+    """,
   ]
 }
 
@@ -664,17 +677,25 @@ extension HotlineServerDatabase {
         }
       }
       if tables.contains("bans") {
-        contents.bans = try Self.select("SELECT address, name, login, created, expires FROM bans ORDER BY created DESC LIMIT 10000", on: db) { row in
+        // Why, and by whom, from a server that kept them.
+        let more = version >= 7 ? ", reason, by_name, by_login" : ""
+        contents.bans = try Self.select("SELECT address, name, login, created, expires\(more) FROM bans ORDER BY created DESC LIMIT 10000", on: db) { row in
           let address = HotlineServerText.name(row.text(0) ?? "")
           guard !address.isEmpty, address.count <= 64 else {
             return nil
+          }
+          let named = { (column: Int32) in
+            version >= 7 ? row.text(column).map { HotlineServerText.name($0) }.flatMap { $0.isEmpty ? nil : $0 } : nil
           }
           return HotlineServerBan(
             address: address,
             name: row.text(1).map { HotlineServerText.name($0) },
             login: row.text(2).map { HotlineServerText.name($0) },
             created: Self.date(row.double(3)) ?? .now,
-            expires: row.optionalDouble(4).flatMap(Self.date)
+            expires: row.optionalDouble(4).flatMap(Self.date),
+            reason: version >= 7 ? HotlineServerBan.reason(row.text(5)) : nil,
+            bannedBy: named(6),
+            bannedByLogin: named(7)
           )
         }.compactMap { $0 }
       }
@@ -816,24 +837,118 @@ extension HotlineServerDatabase {
   }
 }
 
-/// Someone kept off a server, by the address they connected from.
+/// Someone kept off a server, by the address they connected from, or a range of addresses, as
+/// its host typed it.
 public struct HotlineServerBan: Sendable, Equatable, Identifiable {
   public var id: Int64 = 0
+  /// An address, an IPv6 network, as one person's is banned by, or a range, with "/".
   public var address: String
-  /// Who it was, when they were banned while connected.
+  /// Who it was, by the name they had when they were banned while on, or as the host wrote it.
   public var name: String?
+  /// Their account, if they were on with one.
   public var login: String?
   public var created: Date = .now
-  /// When it ends, or nil for never.
+  /// When it ends, or nil for never, or, for one for now, when the server stops.
   public var expires: Date?
+  /// Why, as whoever banned them wrote it, if they did.
+  public var reason: String?
+  /// Who banned them: an admin, by the name they had then, and their account, or the host, in the
+  /// app, for nil, or, for one for flooding, the server itself.
+  public var bannedBy: String?
+  public var bannedByLogin: String?
+  /// Whether it's kept only while the server's on, rather than saved: one until it stops, or one
+  /// for a while, after flooding.
+  public var isForNow = false
+  /// Whether the server made it, for sending too much, too fast.
+  public var isForFlooding = false
 
-  public init(id: Int64 = 0, address: String, name: String? = nil, login: String? = nil, created: Date = .now, expires: Date? = nil) {
+  public init(
+    id: Int64 = 0, address: String, name: String? = nil, login: String? = nil, created: Date = .now, expires: Date? = nil,
+    reason: String? = nil, bannedBy: String? = nil, bannedByLogin: String? = nil, isForNow: Bool = false, isForFlooding: Bool = false
+  ) {
     self.id = id
     self.address = address
     self.name = name
     self.login = login
     self.created = created
     self.expires = expires
+    self.reason = reason
+    self.bannedBy = bannedBy
+    self.bannedByLogin = bannedByLogin
+    self.isForNow = isForNow
+    self.isForFlooding = isForFlooding
+  }
+
+  /// The most of a reason kept, in characters, which says why in a sentence or two.
+  public static let reasonLimit = 200
+
+  /// A reason, as whoever banned them wrote it: tidied to one line, no longer than `reasonLimit`,
+  /// or nil for none.
+  public static func reason(_ written: String?) -> String? {
+    let line = HotlineServerText.name(written ?? "", limit: (characters: Self.reasonLimit, bytes: Self.reasonLimit * 4))
+    return line.isEmpty ? nil : line
+  }
+
+  /// The addresses it covers.
+  public var range: HotlineServerAddressRange? {
+    HotlineServerAddressRange(self.address)
+  }
+
+  /// How long a ban lasts, as its host chooses.
+  public enum Length: Hashable, Sendable, CaseIterable {
+    case hour
+    case day
+    case week
+    case untilServerStops
+    case forGood
+
+    /// How long it lasts, or nil for one that lasts until something else ends it.
+    public var duration: TimeInterval? {
+      switch self {
+      case .hour: 3_600
+      case .day: 86_400
+      case .week: 604_800
+      case .untilServerStops, .forGood: nil
+      }
+    }
+  }
+
+  /// Why what's typed can't be banned.
+  public enum Problem: Error, Equatable, LocalizedError {
+    case notAnAddress
+    case thisMac
+    case tooMany
+
+    public var errorDescription: String? {
+      switch self {
+      case .notAnAddress: "That isn't an IP address, or a range of them."
+      case .thisMac: "That would ban this Mac, which can't be banned."
+      case .tooMany: "That's too many addresses to ban at once."
+      }
+    }
+  }
+
+  /// The widest a ban typed by hand can be, so no one shuts out everyone by a slip: a /8 for IPv4,
+  /// sixteen million addresses, and a /32 for IPv6, the most an internet provider has.
+  public static let widestIPv4 = 8
+  public static let widestIPv6 = 32
+
+  /// What a host typed to ban, as it's banned: an address, an IPv6 one by its network, as one
+  /// person is, or a range, as "203.0.113.0/24" or "203.0.113.*" has it, or why it can't be.
+  public static func target(of typed: String) -> Result<HotlineServerAddressRange, Problem> {
+    let text = typed.trimmingCharacters(in: .whitespaces)
+    let isOneAddress = !text.contains("/") && !text.contains("*")
+    guard let range = HotlineServerAddressRange(isOneAddress ? HotlineServerGate.group(of: text) : text) else {
+      return .failure(.notAnAddress)
+    }
+    guard range.prefix >= (range.isIPv4 ? Self.widestIPv4 : Self.widestIPv6) else {
+      return .failure(.tooMany)
+    }
+    // Nothing of 127.0.0.0/8, as all of it's this Mac, which a ban that wide or wider holds.
+    guard range.isIPv4 ? range.bytes[0] != 127 : !range.contains("::1") else {
+      return .failure(.thisMac)
+    }
+    return .success(range)
   }
 }
 #endif

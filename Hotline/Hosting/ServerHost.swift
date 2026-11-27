@@ -50,6 +50,8 @@ final class ServerHost {
   private(set) var secureProblem: String?
   /// Goes up whenever accounts change, so whatever lists them looks again.
   private(set) var accountsVersion = 0
+  /// Goes up whenever anyone's banned or let back in, so whatever lists bans looks again.
+  private(set) var bansVersion = 0
   /// How many accounts there are, once they've been counted.
   private(set) var accountCount: Int?
   /// How many posts the board has, and topics and articles the news has, once they've been
@@ -341,6 +343,8 @@ final class ServerHost {
       case .accountsChanged:
         self.accountsVersion += 1
         self.accountCount = nil
+      case .bansChanged:
+        self.bansVersion += 1
       case .activityRecorded:
         recorded = true
       case .trackerUpdated(let id, let result):

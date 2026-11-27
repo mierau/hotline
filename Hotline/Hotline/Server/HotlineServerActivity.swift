@@ -41,6 +41,9 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case bannedForNow
     case bannedForGood
     case unbanned
+    /// Someone, or a range of addresses, was banned for a while, by `actor`, for as many seconds
+    /// as `detail` says.
+    case bannedForAWhile
     /// An account was made, changed or deleted, by `actor`, with its login as `detail`.
     case accountCreated
     case accountChanged

@@ -582,4 +582,113 @@ struct HotlineServerAllowance: Sendable {
     Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
   }
 }
+
+/// Addresses a ban can cover: one, or a network of them, those whose first `prefix` bits are its
+/// own, IPv4 or IPv6.
+public struct HotlineServerAddressRange: Hashable, Sendable {
+  /// Its first address, every bit after `prefix` zero: 4 bytes for IPv4, 16 for IPv6.
+  public let bytes: [UInt8]
+  public let prefix: Int
+
+  public var isIPv4: Bool {
+    self.bytes.count == 4
+  }
+
+  /// Whether it's one address, not a network of them.
+  public var isOneAddress: Bool {
+    self.prefix == self.bytes.count * 8
+  }
+
+  /// How many addresses it covers, for IPv4, where that's a number people can picture.
+  public var count: Int? {
+    self.isIPv4 ? 1 << (32 - self.prefix) : nil
+  }
+
+  /// What's typed, read: an address, a network by how many bits are its own, as "203.0.113.0/24"
+  /// or "2001:db8::/48", or, for IPv4, with stars for the parts any of its addresses can have, as
+  /// "203.0.113.*". Bits past the network's are let go of, as they say nothing.
+  public init?(_ typed: String) {
+    var text = typed.trimmingCharacters(in: .whitespaces)
+    var prefix: Int?
+    if let slash = text.firstIndex(of: "/") {
+      guard let bits = Int(text[text.index(after: slash)...]) else {
+        return nil
+      }
+      prefix = bits
+      text = String(text[..<slash])
+    } else if text.contains("*") {
+      // Stars only at the end, each a whole part: "203.0.113.*", "203.0.*.*".
+      var parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+      guard parts.count == 4 else {
+        return nil
+      }
+      var stars = 0
+      while parts.last == "*" {
+        parts.removeLast()
+        stars += 1
+      }
+      guard !parts.isEmpty, !parts.contains(where: { $0.contains("*") }) else {
+        return nil
+      }
+      text = (parts + Array(repeating: "0", count: stars)).joined(separator: ".")
+      prefix = 32 - 8 * stars
+    }
+    guard let bytes = Self.bytes(of: text) else {
+      return nil
+    }
+    let bits = prefix ?? bytes.count * 8
+    guard (0...(bytes.count * 8)).contains(bits) else {
+      return nil
+    }
+    self.init(bytes: bytes, prefix: bits)
+  }
+
+  init(bytes: [UInt8], prefix: Int) {
+    self.bytes = Self.masked(bytes, to: prefix)
+    self.prefix = prefix
+  }
+
+  /// Whether `address`, as connections' are written, is one of them.
+  public func contains(_ address: String) -> Bool {
+    guard let bytes = Self.bytes(of: address), bytes.count == self.bytes.count else {
+      return false
+    }
+    return Self.masked(bytes, to: self.prefix) == self.bytes
+  }
+
+  /// As it's shown and kept: the address alone, for one, or else the first, "/", and how many bits
+  /// are the network's.
+  public var text: String {
+    let address: String
+    if self.isIPv4 {
+      address = self.bytes.map(String.init).joined(separator: ".")
+    } else if let ipv6 = IPv6Address(Data(self.bytes)) {
+      address = "\(ipv6)"
+    } else {
+      address = stride(from: 0, to: 16, by: 2).map { String(format: "%x", UInt16(self.bytes[$0]) << 8 | UInt16(self.bytes[$0 + 1])) }.joined(separator: ":")
+    }
+    return self.isOneAddress ? address : "\(address)/\(self.prefix)"
+  }
+
+  /// An address's bytes, as connections' are written, an IPv4 one in its IPv6 form as itself.
+  static func bytes(of address: String) -> [UInt8]? {
+    if !address.contains(":") {
+      return IPv4Address(address).map { [UInt8]($0.rawValue) }
+    }
+    guard let ipv6 = IPv6Address(address) else {
+      return nil
+    }
+    if ipv6.isIPv4Mapped, let ipv4 = ipv6.asIPv4 {
+      return [UInt8](ipv4.rawValue)
+    }
+    return [UInt8](ipv6.rawValue)
+  }
+
+  private static func masked(_ bytes: [UInt8], to prefix: Int) -> [UInt8] {
+    bytes.enumerated().map { index, byte in
+      let kept = max(0, min(8, prefix - index * 8))
+      return byte & (UInt8(0xFF) << UInt8(8 - kept))
+    }
+  }
+}
 #endif

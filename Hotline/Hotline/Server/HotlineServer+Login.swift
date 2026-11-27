@@ -551,18 +551,18 @@ extension HotlineServer {
     }
   }
 
-  /// Takes up the bans saved, dropping any that have run out.
+  /// Takes up the bans saved, dropping any that have run out, and those for now that were until
+  /// it stopped, keeping those for a while, as after flooding, which go on till their time's up.
   func loadBans() async throws {
     let now = Date.now
-    var addresses = Set<String>()
     for ban in try await self.database.bans() {
       if let expires = ban.expires, expires <= now {
         try await self.database.removeBan(id: ban.id)
-      } else {
-        addresses.insert(ban.address)
       }
     }
-    self.banList.replace(with: addresses)
+    self.bansForNow.removeAll { ($0.expires ?? .distantPast) <= now }
+    await self.refreshBanList()
+    self.eventSink.yield(.bansChanged)
   }
 }
 #endif

@@ -150,6 +150,40 @@ struct ServerUsersTests {
     await back.disconnect()
   }
 
+  @Test func aBanFromAnAdminSaysWhoBannedThemAndWhy() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    try await local.database.insert(HotlineServerAccount(login: "mod", name: "Mod", access: [.canDisconnectUsers], password: HotlineServerPassword("pw", iterations: 1_000)))
+    addresses.current = "198.51.100.1"
+    let mod = try await local.connect(name: "Mod", login: "mod", password: "pw")
+    addresses.current = "198.51.100.2"
+    let chief = try await ServerAccountsTests.classic(on: local, login: "chief", access: [.canDisconnectUsers])
+    addresses.current = "203.0.113.7"
+    let ada = try await local.connect(name: "Ada")
+    addresses.current = "203.0.113.8"
+    let bea = try await local.connect(name: "Bea")
+    defer { Task { await mod.disconnect(); await chief.close() } }
+
+    // As Hotline and classic clients send a ban, with who it is, which is no reason.
+    try await mod.client.disconnectUser(userID: try await local.userID(of: "Ada"), options: .permanentlyBan, name: "Ada")
+    #expect(await ada.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned by Mod.")
+    // With a reason in its place, which they're told, and which is kept.
+    var request = await chief.transaction(.disconnectUser)
+    request.setFieldUInt16(type: .userID, val: try await local.userID(of: "Bea"))
+    request.setFieldUInt16(type: .options, val: HotlineUserDisconnectOptions.temporarilyBan.rawValue)
+    request.setFieldText(type: .data, val: "Spamming the board", encoding: .macOSRoman)
+    #expect(try await chief.request(request).errorCode == 0)
+    #expect(await bea.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned by Chief: “Spamming the board”")
+
+    let bans = await local.server.bans()
+    #expect(bans.map(\.name) == ["Bea", "Ada"])
+    #expect(bans[0].reason == "Spamming the board" && bans[0].bannedBy == "Chief" && bans[0].bannedByLogin == "chief")
+    #expect(bans[1].reason == nil && bans[1].bannedBy == "Mod" && bans[1].bannedByLogin == "mod")
+    // Kept with the ban that's saved.
+    #expect(try await local.database.bans().first?.bannedBy == "Mod")
+  }
+
   @Test func ipv6BansAreForTheirWholeNetwork() async throws {
     let addresses = TestAddresses()
     let local = try await LocalServer.start(addresses: addresses)

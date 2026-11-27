@@ -27,6 +27,25 @@ struct ServerStorageTests {
     #expect(try await database.accounts().isEmpty)
   }
 
+  @Test func bansKeepWhyAndWhoBannedThemInACopyToo() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Bans-\(UUID())")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      try await database.add(HotlineServerBan(address: "203.0.113.0/24", name: "Spammers", reason: "Selling things in chat", bannedBy: "Ada", bannedByLogin: "ada"))
+      #expect(try await database.bans().first?.reason == "Selling things in chat")
+      await database.close()
+    }
+    let contents = try HotlineServerDatabase.readUntrusted(url)
+    let fresh = try HotlineServerDatabase(url: nil)
+    try await fresh.insert(contents)
+    let copied = try #require(try await fresh.bans().first)
+    #expect(copied.address == "203.0.113.0/24" && copied.name == "Spammers")
+    #expect(copied.reason == "Selling things in chat" && copied.bannedBy == "Ada" && copied.bannedByLogin == "ada")
+  }
+
   @Test func bansAndActivityAreKept() async throws {
     let database = try HotlineServerDatabase(url: nil)
     let ban = try await database.add(HotlineServerBan(address: "10.0.0.9", name: "Spammer", expires: .now.addingTimeInterval(3_600)))

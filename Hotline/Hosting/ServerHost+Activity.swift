@@ -65,5 +65,32 @@ extension ServerHost {
     }
     await server.liftBan(address: address, visitor: visitor.id, name: visitor.name)
   }
+
+  // MARK: - Bans
+
+  /// Every ban on your server, the newest first, as Audience lists them, on or off.
+  func bans() async -> [HotlineServerBan] {
+    guard let server = try? await self.prepare() else {
+      return []
+    }
+    return await server.bans()
+  }
+
+  /// Bans what you typed, an address or a range of them, for `length`, as who `name` says, for
+  /// `reason`. Throws why not, as `HotlineServerBan.Problem` says it, or for the database.
+  func ban(_ typed: String, name: String, reason: String, for length: HotlineServerBan.Length) async throws {
+    let server = try await self.prepare()
+    try await server.ban(typed, name: name, reason: reason, for: length)
+  }
+
+  /// Lifts each of these bans, letting anyone they kept out back in, unless another still does.
+  func liftBans(_ bans: [HotlineServerBan]) async {
+    guard let server = try? await self.prepare() else {
+      return
+    }
+    for ban in bans {
+      await server.liftBan(ban)
+    }
+  }
 }
 #endif

@@ -117,6 +117,12 @@ enum HostActivityText {
       return self.moderation("nosign", .serious, done: "banned", until: "until the server stops", by: actor ?? "you", to: subject, everyone: everyone, byThem: byThem)
     case .bannedForGood:
       return self.moderation("nosign", .serious, done: "banned", until: "for good", by: actor ?? "you", to: subject, everyone: everyone, byThem: byThem)
+    case .bannedForAWhile:
+      // For an hour, a day or a week, as the host chose.
+      let length = entry.detail.flatMap(Double.init).map {
+        "for " + Duration.seconds($0).formatted(.units(allowed: [.weeks, .days, .hours, .minutes], width: .wide, maximumUnitCount: 1))
+      } ?? "for a while"
+      return self.moderation("nosign", .serious, done: "banned", until: length, by: actor ?? "you", to: subject, everyone: everyone, byThem: byThem)
     case .unbanned:
       let line = byThem ? "Let \(subject) back in" : everyone ? "\(self.capitalized(actor ?? "you")) let \(subject) back in" : "Let back in by \(actor ?? "you")"
       return HostActivityLine(symbol: "checkmark.circle", title: line)

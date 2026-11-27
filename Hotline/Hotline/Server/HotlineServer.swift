@@ -110,6 +110,10 @@ public actor HotlineServer {
   private var publicPorts = PublicPorts()
   /// Banned addresses, which are turned away when they log in.
   let banList = HotlineServerBanList()
+  /// Bans kept only while it's on, until it stops, or for a while, as after flooding, which the
+  /// database doesn't have, by numbers of their own, below zero.
+  var bansForNow: [HotlineServerBan] = []
+  var lastBanForNowID: Int64 = 0
   /// Which new connections are taken at all.
   let gate: HotlineServerGate
   /// What's happened, waiting to be written to the database.
@@ -285,6 +289,9 @@ public actor HotlineServer {
     // So it's only off once everyone's been sent why, which Hotline quitting straight after needs.
     await HotlineServerConnection.closed(told, within: Self.goodbyeDeadline)
     self.chats.removeAll()
+    // Those until it stopped are over, though not what they kept out, until it starts again.
+    self.bansForNow.removeAll { $0.expires == nil }
+    self.eventSink.yield(.bansChanged)
     self.activity.note(HotlineServerActivity(kind: .stopped))
     await self.writeActivity()
     self.eventSink.yield(.stopped)
@@ -1502,15 +1509,19 @@ final class HotlineServerBanList: Sendable {
     var addresses: Set<String> = []
     /// Those kept out for a while, with when each can come back.
     var until: [String: ContinuousClock.Instant] = [:]
+    /// Networks, as a ban written with "/" or a star covers, for good, and for a while.
+    var ranges: Set<HotlineServerAddressRange> = []
+    var rangesUntil: [HotlineServerAddressRange: ContinuousClock.Instant] = [:]
   }
 
   private let bans = OSAllocatedUnfairLock(initialState: Bans())
 
-  /// Whether `address` is banned, itself or by its network.
+  /// Whether `address` is banned, itself, by its network, or by a range it's in.
   func contains(_ address: String, now: ContinuousClock.Instant = .now) -> Bool {
     let group = HotlineServerGate.group(of: address)
     return self.bans.withLock { bans in
-      bans.addresses.contains(address) || bans.addresses.contains(group) || Self.end(of: [address, group], in: &bans, now: now) != nil
+      bans.addresses.contains(address) || bans.addresses.contains(group) || bans.ranges.contains { $0.contains(address) }
+        || Self.end(of: [address, group], covering: address, in: &bans, now: now) != nil
     }
   }
 
@@ -1519,16 +1530,41 @@ final class HotlineServerBanList: Sendable {
   func ends(_ address: String, now: ContinuousClock.Instant = .now) -> ContinuousClock.Instant? {
     let group = HotlineServerGate.group(of: address)
     return self.bans.withLock { bans in
-      bans.addresses.contains(address) || bans.addresses.contains(group) ? nil : Self.end(of: [address, group], in: &bans, now: now)
+      if bans.addresses.contains(address) || bans.addresses.contains(group) || bans.ranges.contains(where: { $0.contains(address) }) {
+        return nil
+      }
+      return Self.end(of: [address, group], covering: address, in: &bans, now: now)
     }
   }
 
-  func replace(with addresses: Set<String>) {
-    self.bans.withLock { $0.addresses = addresses }
+  /// Takes every ban there is, as written, for good, or until a time, in place of those it had.
+  func replace(forGood: [String], until timed: [String: ContinuousClock.Instant]) {
+    var fresh = Bans()
+    for banned in forGood {
+      if let range = Self.range(banned) {
+        fresh.ranges.insert(range)
+      } else {
+        fresh.addresses.insert(banned)
+      }
+    }
+    for (banned, until) in timed {
+      if let range = Self.range(banned) {
+        fresh.rangesUntil[range] = max(fresh.rangesUntil[range] ?? until, until)
+      } else {
+        fresh.until[banned] = max(fresh.until[banned] ?? until, until)
+      }
+    }
+    self.bans.withLock { $0 = fresh }
   }
 
   func insert(_ address: String) {
-    self.bans.withLock { _ = $0.addresses.insert(address) }
+    self.bans.withLock { bans in
+      if let range = Self.range(address) {
+        bans.ranges.insert(range)
+      } else {
+        bans.addresses.insert(address)
+      }
+    }
   }
 
   /// Keeps `address` out until `until`, or for longer, if it's kept out already, forgetting those
@@ -1536,7 +1572,12 @@ final class HotlineServerBanList: Sendable {
   func insert(_ address: String, until: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) {
     self.bans.withLock { bans in
       bans.until = bans.until.filter { $0.value > now }
-      bans.until[address] = max(bans.until[address] ?? until, until)
+      bans.rangesUntil = bans.rangesUntil.filter { $0.value > now }
+      if let range = Self.range(address) {
+        bans.rangesUntil[range] = max(bans.rangesUntil[range] ?? until, until)
+      } else {
+        bans.until[address] = max(bans.until[address] ?? until, until)
+      }
     }
   }
 
@@ -1544,7 +1585,34 @@ final class HotlineServerBanList: Sendable {
     self.bans.withLock { bans in
       bans.addresses.remove(address)
       bans.until[address] = nil
+      if let range = Self.range(address) {
+        bans.ranges.remove(range)
+        bans.rangesUntil[range] = nil
+      }
     }
+  }
+
+  /// A ban written as a network, with "/" or a star, which is matched by what's in it, or nil for
+  /// one address, which is matched as it is.
+  private static func range(_ banned: String) -> HotlineServerAddressRange? {
+    guard banned.contains("/") || banned.contains("*") else {
+      return nil
+    }
+    return HotlineServerAddressRange(banned)
+  }
+
+  /// The latest that any of `keys`, or a range `address` is in, is kept out until, forgetting those
+  /// whose time is up.
+  private static func end(of keys: [String], covering address: String, in bans: inout Bans, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+    var latest = Self.end(of: keys, in: &bans, now: now)
+    for (range, until) in bans.rangesUntil where range.contains(address) {
+      if until <= now {
+        bans.rangesUntil[range] = nil
+      } else {
+        latest = max(latest ?? until, until)
+      }
+    }
+    return latest
   }
 
   /// The latest that any of `keys` is kept out until, forgetting those whose time is up.

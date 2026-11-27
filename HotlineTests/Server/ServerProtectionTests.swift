@@ -494,6 +494,101 @@ struct ServerProtectionTests {
     #expect(!bans.contains("192.168.1.21", now: now))
   }
 
+  @Test func rangesAreReadAsTheyreTypedAndCoverWhatsInThem() throws {
+    let range = try #require(HotlineServerAddressRange("203.0.113.0/24"))
+    #expect(range.text == "203.0.113.0/24" && range.count == 256)
+    #expect(range.contains("203.0.113.200") && !range.contains("203.0.114.1"))
+    // As connections from an IPv4 address in its IPv6 form are written, or not.
+    #expect(range.contains("::ffff:203.0.113.9"))
+    // What's past the network's bits says nothing, and stars stand for whole parts at the end.
+    #expect(HotlineServerAddressRange("203.0.113.7/24")?.text == "203.0.113.0/24")
+    #expect(HotlineServerAddressRange("203.0.113.*")?.text == "203.0.113.0/24")
+    #expect(HotlineServerAddressRange("203.0.*.*")?.text == "203.0.0.0/16")
+    #expect(HotlineServerAddressRange("203.*.113.*") == nil)
+    #expect(HotlineServerAddressRange("203.0.113.0/33") == nil)
+    let ipv6 = try #require(HotlineServerAddressRange("2001:db8::/48"))
+    #expect(ipv6.text == "2001:db8::/48" && ipv6.count == nil)
+    #expect(ipv6.contains("2001:db8:0:ffff::1") && !ipv6.contains("2001:db9::1"))
+
+    // As a host types them: one IPv6 address is banned with its network, as one person is.
+    #expect(try HotlineServerBan.target(of: " 203.0.113.7 ").get().text == "203.0.113.7")
+    #expect(try HotlineServerBan.target(of: "2001:db8:1:2::5").get().text == "2001:db8:1:2::/64")
+    #expect(HotlineServerBan.target(of: "a troublemaker") == .failure(.notAnAddress))
+    #expect(HotlineServerBan.target(of: "203.0.113.0/7") == .failure(.tooMany))
+    #expect(HotlineServerBan.target(of: "2001::/16") == .failure(.tooMany))
+    for thisMac in ["127.0.0.5", "127.0.0.0/8", "127.*.*.*", "::1"] {
+      #expect(HotlineServerBan.target(of: thisMac) == .failure(.thisMac))
+    }
+  }
+
+  @Test func rangesAreBannedForGoodAndForAWhile() {
+    let bans = HotlineServerBanList()
+    let now = ContinuousClock.now
+    bans.insert("203.0.113.0/24")
+    bans.insert("198.51.100.0/24", until: now + .seconds(60), now: now)
+    #expect(bans.contains("203.0.113.9", now: now) && bans.ends("203.0.113.9", now: now) == nil)
+    #expect(bans.contains("198.51.100.9", now: now) && bans.ends("198.51.100.9", now: now) == now + .seconds(60))
+    #expect(!bans.contains("198.51.100.9", now: now + .seconds(61)))
+    bans.remove("203.0.113.0/24")
+    #expect(!bans.contains("203.0.113.9", now: now))
+    // Taken all over again, as every ban there is.
+    bans.replace(forGood: ["192.0.2.0/24", "203.0.113.7"], until: ["2001:db8:1:2::/64": now + .seconds(60)])
+    #expect(bans.contains("192.0.2.200", now: now) && bans.contains("203.0.113.7", now: now) && bans.contains("2001:db8:1:2::9", now: now))
+    #expect(!bans.contains("198.51.100.9", now: now))
+  }
+
+  @Test func theHostBansByHandAndListsAndLiftsEachBan() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.7"
+    let ada = try await local.connect(name: "Ada")
+    addresses.current = "198.51.100.5"
+    let cal = try await local.connect(name: "Cal")
+    defer { Task { await ada.disconnect(); await cal.disconnect() } }
+
+    // A range, for good, named, with a reason, which takes Ada off and keeps anyone from there out.
+    try await local.server.ban("203.0.113.*", name: "Spammers", reason: "Selling things in chat", for: .forGood)
+    #expect(await eventually { await local.server.people().map(\.name) == ["Cal"] ? true : nil } == true)
+    addresses.current = "203.0.113.50"
+    await #expect(throws: HotlineClientError.self) {
+      _ = try await local.connect(name: "Again")
+    }
+    // An address, for an hour, and someone on, until the server stops, as before.
+    try await local.server.ban("192.0.2.9", for: .hour)
+    let calID = try await local.userID(of: "Cal")
+    await local.server.ban(personID: calID, permanently: false)
+    await #expect(throws: HotlineServerBan.Problem.thisMac) {
+      try await local.server.ban("127.0.0.1", for: .forGood)
+    }
+
+    var bans = await local.server.bans()
+    #expect(bans.map(\.address) == ["198.51.100.5", "192.0.2.9", "203.0.113.0/24"])
+    #expect(bans[0].name == "Cal" && bans[0].isForNow && bans[0].expires == nil)
+    #expect(bans[1].name == nil && !bans[1].isForNow && abs((bans[1].expires ?? .distantPast).timeIntervalSinceNow - 3_600) < 60)
+    #expect(bans[2].name == "Spammers" && bans[2].reason == "Selling things in chat" && !bans[2].isForNow && bans[2].expires == nil)
+    // All by the host, in the app.
+    #expect(bans.allSatisfy { $0.bannedBy == nil })
+
+    // Lifted one at a time, which lets in only what that one kept out.
+    await local.server.liftBan(bans[2])
+    addresses.current = "203.0.113.50"
+    await (try await local.connect(name: "Back")).disconnect()
+    #expect(local.server.isBanned("198.51.100.5") && local.server.isBanned("192.0.2.9"))
+
+    // Letting someone back in from their activity lifts a range they're in too.
+    try await local.server.ban("203.0.113.0/24", for: .day)
+    await local.server.liftBan(address: "203.0.113.77")
+    #expect(!local.server.isBanned("203.0.113.1"))
+
+    // Those until it stops end with it; those saved, for a while or for good, go on.
+    await local.server.stop()
+    try await local.server.start()
+    bans = await local.server.bans()
+    #expect(bans.map(\.address) == ["192.0.2.9"])
+    #expect(!local.server.isBanned("198.51.100.5") && local.server.isBanned("192.0.2.9"))
+  }
+
   @Test func thisMacIsNeverBanned() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
