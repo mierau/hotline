@@ -37,12 +37,13 @@ public struct HotlineServerActivity: Sendable, Equatable, Identifiable {
     case slowedDown
     /// Someone was disconnected, by `actor`, or by the server, saying why as `detail`.
     case disconnected
-    /// Someone was banned, until the server stops or for good, by `actor`, or let back in.
+    /// Someone was banned until the server stops, or, by the server, kept out for a while for
+    /// flooding, as `detail` says; or banned for good, by `actor`; or let back in.
     case bannedForNow
     case bannedForGood
     case unbanned
     /// Someone, or a range of addresses, was banned for a while, by `actor`, for as many seconds
-    /// as `detail` says.
+    /// as `detail` says, as a temporary ban is.
     case bannedForAWhile
     /// An account was made, changed or deleted, by `actor`, with its login as `detail`.
     case accountCreated

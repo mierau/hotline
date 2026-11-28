@@ -174,7 +174,7 @@ struct ServerUsersTests {
     request.setFieldUInt16(type: .options, val: HotlineUserDisconnectOptions.temporarilyBan.rawValue)
     request.setFieldText(type: .data, val: "Spamming the board", encoding: .macOSRoman)
     #expect(try await chief.request(request).errorCode == 0)
-    #expect(await bea.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned by Chief: “Spamming the board”")
+    #expect(await bea.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned by Chief for 30 minutes: “Spamming the board”")
 
     let bans = await local.server.bans()
     #expect(bans.map(\.name) == ["Bea", "Ada"])
@@ -182,6 +182,44 @@ struct ServerUsersTests {
     #expect(bans[1].reason == nil && bans[1].bannedBy == "Mod" && bans[1].bannedByLogin == "mod")
     // Kept with the ban that's saved.
     #expect(try await local.database.bans().first?.bannedBy == "Mod")
+  }
+
+  @Test func aTemporaryBanLastsThirtyMinutes() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    let host = try await local.connectAsAdmin()
+    defer { Task { await host.disconnect() } }
+    addresses.current = "203.0.113.7"
+    let ada = try await local.connect(name: "Ada")
+
+    // As Hotline's Ban for 30 Minutes sends it, which they're told.
+    try await host.client.disconnectUser(userID: try await local.userID(of: "Ada"), options: .temporarilyBan, name: "Ada")
+    #expect(await ada.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned by Host for 30 minutes.")
+    let ban = try #require(await local.server.bans().first)
+    #expect(ban.address == "203.0.113.7" && ban.isForNow && !ban.isForFlooding)
+    #expect(abs((ban.expires ?? .distantPast).timeIntervalSinceNow - 1_800) < 60)
+
+    // Told how long's left when they try again, and not that they were flooding.
+    await #expect {
+      _ = try await local.connect(name: "Ada again")
+    } throws: { error in
+      guard case HotlineClientError.serverError(_, let message) = error else { return false }
+      return message == "You're banned from this server. You can connect again in 30 minutes."
+    }
+
+    // Let back in once it's over.
+    let list = await local.server.banList
+    #expect(list.contains("203.0.113.7", now: .now + .seconds(29 * 60)))
+    #expect(!list.contains("203.0.113.7", now: .now + .seconds(31 * 60)))
+  }
+
+  @Test func waitsAreSaidInTheUnitsThatFitThem() {
+    #expect(HotlineServer.waitText(.seconds(20)) == "20 seconds")
+    #expect(HotlineServer.waitText(.seconds(30 * 60)) == "30 minutes")
+    #expect(HotlineServer.waitText(.seconds(3_600)) == "60 minutes")
+    #expect(HotlineServer.waitText(.seconds(86_400)) == "24 hours")
+    #expect(HotlineServer.waitText(.seconds(7 * 86_400)) == "7 days")
   }
 
   @Test func ipv6BansAreForTheirWholeNetwork() async throws {

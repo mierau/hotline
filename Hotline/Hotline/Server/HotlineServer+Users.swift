@@ -231,7 +231,7 @@ extension HotlineServer {
     return isTheirName ? nil : said
   }
 
-  /// Disconnects someone the server's host chose, banning them if they asked.
+  /// Bans someone the server's host chose, for good or for `temporaryBan`, disconnecting them.
   public func ban(personID: UInt16, permanently: Bool) async {
     guard let target = self.session(forUser: personID) else {
       return
@@ -240,7 +240,7 @@ extension HotlineServer {
     await self.writeActivity()
   }
 
-  /// Bans whoever's come from `address`, for good or until the server stops, as the host chose,
+  /// Bans whoever's come from `address`, for good or for `temporaryBan`, as the host chose,
   /// whether or not they're on, as `visitor`, which is who it's noted as being about. Anyone on
   /// from there is disconnected. This Mac is never banned.
   public func ban(visitor: HotlineServerVisitor.ID, address: String, name: String?, permanently: Bool) async {
@@ -251,19 +251,31 @@ extension HotlineServer {
     if let on = self.sessions.values.first(where: { $0.stage == .active && !$0.isHost && HotlineServerGate.group(of: $0.connection.address) == banned }) {
       await self.remove(on, by: nil, banning: permanently ? .permanentlyBan : .temporarilyBan, as: visitor)
     } else {
-      self.banList.insert(banned)
       if permanently {
+        self.banList.insert(banned)
         _ = try? await self.database.add(HotlineServerBan(address: banned, name: name))
       } else {
-        self.noteBanForNow(HotlineServerBan(address: banned, name: name))
+        let ends = Self.temporaryBanEnds()
+        self.banList.insert(banned, until: ends.until)
+        self.noteBanForNow(HotlineServerBan(address: banned, name: name, expires: ends.date))
       }
       self.eventSink.yield(.bansChanged)
       self.activity.note(HotlineServerActivity(
-        kind: permanently ? .bannedForGood : .bannedForNow, visitor: visitor, name: name,
-        address: address, actor: HotlineServerVisitor.host
+        kind: permanently ? .bannedForGood : .bannedForAWhile, visitor: visitor, name: name,
+        address: address, detail: permanently ? nil : Self.temporaryBanDetail, actor: HotlineServerVisitor.host
       ))
     }
     await self.writeActivity()
+  }
+
+  /// When a temporary ban made now ends, as the ban list keeps it, and as it's shown.
+  static func temporaryBanEnds() -> (until: ContinuousClock.Instant, date: Date) {
+    (.now + Self.temporaryBan, .now.addingTimeInterval(TimeInterval(Self.temporaryBan.components.seconds)))
+  }
+
+  /// How long a temporary ban is, in seconds, as a ban for a while is noted.
+  static var temporaryBanDetail: String {
+    String(Self.temporaryBan.components.seconds)
   }
 
   /// Whether connections from `address` are turned away, as it, or its network, is banned.
@@ -287,11 +299,13 @@ extension HotlineServer {
     let banned = HotlineServerGate.group(of: address)
     // By an admin, or the host, in the app or in this Mac's own Hotline, which is no one else.
     let by = admin.flatMap { $0.isHost ? nil : $0 }
-    let ban = HotlineServerBan(address: banned, name: target.name, login: target.login, reason: why, bannedBy: by?.name, bannedByLogin: by?.login)
+    var ban = HotlineServerBan(address: banned, name: target.name, login: target.login, reason: why, bannedBy: by?.name, bannedByLogin: by?.login)
     switch banning {
     case .temporarilyBan:
-      // Until the server stops, as classic servers have it.
-      self.banList.insert(banned)
+      // For a while, as classic servers have it, and as Hotline says.
+      let ends = Self.temporaryBanEnds()
+      ban.expires = ends.date
+      self.banList.insert(banned, until: ends.until)
       self.noteBanForNow(ban)
       self.eventSink.yield(.bansChanged)
     case .permanentlyBan:
@@ -302,10 +316,13 @@ extension HotlineServer {
       break
     }
 
-    // Who did it, and why, when they said.
+    // Who did it, for how long, and why, when they said.
     var told = banning == nil ? "You were disconnected" : "You were banned"
     if let admin {
       told += " by \(admin.name)"
+    }
+    if banning == .temporarilyBan {
+      told += " for \(Self.waitText(Self.temporaryBan))"
     }
     told += banning != nil ? why.map { ": “\($0)”" } ?? "." : "."
     // A ban is for everyone from there, so whoever else they are there goes too.
@@ -317,7 +334,12 @@ extension HotlineServer {
       notice.setFieldText(type: .data, val: told, encoding: session.textEncoding)
       session.connection.send(notice)
     }
-    var entry = self.entry(banning == nil ? .disconnected : banning == .permanentlyBan ? .bannedForGood : .bannedForNow, about: target)
+    let kind: HotlineServerActivity.Kind = switch banning {
+    case nil: .disconnected
+    case .temporarilyBan: .bannedForAWhile
+    case .permanentlyBan: .bannedForGood
+    }
+    var entry = self.entry(kind, about: target, detail: banning == .temporarilyBan ? Self.temporaryBanDetail : nil)
     entry.visitor = visitor ?? target.visitor
     entry.actor = admin?.visitor ?? HotlineServerVisitor.host
     entry.actorName = admin?.name
@@ -328,7 +350,7 @@ extension HotlineServer {
   }
 
   /// Disconnects someone who's flooding, and everyone else from where they are, keeping it out for
-  /// `floodBan`, as classic servers did. Not this Mac, which is never banned, nor where someone
+  /// `temporaryBan`, as classic servers did. Not this Mac, which is never banned, nor where someone
   /// who can't be disconnected is too, who'd be shut out: then only they're disconnected.
   func removeForFlooding(_ id: Int) async {
     guard let target = self.sessions[id] else {
@@ -340,15 +362,15 @@ extension HotlineServer {
     }
     let banning = !target.connection.isLoopback && !isShared
     if banning {
-      self.banList.insert(banned, until: .now + Self.floodBan)
-      let seconds = Double(Self.floodBan.components.seconds)
-      self.noteBanForNow(HotlineServerBan(address: banned, name: target.name, login: target.login, expires: .now.addingTimeInterval(seconds), isForFlooding: true))
+      let ends = Self.temporaryBanEnds()
+      self.banList.insert(banned, until: ends.until)
+      self.noteBanForNow(HotlineServerBan(address: banned, name: target.name, login: target.login, expires: ends.date, isForFlooding: true))
       self.eventSink.yield(.bansChanged)
     }
     let leaving = !banning ? [target] : self.sessions.values.filter { other in
       other.connection.id == id || !other.isHost && !other.connection.isLoopback && HotlineServerGate.group(of: other.connection.address) == banned
     }
-    let told = banning ? "\(Self.floodedMessage) You can connect again in \(Self.waitText(Self.floodBan))." : Self.floodedMessage
+    let told = banning ? "\(Self.floodedMessage) You can connect again in \(Self.waitText(Self.temporaryBan))." : Self.floodedMessage
     for session in leaving {
       var notice = self.newTransaction(.disconnectMessage)
       notice.setFieldText(type: .data, val: told, encoding: session.textEncoding)
@@ -362,13 +384,18 @@ extension HotlineServer {
 
   static let floodedMessage = "You were disconnected for sending too much, too fast."
 
-  /// Why someone from `address` can't come in: they're banned, or kept out for a while for
-  /// flooding, until they can come back.
+  /// Why someone from `address` can't come in, and, when it's only for a while, when they can: as
+  /// they were flooding, or as they're banned for a while.
   func bannedMessage(for address: String) -> String {
     guard let ends = self.banList.ends(address) else {
       return "You're banned from this server."
     }
-    return "You were sending too much, too fast. You can connect again in \(Self.waitText(ends - .now))."
+    let again = "You can connect again in \(Self.waitText(ends - .now))."
+    // Kept out by the server, for flooding, which is always of where they are, as it is.
+    let group = HotlineServerGate.group(of: address)
+    let now = Date.now
+    let flooded = self.bansForNow.contains { $0.isForFlooding && $0.address == group && ($0.expires ?? .distantPast) > now }
+    return flooded ? "You were sending too much, too fast. \(again)" : "You're banned from this server. \(again)"
   }
 
   /// Lets an address in again, lifting every ban it's under: of it, its network, or a range it's
@@ -459,13 +486,15 @@ extension HotlineServer {
   }
 
   /// Keeps a ban for now, until the server stops, or `expires`, in place of any for now of the
-  /// same addresses.
+  /// same addresses, forgetting any whose time is up, so a server that's on for months doesn't
+  /// keep every one it ever made.
   func noteBanForNow(_ ban: HotlineServerBan) {
     var ban = ban
     self.lastBanForNowID -= 1
     ban.id = self.lastBanForNowID
     ban.isForNow = true
-    self.bansForNow.removeAll { $0.address == ban.address }
+    let now = Date.now
+    self.bansForNow.removeAll { $0.address == ban.address || $0.expires.map { $0 <= now } == true }
     self.bansForNow.append(ban)
   }
 

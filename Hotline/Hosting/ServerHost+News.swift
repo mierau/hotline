@@ -91,7 +91,7 @@ extension ServerHost {
     return changed
   }
 
-  /// Bans whoever made `post`, by where they posted it from, for good or until the server stops,
+  /// Bans whoever made `post`, by where they posted it from, for good or for 30 minutes,
   /// disconnecting them if they're on, and takes everything they posted off the board. This Mac
   /// can't be banned.
   func banPoster(of post: HotlineServerBoardPost, permanently: Bool) async throws {

@@ -554,7 +554,7 @@ struct ServerProtectionTests {
     await #expect(throws: HotlineClientError.self) {
       _ = try await local.connect(name: "Again")
     }
-    // An address, for an hour, and someone on, until the server stops, as before.
+    // An address, for an hour, and someone on, for 30 minutes, as Hotline's temporary ban is.
     try await local.server.ban("192.0.2.9", for: .hour)
     let calID = try await local.userID(of: "Cal")
     await local.server.ban(personID: calID, permanently: false)
@@ -564,7 +564,7 @@ struct ServerProtectionTests {
 
     var bans = await local.server.bans()
     #expect(bans.map(\.address) == ["198.51.100.5", "192.0.2.9", "203.0.113.0/24"])
-    #expect(bans[0].name == "Cal" && bans[0].isForNow && bans[0].expires == nil)
+    #expect(bans[0].name == "Cal" && bans[0].isForNow && abs((bans[0].expires ?? .distantPast).timeIntervalSinceNow - 1_800) < 60)
     #expect(bans[1].name == nil && !bans[1].isForNow && abs((bans[1].expires ?? .distantPast).timeIntervalSinceNow - 3_600) < 60)
     #expect(bans[2].name == "Spammers" && bans[2].reason == "Selling things in chat" && !bans[2].isForNow && bans[2].expires == nil)
     // All by the host, in the app.
@@ -581,12 +581,14 @@ struct ServerProtectionTests {
     await local.server.liftBan(address: "203.0.113.77")
     #expect(!local.server.isBanned("203.0.113.1"))
 
-    // Those until it stops end with it; those saved, for a while or for good, go on.
+    // Those until it stops end with it; those saved, and those for a while, go on.
+    try await local.server.ban("192.0.2.10", for: .untilServerStops)
+    #expect(local.server.isBanned("192.0.2.10"))
     await local.server.stop()
     try await local.server.start()
     bans = await local.server.bans()
-    #expect(bans.map(\.address) == ["192.0.2.9"])
-    #expect(!local.server.isBanned("198.51.100.5") && local.server.isBanned("192.0.2.9"))
+    #expect(bans.map(\.address) == ["198.51.100.5", "192.0.2.9"])
+    #expect(!local.server.isBanned("192.0.2.10") && local.server.isBanned("198.51.100.5") && local.server.isBanned("192.0.2.9"))
   }
 
   @Test func thisMacIsNeverBanned() async throws {

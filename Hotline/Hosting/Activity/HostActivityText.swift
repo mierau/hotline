@@ -111,7 +111,7 @@ enum HostActivityText {
       return self.moderation("xmark.circle", .plain, done: "disconnected", by: actor, to: subject, everyone: everyone, byThem: byThem)
     case .bannedForNow where entry.reason == .flooding:
       // By the server itself, for a while.
-      let kept = "Disconnected and kept out for \(HotlineServer.floodBan.components.seconds / 60) minutes"
+      let kept = "Disconnected and kept out for \(HotlineServer.temporaryBan.components.seconds / 60) minutes"
       return HostActivityLine(symbol: "nosign", tone: .serious, title: everyone ? "\(subject) was \(self.lowercasedFirst(kept))" : kept, subtitle: "As they kept sending too much, too fast")
     case .bannedForNow:
       return self.moderation("nosign", .serious, done: "banned", until: "until the server stops", by: actor ?? "you", to: subject, everyone: everyone, byThem: byThem)

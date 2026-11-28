@@ -679,11 +679,12 @@ public actor HotlineServer {
   }
 
   /// How many times what someone says to others can be refused within `floodWindow` before
-  /// they're taken to be flooding, and how long where they're from is kept out then, as classic
-  /// servers had it.
+  /// they're taken to be flooding, when where they're from is kept out for `temporaryBan`.
   static let floodRefusals = 10
   static let floodWindow: Duration = .seconds(60)
-  public static let floodBan: Duration = .seconds(30 * 60)
+  /// How long a temporary ban keeps someone out, whether an admin or the host chose it, or the
+  /// server did, for flooding, as classic servers had it.
+  public static let temporaryBan: Duration = .seconds(30 * 60)
 
   /// Counts something someone said to others that was refused, as they'd said more than they're
   /// allowed. Refused `floodRefusals` times within `floodWindow`, they're flooding, and they're
@@ -954,8 +955,8 @@ public actor HotlineServer {
     return "\(what), because \(why).\(again)"
   }
 
-  /// A wait as it's said: whole seconds under a minute, and whole minutes from then, rounded up, as
-  /// in "20 seconds" or "30 minutes".
+  /// A wait as it's said, rounded up: whole seconds under a minute, minutes under two hours, hours
+  /// under two days, and days from then, as in "20 seconds", "30 minutes" or "7 days".
   static func waitText(_ wait: Duration) -> String {
     let exactly = Double(wait.components.seconds) + Double(wait.components.attoseconds) / 1e18
     let seconds = max(1, Int(exactly.rounded(.up)))
@@ -963,7 +964,14 @@ public actor HotlineServer {
       return seconds == 1 ? "1 second" : "\(seconds) seconds"
     }
     let minutes = Int((Double(seconds) / 60).rounded(.up))
-    return minutes == 1 ? "1 minute" : "\(minutes) minutes"
+    guard minutes >= 120 else {
+      return minutes == 1 ? "1 minute" : "\(minutes) minutes"
+    }
+    let hours = Int((Double(seconds) / 3_600).rounded(.up))
+    guard hours >= 48 else {
+      return "\(hours) hours"
+    }
+    return "\(Int((Double(seconds) / 86_400).rounded(.up))) days"
   }
 
   /// How long until someone can say something that costs `bytes`, as `takeText` counts it, when

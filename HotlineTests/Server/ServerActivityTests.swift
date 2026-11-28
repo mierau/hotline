@@ -170,7 +170,9 @@ struct ServerActivityTests {
 
     try await host.client.disconnectUser(userID: adaID, options: .temporarilyBan, name: "Ada")
     let ada = HotlineServerVisitor.address("203.0.113.20")
-    let banned = try #require(await written(local, of: ada) { $0.kind == .bannedForNow })
+    // For 30 minutes, as Hotline's temporary ban is, which is noted as a ban for a while.
+    let banned = try #require(await written(local, of: ada) { $0.kind == .bannedForAWhile })
+    #expect(banned.detail == "1800")
     #expect(banned.actor == HotlineServerVisitor.host)
     #expect(banned.actorName == "Dustin")
     #expect(banned.name == "Ada")
