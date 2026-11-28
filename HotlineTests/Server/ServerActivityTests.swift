@@ -198,7 +198,7 @@ struct ServerActivityTests {
     let visitor = HotlineServerVisitor.address("203.0.113.9")
     _ = await written(local, of: visitor) { $0.kind == .visit && $0.ended != nil }
 
-    await local.server.ban(visitor: visitor, address: "203.0.113.9", name: "Ada", permanently: true)
+    await local.server.ban(visitor: visitor, address: "203.0.113.9", name: "Ada", for: nil)
     #expect(local.server.isBanned("203.0.113.9"))
     #expect(try await local.database.bans().map(\.address) == ["203.0.113.9"])
     let banned = try #require(await written(local, of: visitor) { $0.kind == .bannedForGood })
@@ -213,6 +213,23 @@ struct ServerActivityTests {
     #expect(await written(local, of: visitor) { $0.kind == .unbanned } != nil)
     let back = try await local.connect(name: "Ada")
     await back.disconnect()
+  }
+
+  @Test func theHostCanBanSomeoneOnForAWeekWithAReason() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    addresses.current = "203.0.113.9"
+    let ada = try await local.connect(name: "Ada")
+    let visitor = HotlineServerVisitor.address("203.0.113.9")
+
+    await local.server.ban(visitor: visitor, address: "203.0.113.9", name: "Ada", for: .seconds(7 * 86_400), reason: "Spamming the board")
+    #expect(await ada.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned for 1 week: “Spamming the board”")
+    let ban = try #require(try await local.database.bans().first)
+    #expect(ban.reason == "Spamming the board" && ban.bannedBy == nil)
+    #expect(abs((ban.expires ?? .distantPast).timeIntervalSinceNow - 7 * 86_400) < 60)
+    let banned = try #require(await written(local, of: visitor) { $0.kind == .bannedForAWhile })
+    #expect(banned.detail == "604800")
   }
 
   @Test func everyoneSeenIsSummedUp() async throws {

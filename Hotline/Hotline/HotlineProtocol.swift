@@ -249,6 +249,21 @@ public enum HotlineUserDisconnectOptions: UInt16 {
   case permanentlyBan = 2
 }
 
+/// What a server can do beyond what classic servers can, as it says when someone logs in, in a
+/// field of this app's own that classic clients and servers pass over. A server that doesn't say is
+/// taken to do only what classic ones do.
+public struct HotlineServerFeatures: OptionSet, Sendable {
+  public let rawValue: UInt32
+
+  public init(rawValue: UInt32) {
+    self.rawValue = rawValue
+  }
+
+  /// A temporary ban can be for as long as `banLength` says, rather than classic servers' 30
+  /// minutes, and is for the reason the data field gives, which whoever's banned is told.
+  public static let banLengths = HotlineServerFeatures(rawValue: 1 << 0)
+}
+
 public struct HotlineUserOptions: OptionSet, Sendable {
   public let rawValue: UInt16
 
@@ -1359,6 +1374,9 @@ enum HotlineTransactionFieldType: UInt16 {
   case newsArticleParentArticle = 335 // Integer
   case newsArticleFirstChildArticle = 336 // Integer
   case newsArticleRecursiveDelete = 337 // Integer
+  // This app's own, in a block no classic server, nor any extension of the protocol we know of, uses.
+  case serverFeatures = 0x4801 // Integer: HotlineServerFeatures, in a login's reply
+  case banLength = 0x4802 // Integer: seconds a temporary ban lasts, for a server that says it takes it
 }
 
 enum HotlineTransactionType: UInt16 {

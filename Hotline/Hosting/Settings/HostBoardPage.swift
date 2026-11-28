@@ -178,15 +178,15 @@ struct HostBoardPage: View {
       }
     }
     // Everything they posted goes too, as cleaning up after them is why they're banned.
-    .hostBanConfirmation(name: self.banning.flatMap { $0.post.name.isEmpty ? nil : $0.post.name }, isPresented: Binding {
+    .hostBanSheet(name: self.banning.flatMap { $0.post.name.isEmpty ? nil : $0.post.name }, isPresented: Binding {
       self.banning != nil
     } set: { shown in
       if !shown {
         self.banning = nil
       }
-    }, offersForNow: self.host.isRunning, message: "Anyone connecting from where they are is turned away, and anyone on from there now is disconnected. Everything they posted is taken off the board.") { permanently in
+    }, offersThirtyMinutes: self.host.isRunning, explanation: "They’ll be disconnected, and no one at their address can connect until the ban ends. Everything they posted is taken off the board.") { length, reason in
       if let draft = self.banning {
-        self.ban(draft, permanently: permanently)
+        self.ban(draft, for: length, reason: reason)
       }
     }
     .alert("Clear the message board?", isPresented: self.$confirmingClear) {
@@ -341,8 +341,9 @@ struct HostBoardPage: View {
     }
   }
 
-  /// Bans whoever made a post, and takes everything they posted off the board.
-  private func ban(_ draft: HostBoardDraft, permanently: Bool) {
+  /// Bans whoever made a post, for `length`, or forever without one, for `reason`, and takes
+  /// everything they posted off the board.
+  private func ban(_ draft: HostBoardDraft, for length: Duration?, reason: String) {
     guard let visitor = draft.post.visitor else {
       return
     }
@@ -350,7 +351,7 @@ struct HostBoardPage: View {
     self.letGo(of: theirs)
     Task {
       do {
-        try await self.host.banPoster(of: draft.post, permanently: permanently)
+        try await self.host.banPoster(of: draft.post, for: length, reason: reason)
         withAnimation(.smooth(duration: 0.25)) {
           self.drafts.removeAll { $0.post.visitor == visitor }
         }

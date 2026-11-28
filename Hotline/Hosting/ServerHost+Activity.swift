@@ -49,13 +49,14 @@ extension ServerHost {
     return server.isBanned(address)
   }
 
-  /// Bans where `visitor` last came from, whether or not they're on, disconnecting them if they
-  /// are. This Mac can't be banned.
-  func ban(_ visitor: HotlineServerVisitor, permanently: Bool) async {
+  /// Bans where `visitor` last came from, for `length`, or for good without one, for `reason`,
+  /// whether or not they're on, disconnecting them if they are, and telling them why. This Mac
+  /// can't be banned.
+  func ban(_ visitor: HotlineServerVisitor, for length: Duration?, reason: String? = nil) async {
     guard let address = visitor.address, let server = try? await self.prepare() else {
       return
     }
-    await server.ban(visitor: visitor.id, address: address, name: visitor.name, permanently: permanently)
+    await server.ban(visitor: visitor.id, address: address, name: visitor.name, for: length, reason: reason)
   }
 
   /// Lets `visitor` back in, from where they last came from.

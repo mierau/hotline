@@ -252,7 +252,7 @@ struct ServerHostTests {
     try await withHost { host in
       let visitor = HotlineServerVisitor(id: HotlineServerVisitor.address("203.0.113.5"), name: "Ada", address: "203.0.113.5", lastSeen: .now, visits: 1)
       #expect(visitor.canBeBanned)
-      await host.ban(visitor, permanently: true)
+      await host.ban(visitor, for: nil)
       #expect(host.isBanned(visitor))
       // Saved, so it's known as banned the next time Hotline opens.
       let again = ServerHost(folder: host.folder, keychainLabel: "unused", affectsThisMac: false)

@@ -209,8 +209,8 @@ private struct HostVisitorHeader: View {
         }
       }
     }
-    .hostBanConfirmation(name: HostActivityText.name(of: self.visitor), isPresented: self.$banning, offersForNow: self.host.isRunning) { permanently in
-      Task { await self.host.ban(self.visitor, permanently: permanently) }
+    .hostBanSheet(name: HostActivityText.name(of: self.visitor), isPresented: self.$banning, offersThirtyMinutes: self.host.isRunning) { length, reason in
+      Task { await self.host.ban(self.visitor, for: length, reason: reason) }
     }
   }
 }

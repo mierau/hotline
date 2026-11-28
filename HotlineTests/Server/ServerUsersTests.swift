@@ -214,6 +214,49 @@ struct ServerUsersTests {
     #expect(!list.contains("203.0.113.7", now: .now + .seconds(31 * 60)))
   }
 
+  @Test func aBanCanBeForADayAndOutlastsARestart() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    try await local.database.insert(HotlineServerAccount(login: "mod", name: "Mod", access: [.canDisconnectUsers], password: HotlineServerPassword("pw", iterations: 1_000)))
+    let mod = try await local.connect(name: "Mod", login: "mod", password: "pw")
+    defer { Task { await mod.disconnect() } }
+    addresses.current = "203.0.113.7"
+    let ada = try await local.connect(name: "Ada")
+
+    // Hotline's told it can ask for a length, which classic servers don't say.
+    #expect(await mod.client.server?.features == [.banLengths])
+    try await mod.client.disconnectUser(userID: try await local.userID(of: "Ada"), options: .temporarilyBan, length: .seconds(86_400), reason: "Spamming")
+    #expect(await ada.events.first { if case .disconnectMessage(let text) = $0 { text } else { nil } } == "You were banned by Mod for 1 day: “Spamming”")
+
+    // Saved, as it's longer than classic servers' own, with who did it and why.
+    let ban = try #require(await local.server.bans().first)
+    #expect(!ban.isForNow && ban.reason == "Spamming" && ban.bannedBy == "Mod")
+    #expect(abs((ban.expires ?? .distantPast).timeIntervalSinceNow - 86_400) < 60)
+    #expect(try await local.database.bans().map(\.address) == ["203.0.113.7"])
+    await #expect {
+      _ = try await local.connect(name: "Ada again")
+    } throws: { error in
+      guard case HotlineClientError.serverError(_, let message) = error else { return false }
+      return message == "You're banned from this server. You can connect again in 24 hours."
+    }
+
+    // Still there once the server's started again.
+    await local.server.stop()
+    try await local.server.start()
+    #expect(local.server.isBanned("203.0.113.7"))
+  }
+
+  @Test func banLengthsAreKeptToAMinuteUpToAYear() {
+    #expect(HotlineServer.banLength(.seconds(5)) == .seconds(60))
+    #expect(HotlineServer.banLength(.seconds(86_400)) == .seconds(86_400))
+    #expect(HotlineServer.banLength(.seconds(10 * 365 * 86_400)) == .seconds(365 * 86_400))
+    #expect(HotlineServer.banLengthText(.seconds(1_800)) == "30 minutes")
+    #expect(HotlineServer.banLengthText(.seconds(86_400)) == "1 day")
+    #expect(HotlineServer.banLengthText(.seconds(14 * 86_400)) == "2 weeks")
+    #expect(HotlineServer.banLengthText(.seconds(5_000)) == "84 minutes")
+  }
+
   @Test func waitsAreSaidInTheUnitsThatFitThem() {
     #expect(HotlineServer.waitText(.seconds(20)) == "20 seconds")
     #expect(HotlineServer.waitText(.seconds(30 * 60)) == "30 minutes")

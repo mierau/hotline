@@ -368,6 +368,8 @@ class HotlineState: Equatable {
     }
   }
   var serverVersion: UInt16 = 123
+  /// What the server said it does beyond classic servers, like bans for a chosen length.
+  var serverFeatures: HotlineServerFeatures = []
   var serverName: String? {
     didSet {
       self.updateServerTitle()

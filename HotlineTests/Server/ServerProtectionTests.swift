@@ -557,7 +557,7 @@ struct ServerProtectionTests {
     // An address, for an hour, and someone on, for 30 minutes, as Hotline's temporary ban is.
     try await local.server.ban("192.0.2.9", for: .hour)
     let calID = try await local.userID(of: "Cal")
-    await local.server.ban(personID: calID, permanently: false)
+    await local.server.ban(personID: calID, for: .seconds(30 * 60))
     await #expect(throws: HotlineServerBan.Problem.thisMac) {
       try await local.server.ban("127.0.0.1", for: .forGood)
     }

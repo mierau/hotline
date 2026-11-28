@@ -352,7 +352,7 @@ struct ServerBoardTests {
     let visitor = try #require(spam.visitor)
     #expect(visitor == HotlineServerVisitor.address("203.0.113.7"))
     #expect(spam.canBeBanned)
-    await local.server.ban(visitor: visitor, address: try #require(spam.address), name: spam.name, permanently: false)
+    await local.server.ban(visitor: visitor, address: try #require(spam.address), name: spam.name, for: .seconds(30 * 60))
     #expect(try await local.server.deleteBoardPosts(by: visitor) == 2)
     #expect(try await local.database.boardPosts().map(\.name) == ["Ada"])
     #expect(local.server.isBanned("203.0.113.7"))

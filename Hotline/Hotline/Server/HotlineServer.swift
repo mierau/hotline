@@ -19,6 +19,8 @@ public actor HotlineServer {
 
   /// The version it says it is: 1.9, which tells clients it has agreements and keep-alives.
   public static let version: UInt16 = 190
+  /// What it says it does beyond classic servers, which share its version.
+  public static let features: HotlineServerFeatures = [.banLengths]
 
   /// Why it couldn't start.
   public enum StartFailure: Error, Equatable {
@@ -1562,7 +1564,8 @@ final class HotlineServerBanList: Sendable {
         fresh.until[banned] = max(fresh.until[banned] ?? until, until)
       }
     }
-    self.bans.withLock { $0 = fresh }
+    let built = fresh
+    self.bans.withLock { $0 = built }
   }
 
   func insert(_ address: String) {

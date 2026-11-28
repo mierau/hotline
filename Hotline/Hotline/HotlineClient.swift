@@ -178,10 +178,13 @@ public struct HotlineLogin: Sendable {
 public struct HotlineServerInfo: Sendable {
   let name: String?
   let version: UInt16
+  /// What it says it does beyond classic servers, or nothing, as classic servers don't say.
+  let features: HotlineServerFeatures
 
-  public init(name: String?, version: UInt16) {
+  public init(name: String?, version: UInt16, features: HotlineServerFeatures = []) {
     self.name = name
     self.version = version
+    self.features = features
   }
 }
 
@@ -514,8 +517,10 @@ public actor HotlineClient {
     // Later clients send a name and banner ID.
     let serverName = reply.getField(type: .serverName)?.getString()
 //    let serverBannerID = reply.getField(type: .communityBannerID)?.getInteger()
+    // Servers that do more than classic ones say what.
+    let features = HotlineServerFeatures(rawValue: reply.getField(type: .serverFeatures)?.getUInt32() ?? 0)
 
-    return HotlineServerInfo(name: serverName, version: serverVersion)
+    return HotlineServerInfo(name: serverName, version: serverVersion, features: features)
   }
 
   // MARK: - Disconnect
@@ -1035,19 +1040,28 @@ public actor HotlineClient {
   /// - Parameters:
   ///   - userID: Target user ID
   ///   - options: If specified, temporarily or permanently ban the user
-  ///   - name: Who they are, sent with a permanent ban, as the original client did, for the original
-  ///     server to keep with it in its list of bans
-  public func disconnectUser(userID: UInt16, options: HotlineUserDisconnectOptions? = nil, name: String? = nil) async throws {
+  ///   - name: Who they are, sent with a permanent ban without a reason, as the original client
+  ///     did, for the original server to keep with it in its list of bans
+  ///   - length: How long a temporary ban lasts, for a server that says it takes one, in
+  ///     `HotlineServerFeatures.banLengths`. Others ban for their own while.
+  ///   - reason: Why they're banned, which a server that takes ban lengths tells them, and keeps
+  ///     with the ban, in place of their name
+  public func disconnectUser(userID: UInt16, options: HotlineUserDisconnectOptions? = nil, name: String? = nil, length: Duration? = nil, reason: String? = nil) async throws {
     var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .disconnectUser)
 
     transaction.setFieldUInt16(type: .userID, val: userID)
     if let options {
       transaction.setFieldUInt16(type: .options, val: options.rawValue)
-      if options == .permanentlyBan, let name, !name.isEmpty {
+      if let reason, !reason.isEmpty {
+        transaction.setFieldString(type: .data, val: reason)
+      } else if options == .permanentlyBan, let name, !name.isEmpty {
         transaction.setFieldString(type: .data, val: name)
       }
+      if options == .temporarilyBan, let length {
+        transaction.setFieldUInt32(type: .banLength, val: UInt32(clamping: length.components.seconds))
+      }
     }
-    
+
     try await self.sendTransaction(transaction)
   }
 

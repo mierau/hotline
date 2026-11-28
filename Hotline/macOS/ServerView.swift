@@ -1578,8 +1578,10 @@ struct EncryptionProblemAlerts: ViewModifier {
 }
 
 /// Asking before someone's disconnected or banned, from the user list, the chat, or a command:
-/// banned for 30 minutes, as servers have it, or for good, which only the server's admin can undo,
-/// with what that means for anyone else at their address, as servers ban addresses, not accounts.
+/// banned for 30 minutes, as classic servers have it, or for a day or a week, where the server says
+/// it takes a length, with a reason it tells them, or for good, which only the server's admin can
+/// undo, with what that means for anyone else at their address, as servers ban addresses, not
+/// accounts.
 struct UserModerationAlerts: ViewModifier {
   let state: ServerState
 
@@ -1604,31 +1606,157 @@ struct UserModerationAlerts: ViewModifier {
       } message: {
         Text("They will be disconnected from the server, but may reconnect.")
       }
-      .alert(
-        "Are you sure you want to ban \(self.state.banUserTarget?.name ?? "this user")?",
-        isPresented: Binding(
-          get: { self.state.banUserTarget != nil },
-          set: { if !$0 { self.state.banUserTarget = nil } }
-        )
-      ) {
-        Button("Ban for 30 Minutes", role: .destructive) {
-          self.ban(.temporarilyBan)
+      .sheet(isPresented: Binding(
+        get: { self.state.banUserTarget != nil },
+        set: { if !$0 { self.state.banUserTarget = nil } }
+      )) {
+        if let user = self.state.banUserTarget {
+          let takesLengths = self.model.serverFeatures.contains(.banLengths)
+          BanSheet(
+            name: user.name,
+            lengths: BanLength.offered(takingLengths: takesLengths),
+            asksWhy: takesLengths,
+            explanation: "They’ll be disconnected, and no one at their address can connect until the ban ends. Only the server’s admin can lift it sooner."
+          ) { length, reason in
+            self.ban(user, for: length, reason: reason)
+          }
         }
-        Button("Ban Permanently", role: .destructive) {
-          self.ban(.permanentlyBan)
-        }
-        Button("Cancel", role: .cancel) {}
-      } message: {
-        Text("They’ll be disconnected, and no one at their address can connect until the ban ends. Only the server’s admin can lift a permanent ban.")
       }
   }
 
-  private func ban(_ options: HotlineUserDisconnectOptions) {
-    guard let user = self.state.banUserTarget else {
-      return
-    }
+  private func ban(_ user: User, for length: BanLength, reason: String) {
+    // A length and a reason go only to a server that takes them. Others ban for their own while,
+    // and keep who it is with a ban for good.
+    let takesLengths = self.model.serverFeatures.contains(.banLengths)
     Task {
-      try? await self.model.disconnectUser(id: user.id, options: options, name: user.name)
+      try? await self.model.disconnectUser(
+        id: user.id,
+        options: length == .forever ? .permanentlyBan : .temporarilyBan,
+        name: user.name,
+        length: takesLengths ? length.duration : nil,
+        reason: takesLengths ? reason : nil
+      )
+    }
+  }
+}
+
+/// How long someone's banned for, as Hotline and your own server offer it: classic servers' 30
+/// minutes, a day or a week, where the server takes a length, or forever.
+enum BanLength: Hashable, Identifiable {
+  case thirtyMinutes
+  case day
+  case week
+  case forever
+
+  var id: Self {
+    self
+  }
+
+  /// How long it lasts, or nil for forever.
+  var duration: Duration? {
+    switch self {
+    case .thirtyMinutes: .seconds(30 * 60)
+    case .day: .seconds(86_400)
+    case .week: .seconds(7 * 86_400)
+    case .forever: nil
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .thirtyMinutes: "30 Minutes"
+    case .day: "1 Day"
+    case .week: "1 Week"
+    case .forever: "Forever"
+    }
+  }
+
+  /// Those a server can be asked for: classic servers' 30 minutes and forever, or every one, where
+  /// the server says it takes a length.
+  static func offered(takingLengths: Bool) -> [BanLength] {
+    takingLengths ? [.thirtyMinutes, .day, .week, .forever] : [.thirtyMinutes, .forever]
+  }
+}
+
+/// Asks how long to ban someone for, and why, before they're banned: in Hotline, from the user
+/// list, the chat or a command, and on your own server, from its activity and message board, so a
+/// ban reads the same from either. Forever is set apart, after a divider, from the lengths that end.
+struct BanSheet: View {
+  let name: String?
+  let lengths: [BanLength]
+  /// Whether it asks why, which only a server that takes a length tells whoever's banned.
+  let asksWhy: Bool
+  /// What a ban does, under the title.
+  let explanation: String
+  let ban: (BanLength, String) -> Void
+
+  @Environment(\.dismiss) private var dismiss
+  @State private var length: BanLength
+  @State private var reason = ""
+
+  init(name: String?, lengths: [BanLength], asksWhy: Bool, explanation: String, ban: @escaping (BanLength, String) -> Void) {
+    self.name = name
+    self.lengths = lengths
+    self.asksWhy = asksWhy
+    self.explanation = explanation
+    self.ban = ban
+    // The shortest, as the least that might do.
+    self._length = State(initialValue: lengths.first ?? .forever)
+  }
+
+  var body: some View {
+    Form {
+      Section {
+        Picker("Duration", selection: self.$length) {
+          ForEach(self.lengths.filter { $0 != .forever }) { length in
+            Text(length.title)
+              .tag(length)
+          }
+          if self.lengths.contains(.forever) {
+            Divider()
+            Text(BanLength.forever.title)
+              .tag(BanLength.forever)
+          }
+        }
+        if self.asksWhy {
+          TextField("Reason", text: self.$reason, prompt: Text("Reason (optional)"), axis: .vertical)
+            .lineLimit(1...4)
+            .labelsHidden()
+        }
+      } header: {
+        // As Ban an Address has it, in your server's settings.
+        VStack(alignment: .leading, spacing: 2) {
+          Text(self.name.map { "Ban \($0)" } ?? "Ban Them")
+            .font(.headline)
+          Text(self.explanation)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.bottom, 4)
+      } footer: {
+        if self.asksWhy {
+          Text("They’re told the reason.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
+    // As tall as what's in it, which a grouped form is by itself.
+    .formStyle(.grouped)
+    .frame(width: 400)
+    .toolbar {
+      ToolbarItem(placement: .cancellationAction) {
+        Button("Cancel") {
+          self.dismiss()
+        }
+      }
+      ToolbarItem(placement: .confirmationAction) {
+        Button("Ban") {
+          self.ban(self.length, self.reason.trimmingCharacters(in: .whitespacesAndNewlines))
+          self.dismiss()
+        }
+      }
     }
   }
 }

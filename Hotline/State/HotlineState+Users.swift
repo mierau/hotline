@@ -91,14 +91,15 @@ extension HotlineState {
   }
 
   /// Disconnects someone, and bans them, for a while or for good, when that's asked, with their name,
-  /// for the server's list of bans.
-  func disconnectUser(id userID: UInt16, options: HotlineUserDisconnectOptions?, name: String? = nil) async throws {
+  /// for the server's list of bans, or, where the server takes them, for `length`, and `reason`,
+  /// which they're told.
+  func disconnectUser(id userID: UInt16, options: HotlineUserDisconnectOptions?, name: String? = nil, length: Duration? = nil, reason: String? = nil) async throws {
     guard let client = self.client else {
       throw HotlineClientError.notConnected
     }
 
     do {
-      try await client.disconnectUser(userID: userID, options: options, name: name)
+      try await client.disconnectUser(userID: userID, options: options, name: name, length: length, reason: reason)
     }
     catch let error as HotlineClientError {
       self.displayError(error, message: error.userMessage)

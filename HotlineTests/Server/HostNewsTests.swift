@@ -96,7 +96,7 @@ struct HostNewsTests {
     _ = try await server.database.addBoardPost(name: "Spammer", login: nil, address: "203.0.113.9", said: HotlineServerText.Said("Buy again"))
     let mine = try await server.database.addBoardPost(name: "Host", login: nil, address: "127.0.0.1", said: HotlineServerText.Said("Welcome"))
     #expect(!mine.canBeBanned)
-    try await host.banPoster(of: spam, permanently: true)
+    try await host.banPoster(of: spam, for: nil)
     #expect(await host.boardPosts(limit: 10).map(\.text) == ["Welcome", "Third, fixed", "First"])
     #expect(try await server.database.bans().contains { $0.address == "203.0.113.9" })
 

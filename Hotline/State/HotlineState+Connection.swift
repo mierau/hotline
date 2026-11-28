@@ -141,6 +141,7 @@ extension HotlineState {
       print("HotlineState.login(): Getting server info...")
       if let serverInfo = await client.server {
         self.serverVersion = serverInfo.version
+        self.serverFeatures = serverInfo.features
         if let name = serverInfo.name {
           self.serverName = name
         }
@@ -568,6 +569,7 @@ extension HotlineState {
     // Reset state immediately (constraint loop was caused by something else)
     self.status = .disconnected
     self.serverVersion = 123
+    self.serverFeatures = []
     self.serverName = nil
     self.access = nil
     self.agreed = false

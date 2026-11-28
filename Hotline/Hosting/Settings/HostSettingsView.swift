@@ -1023,20 +1023,18 @@ extension HotlineServerConfiguration {
 }
 
 extension View {
-  /// Asks how long to ban someone for: for a while, as Hotline's temporary ban is, while it's on,
-  /// or for good.
-  func hostBanConfirmation(name: String?, isPresented: Binding<Bool>, offersForNow: Bool = true, message: String = "Anyone connecting from where they are is turned away, and anyone on from there now is disconnected.", ban: @escaping (_ permanently: Bool) -> Void) -> some View {
-    self.confirmationDialog(name.map { "Ban \($0)?" } ?? "Ban them?", isPresented: isPresented) {
-      if offersForNow {
-        Button("Ban for \(HotlineServer.temporaryBan.components.seconds / 60) Minutes") {
-          ban(false)
-        }
+  /// Asks how long to ban someone for, and why, as Hotline asks: 30 minutes, only while it's on, as
+  /// a ban that short is kept in memory; a day or a week; or forever.
+  func hostBanSheet(name: String?, isPresented: Binding<Bool>, offersThirtyMinutes: Bool = true, explanation: String = "They’ll be disconnected, and no one at their address can connect until the ban ends.", ban: @escaping (_ length: Duration?, _ reason: String) -> Void) -> some View {
+    self.sheet(isPresented: isPresented) {
+      BanSheet(
+        name: name,
+        lengths: BanLength.offered(takingLengths: true).filter { $0 != .thirtyMinutes || offersThirtyMinutes },
+        asksWhy: true,
+        explanation: explanation
+      ) { length, reason in
+        ban(length.duration, reason)
       }
-      Button("Ban for Good", role: .destructive) {
-        ban(true)
-      }
-    } message: {
-      Text(message)
     }
   }
 }

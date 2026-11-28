@@ -748,8 +748,9 @@ final class ServerHost {
     await self.server?.disconnect(personID: person.id)
   }
 
-  func ban(_ person: HotlineServerPerson, permanently: Bool) async {
-    await self.server?.ban(personID: person.id, permanently: permanently)
+  /// Bans someone on, for `length`, or for good without one, for `reason`, which they're told.
+  func ban(_ person: HotlineServerPerson, for length: Duration?, reason: String? = nil) async {
+    await self.server?.ban(personID: person.id, for: length, reason: reason)
   }
 
   func message(_ person: HotlineServerPerson, _ text: String) async {

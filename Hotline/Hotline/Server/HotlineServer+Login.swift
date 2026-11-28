@@ -373,6 +373,8 @@ extension HotlineServer {
     self.reply(to: request, in: id) { reply, encoding in
       reply.setFieldUInt16(type: .versionNumber, val: Self.version)
       reply.setFieldText(type: .serverName, val: self.configuration.name, encoding: encoding)
+      // What it does beyond classic servers, which Hotline offers only where it's said.
+      reply.setFieldUInt32(type: .serverFeatures, val: Self.features.rawValue)
     }
     self.sendAgreement(to: id)
 
