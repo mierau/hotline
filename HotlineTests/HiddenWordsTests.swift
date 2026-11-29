@@ -59,6 +59,25 @@ struct HiddenWordsTests {
     }
   }
 
+  @Test func whatStandsInForALetterRightAfterAWordStays() {
+    let text = "oh sh!t!!"
+    let hidden = HiddenWords.hidden(text)
+    #expect(hidden.hasPrefix("oh ") && hidden.hasSuffix("!!"), "\(hidden)")
+    #expect(!hidden.contains("sh!t"))
+    #expect(hidden.count == text.count)
+  }
+
+  @Test func longRunsOfWhatStandsInForLettersTakeNoTimeAtAll() {
+    // A regular expression took minutes over a line of "$", and hours over an article of them,
+    // as it tried every word from every "$".
+    let start = ContinuousClock.now
+    for piece in ["$", "@", "!", "a$", "$*", "s", "](", "sh!t "] {
+      let text = String(repeating: piece, count: 65_535 / piece.utf16.count)
+      #expect(HotlineOffensiveWords.hidden(text).utf16.count == text.utf16.count)
+    }
+    #expect(ContinuousClock.now - start < .seconds(5))
+  }
+
   @Test func markdownAroundAWordStillHidesIt() {
     for text in ["**shit**", "_shit_", "~~shit~~", "`shit`", "# shit", "> shit", "- shit", "[shit](https://example.com)"] {
       let hidden = HotlineOffensiveWords.hidden(text)
