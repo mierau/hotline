@@ -617,14 +617,13 @@ private struct HostBannerRow: View {
   }
 
   /// Moves the banner dropped here to where this one is.
-  private func move(_ dropped: String?) -> Bool {
+  private func move(_ dropped: String?) {
     let banners = self.host.configuration.banners
     guard let dropped, let from = banners.firstIndex(where: { $0.id.uuidString == dropped }),
           let to = self.index, from != to else {
-      return false
+      return
     }
     self.move(from: from, to: to)
-    return true
   }
 
   /// Moves the banner at one place to another, before what's there when it came from below, and
