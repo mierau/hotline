@@ -89,9 +89,11 @@ public class HotlineFileUploadClient: @MainActor HotlineTransferClient {
     self.uploadTask?.cancel()
     self.uploadTask = nil
 
+    // At once, as a write stuck on a server that's stopped reading only ends when it's cut, and
+    // what's left isn't wanted anyway.
     if let socket = self.socket {
       Task {
-        await socket.close()
+        await socket.forceClose()
       }
     }
   }

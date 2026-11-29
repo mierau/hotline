@@ -5,8 +5,8 @@ import NetSocket
 import os
 
 /// One client's connection to a server: it reads what the client sends, one transaction at a time,
-/// and writes what the server sends it, from a queue, so a client that's slow to read never holds
-/// the server up. What any of it means is up to the server.
+/// and hands what the server sends it to the socket without waiting for it to go, so a client
+/// that's slow to read never holds the server up. What any of it means is up to the server.
 final class HotlineServerConnection: Sendable {
   /// Which port it came in on.
   enum Door: Sendable {
@@ -34,10 +34,9 @@ final class HotlineServerConnection: Sendable {
   let address: String
 
   private let socket: NetSocket
-  private let outbox: AsyncStream<Data>.Continuation
-  private let writer: Task<Void, Never>
-  /// Bytes queued and not yet written, which a client that's stopped reading lets pile up.
-  private let queuedBytes = OSAllocatedUnfairLock(initialState: 0)
+  /// What's been handed to the socket and hasn't gone yet, which a client that's stopped reading
+  /// lets pile up, and whether any more can be.
+  private let outgoing = OSAllocatedUnfairLock(initialState: Outgoing())
   private let maxQueuedBytes: Int
   /// What counts the bytes it sends and takes in, for how busy the server's been.
   private let counter: HotlineServerCounter?
@@ -49,21 +48,25 @@ final class HotlineServerConnection: Sendable {
     self.address = address
     self.maxQueuedBytes = maxQueuedBytes
     self.counter = counter
+  }
 
-    let (queue, outbox) = AsyncStream.makeStream(of: Data.self)
-    self.outbox = outbox
-    let queuedBytes = self.queuedBytes
-    self.writer = HotlineServerWork.task {
-      for await data in queue {
-        do {
-          try await socket.write(data)
-        } catch {
-          break
-        }
-        queuedBytes.withLock { $0 -= data.count }
+  private struct Outgoing {
+    /// Bytes handed to the socket that haven't gone yet.
+    var queued = 0
+    /// Once it's finishing or closed, nothing more goes.
+    var isFinished = false
+    /// Whoever's waiting for everything handed over to have gone, once it's finishing.
+    var waiting: [CheckedContinuation<Void, Never>] = []
+
+    /// Whoever's waiting, when it's finishing and nothing's left to go, who can stop waiting.
+    mutating func done() -> [CheckedContinuation<Void, Never>] {
+      guard self.isFinished, self.queued == 0 else {
+        return []
       }
-      // Everything queued has gone, or it can't: either way, it's done.
-      await socket.close()
+      defer {
+        self.waiting = []
+      }
+      return self.waiting
     }
   }
 
@@ -127,32 +130,57 @@ final class HotlineServerConnection: Sendable {
     self.enqueue(Data(transaction.encoded()))
   }
 
-  /// Queues bytes to go out, unless what's waiting already has reached `maxQueuedBytes`. So one
-  /// reply bigger than that, like a long list of accounts, still goes, when it's the client's turn.
+  /// Hands bytes to the socket to go out, unless what's waiting already has reached
+  /// `maxQueuedBytes`. So one reply bigger than that, like a long list of accounts, still goes,
+  /// when it's the client's turn. Nothing waits for them to go, as sending to everyone on would
+  /// otherwise wait on each of them in turn.
   private func enqueue(_ data: Data) -> Bool {
-    let fits = self.queuedBytes.withLock { queued in
-      guard queued < self.maxQueuedBytes else {
+    let count = data.count
+    let taken = self.outgoing.withLock { outgoing in
+      guard !outgoing.isFinished, outgoing.queued < self.maxQueuedBytes else {
         return false
       }
-      queued += data.count
+      outgoing.queued += count
       return true
     }
-    guard fits else {
+    guard taken else {
       return false
     }
-    if case .enqueued = self.outbox.yield(data) {
-      self.counter?.sent(data.count)
-      return true
+    let outgoing = self.outgoing
+    self.socket.send(data) { _ in
+      // Gone, or it can't go, as it's closed: either way, it isn't waiting any more.
+      let done = outgoing.withLock { outgoing in
+        outgoing.queued -= count
+        return outgoing.done()
+      }
+      for waiter in done {
+        waiter.resume()
+      }
     }
-    self.queuedBytes.withLock { $0 -= data.count }
-    return false
+    self.counter?.sent(count)
+    return true
+  }
+
+  /// Lets nothing more go, and lets whoever's waiting for it to close stop, when nothing's left.
+  private func stopTaking() {
+    let done = self.outgoing.withLock { outgoing in
+      outgoing.isFinished = true
+      return outgoing.done()
+    }
+    for waiter in done {
+      waiter.resume()
+    }
   }
 
   /// Closes once everything queued has gone out, or after `deadline`, whichever's first, as a
   /// client that's stopped reading would otherwise keep it open for good.
   func finish(within deadline: Duration = .seconds(10)) {
-    self.outbox.finish()
+    self.stopTaking()
     let socket = self.socket
+    // What's been handed over goes first, and then the stream ends.
+    HotlineServerWork.task {
+      await socket.close()
+    }
     HotlineServerWork.task {
       try? await Task.sleep(for: deadline)
       await socket.forceClose()
@@ -162,7 +190,18 @@ final class HotlineServerConnection: Sendable {
   /// Waits until it's closed, after `finish`, with everything queued gone out, or as much as
   /// could go.
   func closed() async {
-    await self.writer.value
+    await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+      let isDone = self.outgoing.withLock { outgoing in
+        guard !outgoing.isFinished || outgoing.queued > 0 else {
+          return true
+        }
+        outgoing.waiting.append(waiter)
+        return false
+      }
+      if isDone {
+        waiter.resume()
+      }
+    }
   }
 
   /// Waits until every one of `connections` has closed, after `finish`, closing any still open at
@@ -194,8 +233,7 @@ final class HotlineServerConnection: Sendable {
 
   /// Closes at once, without sending what's queued.
   func close() async {
-    self.outbox.finish()
-    self.writer.cancel()
+    self.stopTaking()
     await self.socket.forceClose()
   }
 

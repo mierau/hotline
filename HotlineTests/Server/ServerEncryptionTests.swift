@@ -120,6 +120,43 @@ struct ServerEncryptionTests {
     }
   }
 
+  @Test func encryptedDownloadsWaitForTheirClientToClose() async throws {
+    try await withIdentity { _, _, identity in
+      let shared = try SharedFolder()
+      let body = await ServerTransfersTests.bytes(5_000)
+      try shared.file("Photo.jpg", data: body)
+      let local = try await LocalServer.start(identity: identity) { $0.files.isOn = true }
+      defer { Task { await local.stop() } }
+      await local.server.share(try shared.share())
+      let guest = try await local.connect()
+      defer { Task { await guest.disconnect() } }
+
+      // Over TLS, the server holds on until the client has it all and closes, as Network could
+      // otherwise end the connection before it had sent the last of it.
+      let first = try #require(try await guest.client.downloadFile(name: "Photo.jpg", path: [], preview: true))
+      let secure = try await ServerTransfersTests.transfer(first.referenceNumber, on: local, encrypted: true)
+      #expect(try await secure.read(body.count) == body)
+      await #expect(throws: CancellationError.self) {
+        try await HotlineServer.within(.milliseconds(300)) {
+          try await secure.read(1)
+        }
+      }
+      await secure.close()
+      await ServerTransfersTests.settled(local)
+      #expect(await local.server.running.isEmpty)
+
+      // Without TLS, it ends as soon as it's sent it all, as classic servers do.
+      let second = try #require(try await guest.client.downloadFile(name: "Photo.jpg", path: [], preview: true))
+      let plain = try await ServerTransfersTests.transfer(second.referenceNumber, on: local)
+      #expect(try await plain.read(body.count) == body)
+      await #expect(throws: NetSocketError.self) {
+        try await HotlineServer.within(.seconds(5)) {
+          try await plain.read(1)
+        }
+      }
+    }
+  }
+
   private func withIdentity(_ body: (URL, String, HotlineServerTLSIdentity) async throws -> Void) async throws {
     let folder = FileManager.default.temporaryDirectory.appending(component: "Identity-\(UUID())")
     let label = "Hotline Server Test \(UUID())"

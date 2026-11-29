@@ -459,10 +459,13 @@ extension HotlineServer {
 
   /// Takes a connection to the transfer port, which starts by saying which offer it's for, and
   /// how much it's sending, for an upload. It's served if it's from where the offer was made to,
-  /// once it's the offer's turn, which it waits for, if it's early.
-  func acceptTransfer(_ socket: NetSocket) {
+  /// once it's the offer's turn, which it waits for, if it's early. `encrypted` is whether it came
+  /// to the encrypted transfer port.
+  func acceptTransfer(_ socket: NetSocket, encrypted: Bool) {
     let address = self.addressing(socket.remoteEndpoint)
     let timeout = self.configuration.limits.handshakeTimeout
+    // As long as any piece of a download has to go, for the last of one to arrive.
+    let arriving = self.configuration.limits.transferTimeout
     let gate = self.gate
     let id = self.nextTransferID
     self.nextTransferID += 1
@@ -491,6 +494,12 @@ extension HotlineServer {
         switch await self.claim(reference, from: address, connection: id, socket: socket) {
         case .claimed(let offer):
           try await self.serve(offer, size: size, over: socket, connection: id)
+          // Over TLS, Network can end a connection before the last of a download has gone, so it
+          // waits for them to close, as clients do once they have it all. Otherwise it ends at
+          // once, as classic servers do, which clients that read until then count on.
+          if encrypted, !offer.isUpload {
+            await Self.waitForClose(of: socket, within: arriving)
+          }
         case .unknown:
           // Nothing it could be for, as when references are being guessed.
           gate.claimFailed(address)
@@ -509,6 +518,17 @@ extension HotlineServer {
       await socket.close()
       gate.closedTransfer(address)
       await self.transferEnded(id, failure: failure)
+    }
+  }
+
+  /// Waits for a client that's been sent everything to close the connection, as it does once it's
+  /// all arrived, for up to `duration`, dropping anything it sends meanwhile. Stopping the server,
+  /// or ending the transfer, still cuts it off at once.
+  static func waitForClose(of socket: NetSocket, within duration: Duration) async {
+    _ = try? await Self.within(duration) {
+      while true {
+        _ = try await socket.read(upTo: 64 * 1024)
+      }
     }
   }
 

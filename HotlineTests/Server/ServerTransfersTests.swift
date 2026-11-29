@@ -1036,8 +1036,16 @@ struct ServerTransfersTests {
   }
 
   /// A connection to the transfer port for `reference`, saying it's sending `size`, as clients do.
-  static func transfer(_ reference: UInt32, on local: LocalServer, size: UInt32 = 0) async throws -> NetSocket {
-    let socket = try await NetSocket.connect(host: "127.0.0.1", port: local.port + 1)
+  /// `encrypted` makes it to the encrypted transfer port instead, over TLS.
+  static func transfer(_ reference: UInt32, on local: LocalServer, size: UInt32 = 0, encrypted: Bool = false) async throws -> NetSocket {
+    let socket = if encrypted {
+      try await NetSocket.connect(
+        host: "127.0.0.1", port: local.configuration.encryption.port + 1,
+        tls: ServerTrust.inspection(address: "127.0.0.1", handshake: ServerTrust.Handshake())
+      )
+    } else {
+      try await NetSocket.connect(host: "127.0.0.1", port: local.port + 1)
+    }
     var header = Data("HTXF".utf8)
     header.append(reference, endian: .big)
     header.append(size, endian: .big)

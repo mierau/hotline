@@ -45,7 +45,7 @@ public actor HotlineServer {
   /// What a port is for.
   private enum Role: Sendable {
     case people(HotlineServerConnection.Door)
-    case transfers
+    case transfers(encrypted: Bool)
   }
 
   /// Downloads and uploads offered, by reference number: waiting in line, ready, or going.
@@ -457,6 +457,8 @@ public actor HotlineServer {
     socketConfig.maxBufferBytes = 2 * socketConfig.receiveHighWaterMark + 64 * 1024
     // Its connections' work, TLS and all, gives way to the app's own.
     socketConfig.priority = .utility
+    // Each reply goes out as it's sent, rather than being held back to go with whatever's next.
+    socketConfig.noDelay = true
 
     // Banned people aren't turned away here, before they've said anything, but when they log in,
     // so their Hotline can tell them why.
@@ -501,11 +503,11 @@ public actor HotlineServer {
       let plain = try await open(self.configuration.port, service: self.bonjourService(encryptedPort: encrypted == nil ? nil : self.configuration.encryption.port))
       listening.append((plain, .people(refusesPlain ? .refusing : .plain)))
       if !refusesPlain {
-        listening.append((try await open(self.configuration.port + 1, transfers: true), .transfers))
+        listening.append((try await open(self.configuration.port + 1, transfers: true), .transfers(encrypted: false)))
       }
       if let tls {
         listening.append((try await open(self.configuration.encryption.port, tls: tls), .people(.encrypted)))
-        listening.append((try await open(self.configuration.encryption.port + 1, tls: tls, transfers: true), .transfers))
+        listening.append((try await open(self.configuration.encryption.port + 1, tls: tls, transfers: true), .transfers(encrypted: true)))
       }
     } catch {
       for (listener, _) in listening {
@@ -522,8 +524,8 @@ public actor HotlineServer {
           switch role {
           case .people(let door):
             await self?.accept(socket, door: door)
-          case .transfers:
-            await self?.acceptTransfer(socket)
+          case .transfers(let encrypted):
+            await self?.acceptTransfer(socket, encrypted: encrypted)
           }
         }
         if !Task.isCancelled {

@@ -111,9 +111,11 @@ public class HotlineFolderUploadClient: @MainActor HotlineTransferClient {
     uploadTask?.cancel()
     uploadTask = nil
 
+    // At once, as a write stuck on a server that's stopped reading only ends when it's cut, and
+    // what's left isn't wanted anyway.
     if let socket = socket {
       Task {
-        await socket.close()
+        await socket.forceClose()
       }
     }
   }
