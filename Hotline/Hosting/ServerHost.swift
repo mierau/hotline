@@ -647,14 +647,13 @@ final class ServerHost {
 
   /// Keeps what's optional on only while there's something to show: the first agreement written,
   /// or the first banner added, turns it on, and with none, it's off. Trackers are only ever
-  /// listed on when that's turned on, as it makes the server public, but with none, it's off.
-  /// A domain name's only used while there is one.
+  /// listed on when Everyone's chosen, as it makes the server public, which stays chosen with
+  /// none, for them to be added after. A domain name's only used while there is one.
   private static func keepOptionalsSensible(_ configuration: inout HotlineServerConfiguration, from old: HotlineServerConfiguration) {
     let hasAgreement = !configuration.agreement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let hadAgreement = !old.agreement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     configuration.showsAgreement = hasAgreement && (configuration.showsAgreement || !hadAgreement)
     configuration.showsBanner = !configuration.banners.isEmpty && (configuration.showsBanner || old.banners.isEmpty)
-    configuration.listsOnTrackers = configuration.listsOnTrackers && !configuration.trackers.isEmpty
     configuration.internet.usesName = configuration.internet.usesName && configuration.internet.hasDomain
   }
 

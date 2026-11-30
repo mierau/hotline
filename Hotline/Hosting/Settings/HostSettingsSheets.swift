@@ -200,7 +200,7 @@ struct HostTrackersSheet: View {
           self.host.update { $0.trackers.removeAll { $0.id == self.selection } }
           self.selection = nil
         }
-        TextField("Tracker", text: self.$newTracker, prompt: Text("Add a tracker, like hltracker.com"))
+        TextField("Tracker", text: self.$newTracker, prompt: Text("Tracker address"))
           .labelsHidden()
           .focused(self.$addingFocused)
           .onSubmit(self.addTracker)

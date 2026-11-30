@@ -98,8 +98,6 @@ struct HostAudiencePage: View {
   @State private var showingInternet = false
   @State private var choosingName = false
   @State private var editingTrackers = false
-  /// Whether trackers are being chosen for everyone to find it, which they can if any are.
-  @State private var turningOnTrackers = false
   /// How many from outside your network would be disconnected by making it just for your
   /// network, while that's being asked.
   @State private var outsidersToDisconnect: Int?
@@ -245,13 +243,7 @@ struct HostAudiencePage: View {
     .sheet(isPresented: self.$choosingName) {
       HostNameSheet(host: self.host)
     }
-    .sheet(isPresented: self.$editingTrackers, onDismiss: {
-      // Chosen for everyone to find it, they can if any were.
-      if self.turningOnTrackers, !self.host.configuration.trackers.isEmpty {
-        self.host.update { $0.hostReach = .everyone }
-      }
-      self.turningOnTrackers = false
-    }) {
+    .sheet(isPresented: self.$editingTrackers) {
       HostTrackersSheet(host: self.host)
     }
     // Making it just for your network disconnects anyone on from outside it.
@@ -271,17 +263,12 @@ struct HostAudiencePage: View {
     }
   }
 
-  /// Chooses who can join. Everyone needs trackers to be listed on, which are chosen first when
-  /// there are none.
+  /// Chooses who can join. Everyone lists it on the trackers under it, which can be added whenever
+  /// you like; until there are some, it isn't listed anywhere.
   private func choose(_ reach: HostReach) {
     // Asked first, when it would disconnect anyone.
     if reach == .network, self.host.isRunning, self.host.peopleOutsideNetwork > 0 {
       self.outsidersToDisconnect = self.host.peopleOutsideNetwork
-      return
-    }
-    if reach == .everyone, self.host.configuration.trackers.isEmpty {
-      self.turningOnTrackers = true
-      self.editingTrackers = true
       return
     }
     self.host.update { $0.hostReach = reach }
@@ -306,7 +293,7 @@ struct HostAudiencePage: View {
   private var trackersSummary: String {
     let trackers = self.host.configuration.trackers
     guard let first = trackers.first else {
-      return "None yet"
+      return "None yet. Add one to list your server."
     }
     return trackers.count == 1 ? first.host : "\(first.host) and \(trackers.count - 1) more"
   }

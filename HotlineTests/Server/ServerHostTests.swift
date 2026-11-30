@@ -83,6 +83,21 @@ struct ServerHostTests {
     }
   }
 
+  @Test func everyoneStaysChosenBeforeAnyTrackersAreAdded() async throws {
+    try await withHost { host in
+      host.update { $0.hostReach = .everyone }
+      #expect(host.configuration.hostReach == .everyone)
+      #expect(host.configuration.trackers.isEmpty)
+      // Listed on the first tracker added, and on none once it's taken away, still for everyone.
+      host.update { $0.trackers = [.init(host: "tracker.example.com")] }
+      #expect(host.configuration.listsOnTrackers)
+      host.update { $0.trackers = [] }
+      #expect(host.configuration.hostReach == .everyone)
+      host.update { $0.hostReach = .community }
+      #expect(!host.configuration.listsOnTrackers)
+    }
+  }
+
   @Test func aPortInUseIsExplained() async throws {
     let blocker = try await NetSocket.listen(interface: .loopback)
     defer { Task { await blocker.stop() } }
