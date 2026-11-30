@@ -183,6 +183,15 @@ extension ServerHost {
     }
   }
 
+  /// Has only admins start threads in a topic, with everyone else replying, or everyone who can
+  /// post, and gives it back as it is now.
+  @discardableResult
+  func setOnlyAdminsStartThreads(_ only: Bool, in topic: HotlineServerNewsItem) async throws -> HotlineServerNewsItem {
+    return try await self.changingNews { server in
+      try await server.setOnlyAdminsStartThreads(only, in: topic)
+    }
+  }
+
   /// Puts what's in a category, or at the top for 0, in order by name.
   func sortNewsItems(in parent: Int64) async throws {
     try await self.changingNews { server in

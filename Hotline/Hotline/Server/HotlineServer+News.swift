@@ -170,12 +170,17 @@ extension HotlineServer {
       self.replyError(to: request, in: id, "You can't post news on this server.")
       return
     }
-    // In a topic its feed fills, only replies, to what's there, as a reply to nothing starts a
-    // thread.
-    if category.hasFeed {
+    // In a topic where only admins start threads, as in one its feeds fill, everyone else only
+    // replies, to what's there, as a reply to nothing starts a thread. Admins are those who can
+    // delete articles.
+    let isAdmin = self.sessions[id]?.access.contains(.canDeleteNewsArticles) == true
+    if category.onlyAdminsStartThreads || category.hasFeed, !isAdmin {
       let replyingTo = Int64(request.getField(type: .newsArticleID)?.getInteger() ?? 0)
       guard replyingTo != 0 else {
-        self.replyError(to: request, in: id, "Articles in “\(category.name)” come from a feed, so you can only reply to them.")
+        let reason = category.onlyAdminsStartThreads
+          ? "Only admins can start threads in “\(category.name)”. You can reply to what's there."
+          : "Articles in “\(category.name)” come from a feed, so you can only reply to them."
+        self.replyError(to: request, in: id, reason)
         return
       }
       guard (try? await self.database.hasNewsArticle(in: category.id, number: replyingTo)) == true else {
@@ -432,6 +437,20 @@ extension HotlineServer {
     }
     if let index {
       try await self.database.placeNewsItems(items.map(\.id), in: parent, at: index)
+    }
+  }
+
+  /// Has only admins start threads in a topic, those who can delete articles, with everyone else
+  /// replying, or everyone who can post, as the server's host can, and gives it back as it is now.
+  @discardableResult
+  public func setOnlyAdminsStartThreads(_ only: Bool, in topic: HotlineServerNewsItem) async throws -> HotlineServerNewsItem {
+    guard topic.kind == .category else {
+      throw NewsEditFailure.gone
+    }
+    do {
+      return try await self.database.setOnlyAdminsStartThreads(only, in: topic.id)
+    } catch HotlineServerDatabase.Failure.noSuchNewsItem {
+      throw NewsEditFailure.gone
     }
   }
 

@@ -115,7 +115,7 @@ struct ServerStorageTests {
     // As a server from before they were arranged left it: no places, a version back.
     var db: OpaquePointer?
     #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
-    #expect(sqlite3_exec(db, "ALTER TABLE news_items DROP COLUMN position; PRAGMA user_version = 7", nil, nil, nil) == SQLITE_OK)
+    #expect(sqlite3_exec(db, "ALTER TABLE news_items DROP COLUMN position; ALTER TABLE news_items DROP COLUMN only_admins_start_threads; PRAGMA user_version = 7", nil, nil, nil) == SQLITE_OK)
     sqlite3_close(db)
 
     // In the order it was listed in, by name in any case, with what's made after it, after.
@@ -146,6 +146,7 @@ struct ServerStorageTests {
       DROP TABLE news_feeds;
       CREATE TABLE news_feeds (topic INTEGER PRIMARY KEY REFERENCES news_items(id) ON DELETE CASCADE, url TEXT NOT NULL, title TEXT, etag TEXT, last_modified TEXT, checked REAL, problem TEXT, paused INTEGER NOT NULL DEFAULT 0, due REAL, opened_due REAL, failures INTEGER NOT NULL DEFAULT 0, feed_wait REAL);
       INSERT INTO news_feeds VALUES (\(general), 'https://example.com/feed.xml', 'Releases', '"v1"', 'Sun, 29 Nov 2026 10:00:00 GMT', 1800000000, 'Timed out', 1, 1800001800, 1800000900, 2, 3600);
+      ALTER TABLE news_items DROP COLUMN only_admins_start_threads;
       PRAGMA user_version = 8;
       """
     #expect(sqlite3_exec(db, older, nil, nil, nil) == SQLITE_OK)
@@ -178,13 +179,16 @@ struct ServerStorageTests {
       let games = try await database.makeNewsItem(.bundle, named: "Games", in: 0)
       _ = try await database.makeNewsItem(.category, named: "Chess", in: games.id)
       _ = try await database.makeNewsItem(.category, named: "Backgammon", in: games.id)
-      _ = try await database.makeNewsItem(.category, named: "Announcements", in: 0, index: 0)
+      let announcements = try await database.makeNewsItem(.category, named: "Announcements", in: 0, index: 0)
+      _ = try await database.setOnlyAdminsStartThreads(true, in: announcements.id)
       await database.close()
     }
     let arranged = try HotlineServerDatabase(url: nil)
     try await arranged.insert(try HotlineServerDatabase.readUntrusted(url))
     let top = try await arranged.newsItems(in: 0)
     #expect(top.map(\.name) == ["Announcements", "General", "Games"])
+    // Where only admins start threads, too.
+    #expect(top.map(\.onlyAdminsStartThreads) == [true, false, false])
     #expect(try await arranged.newsItems(in: try #require(top.last).id).map(\.name) == ["Chess", "Backgammon"])
 
     // From a server that kept them by name, by name.

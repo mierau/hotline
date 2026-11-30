@@ -862,6 +862,19 @@ private struct HostNewsRowView: View {
         if item.hasFeed {
           HostNewsFeedsLabel(feeds: item.feeds, problem: item.hasFeedProblem ? self.feedProblem ?? "A feed needs looking at." : nil)
             .padding(.trailing, 10)
+        } else if item.onlyAdminsStartThreads {
+          // Its feeds say it otherwise, as only admins start threads beside them.
+          HStack(spacing: 4) {
+            Image(systemName: "megaphone")
+              .font(.caption)
+              .accessibilityHidden(true)
+            Text("Admins start threads")
+          }
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .fixedSize()
+          .padding(.trailing, 10)
+          .help("Only admins start threads here. Others can reply.")
         }
         if item.count > 0 {
           Text(item.count, format: .number)

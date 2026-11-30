@@ -34,7 +34,7 @@ public actor HotlineServerDatabase {
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 9
+  static let currentVersion: Int32 = 10
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -640,6 +640,10 @@ public actor HotlineServerDatabase {
       SELECT topic, url, title, etag, last_modified, checked, problem, paused, due, opened_due, failures, feed_wait FROM news_feeds ORDER BY topic;
     DROP TABLE news_feeds;
     ALTER TABLE news_feeds_each RENAME TO news_feeds;
+    """,
+    // Topics where only admins start threads, and everyone else replies.
+    """
+    ALTER TABLE news_items ADD COLUMN only_admins_start_threads INTEGER NOT NULL DEFAULT 0;
     """,
   ]
 }

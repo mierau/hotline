@@ -230,6 +230,10 @@ struct ServerFeedsTests {
     }
     try await ada.client.postNewsArticle(title: "Re: One", text: "Nice", path: ["Releases"], parentID: 1)
     #expect(try await ada.client.getNewsArticles(path: ["Releases"]).map(\.title) == ["One", "Re: One", "Three", "Four"])
+    // Admins, who can delete articles, start threads there too.
+    let admin = try await local.connectAsAdmin()
+    defer { Task { await admin.disconnect() } }
+    try await admin.client.postNewsArticle(title: "Thoughts?", text: "On Four", path: ["Releases"])
 
     // In Activity, as the feed's doing.
     await server.writeActivity()
@@ -240,7 +244,7 @@ struct ServerFeedsTests {
     // Without its feed, it's a topic like any other, with what came from it kept.
     try await server.removeNewsFeed(feed)
     try await ada.client.postNewsArticle(title: "Mine", text: "Hello", path: ["Releases"])
-    #expect(try await local.database.newsArticles(in: releases.id).count == 5)
+    #expect(try await local.database.newsArticles(in: releases.id).count == 6)
   }
 
   @Test func whyAFeedCouldntBeCheckedIsKeptAndNothingsLost() async throws {

@@ -377,6 +377,38 @@ struct ServerNewsTests {
 
   // MARK: - The Host, from the App
 
+  @Test func onlyAdminsStartThreadsWhereTheHostSaysSo() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let news = try await server.makeNewsItem(.category, named: "Announcements", in: 0)
+    let games = try await server.makeNewsItem(.bundle, named: "Games", in: 0)
+    #expect(try await server.setOnlyAdminsStartThreads(true, in: news).onlyAdminsStartThreads)
+    #expect(try await local.database.newsItem(id: news.id)?.onlyAdminsStartThreads == true)
+    // Only for a topic.
+    await #expect(throws: HotlineServer.NewsEditFailure.gone) { try await server.setOnlyAdminsStartThreads(true, in: games) }
+
+    // Admins, who can delete articles, start threads, and everyone else replies, to what's there.
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    let admin = try await local.connectAsAdmin()
+    defer { Task { await admin.disconnect() } }
+    await ServerFilesTests.expect("Only admins can start threads in “Announcements”. You can reply to what's there.") {
+      try await ada.client.postNewsArticle(title: "Hi", text: "Hello", path: ["Announcements"])
+    }
+    try await admin.client.postNewsArticle(title: "Welcome", text: "Hello all", path: ["Announcements"])
+    try await ada.client.postNewsArticle(title: "Re: Welcome", text: "Thanks", path: ["Announcements"], parentID: 1)
+    await ServerFilesTests.expect("The article you're replying to isn't there anymore.") {
+      try await ada.client.postNewsArticle(title: "Re: Nothing", text: "Hm", path: ["Announcements"], parentID: 9)
+    }
+    #expect(try await ada.client.getNewsArticles(path: ["Announcements"]).map(\.title) == ["Welcome", "Re: Welcome"])
+
+    // Switched off, anyone who can post starts them.
+    try await server.setOnlyAdminsStartThreads(false, in: news)
+    try await ada.client.postNewsArticle(title: "Mine", text: "Hello", path: ["Announcements"])
+    #expect(try await local.database.newsArticles(in: news.id).count == 3)
+  }
+
   @Test func theHostArrangesTheNewsAndClientsListItSo() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }

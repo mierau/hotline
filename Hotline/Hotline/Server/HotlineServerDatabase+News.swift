@@ -226,6 +226,17 @@ extension HotlineServerDatabase {
     }
   }
 
+  /// Has only admins start threads in a category, or everyone who can post, giving it back as it
+  /// is now. Throws `noSuchNewsItem` when it's not a category in the news.
+  func setOnlyAdminsStartThreads(_ only: Bool, in category: Int64) throws -> HotlineServerNewsItem {
+    self.newsVersion &+= 1
+    try self.run("UPDATE news_items SET only_admins_start_threads = ?2 WHERE id = ?1 AND kind = 3", [.integer(category), .integer(only ? 1 : 0)])
+    guard let item = try self.newsItem(id: category), item.kind == .category else {
+      throw Failure.noSuchNewsItem
+    }
+    return item
+  }
+
   /// Puts what's in a bundle, or at the top for 0, in order by name, as the Finder sorts names.
   func sortNewsItems(in parent: Int64) throws {
     self.newsVersion &+= 1
@@ -611,7 +622,8 @@ extension HotlineServerDatabase {
     SELECT n.id, n.parent, n.kind, n.name, n.guid, n.posts, n.deletes,
       CASE n.kind WHEN 2 THEN (SELECT COUNT(*) FROM news_items c WHERE c.parent = n.id) ELSE (SELECT COUNT(*) FROM news_articles a WHERE a.topic = n.id) END,
       (SELECT COUNT(*) FROM news_feeds f WHERE f.topic = n.id),
-      EXISTS (SELECT 1 FROM news_feeds f WHERE f.topic = n.id AND (f.problem IS NOT NULL OR f.paused != 0))
+      EXISTS (SELECT 1 FROM news_feeds f WHERE f.topic = n.id AND (f.problem IS NOT NULL OR f.paused != 0)),
+      n.only_admins_start_threads
     FROM news_items n
     """
 
@@ -621,7 +633,8 @@ extension HotlineServerDatabase {
     }
     return HotlineServerNewsItem(
       id: row.int64(0), parent: row.int64(1), kind: kind, name: row.text(3) ?? "", count: row.int(7),
-      guid: row.blob(4) ?? Data(count: 16), posts: row.int64(5), deletes: row.int64(6), feeds: row.int(8), hasFeedProblem: row.int(9) != 0
+      guid: row.blob(4) ?? Data(count: 16), posts: row.int64(5), deletes: row.int64(6), feeds: row.int(8), hasFeedProblem: row.int(9) != 0,
+      onlyAdminsStartThreads: row.int(10) != 0
     )
   }
 }
@@ -641,6 +654,8 @@ extension HotlineServerDatabase {
     let nextArticle: Int64
     /// Where it was among what was beside it, or 0 from a server that kept them by name.
     let position: Int64
+    /// Whether only admins started threads in it, as a category.
+    let onlyAdminsStartThreads: Bool
   }
 
   /// An article read from another server's database, in the category it had there.
@@ -663,7 +678,8 @@ extension HotlineServerDatabase {
     // Where each was among the others, from a server that arranged them.
     let columns = Set(try Self.select("SELECT name FROM pragma_table_info('news_items')", on: db) { $0.text(0) }.compactMap { $0 })
     let position = columns.contains("position") ? "position" : "0"
-    let read = try Self.select("SELECT id, parent, kind, name, guid, posts, deletes, next_article, \(position) FROM news_items ORDER BY id LIMIT \(HotlineServer.newsItemsLimit * 2)", on: db) { row -> NewsItemCopy? in
+    let onlyAdmins = columns.contains("only_admins_start_threads") ? "only_admins_start_threads" : "0"
+    let read = try Self.select("SELECT id, parent, kind, name, guid, posts, deletes, next_article, \(position), \(onlyAdmins) FROM news_items ORDER BY id LIMIT \(HotlineServer.newsItemsLimit * 2)", on: db) { row -> NewsItemCopy? in
       guard let kind = HotlineServerNewsItem.Kind(rawValue: row.int64(2)), row.int64(0) > 0 else {
         return nil
       }
@@ -675,7 +691,8 @@ extension HotlineServerDatabase {
       return NewsItemCopy(
         id: row.int64(0), parent: row.int64(1), kind: kind, name: name, guid: guid,
         posts: max(1, min(row.int64(5), Int64(UInt32.max))), deletes: max(1, min(row.int64(6), Int64(UInt32.max))),
-        nextArticle: max(1, min(row.int64(7), Int64(UInt32.max))), position: row.int64(8)
+        nextArticle: max(1, min(row.int64(7), Int64(UInt32.max))), position: row.int64(8),
+        onlyAdminsStartThreads: kind == .category && row.int64(9) != 0
       )
     }.compactMap { $0 }
     let seen = Dictionary(read.map { ($0.id, 1) }, uniquingKeysWith: +)
@@ -863,8 +880,8 @@ extension HotlineServerDatabase {
       let made = try self.writeNewsItem(item.kind, named: item.name, in: parent, position: positions[item.id] ?? 0, at: .now)
       ids[item.id] = made.id
       try self.run(
-        "UPDATE news_items SET guid = ?2, posts = ?3, deletes = ?4, next_article = ?5 WHERE id = ?1",
-        [.integer(made.id), .blob(item.guid), .integer(item.posts), .integer(item.deletes), .integer(max(item.nextArticle, (highest[item.id] ?? 0) + 1))]
+        "UPDATE news_items SET guid = ?2, posts = ?3, deletes = ?4, next_article = ?5, only_admins_start_threads = ?6 WHERE id = ?1",
+        [.integer(made.id), .blob(item.guid), .integer(item.posts), .integer(item.deletes), .integer(max(item.nextArticle, (highest[item.id] ?? 0) + 1)), .integer(item.onlyAdminsStartThreads ? 1 : 0)]
       )
     }
     for copy in articles {

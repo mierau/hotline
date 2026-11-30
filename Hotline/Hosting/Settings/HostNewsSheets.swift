@@ -86,9 +86,10 @@ struct HostNewsArticleSheet: View {
 
 // MARK: - Topics and Categories
 
-/// A topic's settings: its name, and the feeds its articles come from, each with how checking it
-/// last went, to add to, check, and take away, which keeps what came from them. Feeds change as
-/// they're added and taken away, as trackers do. The name's saved with Return, or Done.
+/// A topic's settings: its name, whether only admins start threads, and the feeds its articles
+/// come from, each with how checking it last went, to add to, check, and take away, which keeps
+/// what came from them. Feeds change as they're added and taken away, as trackers do, and the
+/// switch as it's switched. The name's saved with Return, or Done.
 struct HostNewsTopicSheet: View {
   let host: ServerHost
   let topic: HotlineServerNewsItem
@@ -96,6 +97,7 @@ struct HostNewsTopicSheet: View {
 
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
+  @State private var onlyAdmins: Bool
   @State private var feeds: [HotlineServerNewsFeed] = []
   @State private var selection: HotlineServerNewsFeed.ID?
   @State private var address = ""
@@ -114,6 +116,7 @@ struct HostNewsTopicSheet: View {
     self.topic = topic
     self.delete = delete
     self._name = State(initialValue: topic.name)
+    self._onlyAdmins = State(initialValue: topic.onlyAdminsStartThreads)
   }
 
   var body: some View {
@@ -128,8 +131,24 @@ struct HostNewsTopicSheet: View {
           }
       }
 
+      // Always, while articles come from feeds.
+      Toggle(isOn: Binding {
+        self.onlyAdmins || !self.feeds.isEmpty
+      } set: { only in
+        self.setOnlyAdmins(only)
+      }) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Only admins start threads")
+          Text(self.feeds.isEmpty ? "Others can reply. Admins are accounts that can delete articles." : "Always, while it has feeds. Others can reply.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .disabled(!self.feeds.isEmpty)
+
       VStack(alignment: .leading, spacing: 8) {
-        HostSheetHeader(title: "Feeds", explanation: "Articles from a website’s feed come in here as it posts them. People can reply to them, but can’t start threads in this topic.")
+        HostSheetHeader(title: "Feeds", explanation: "Articles from a website’s feed come in here as it posts them. While it has feeds, only admins start threads in this topic.")
         List(selection: self.$selection) {
           ForEach(self.feeds) { feed in
             VStack(alignment: .leading, spacing: 1) {
@@ -273,6 +292,21 @@ struct HostNewsTopicSheet: View {
     } catch {
       self.problem = ("The topic couldn't be renamed", error.localizedDescription)
       return false
+    }
+  }
+
+  /// Has only admins start threads, or everyone who can post, as it's switched, or says why it
+  /// couldn't, putting it back.
+  private func setOnlyAdmins(_ only: Bool) {
+    let was = self.onlyAdmins
+    self.onlyAdmins = only
+    Task {
+      do {
+        self.onlyAdmins = try await self.host.setOnlyAdminsStartThreads(only, in: self.topic).onlyAdminsStartThreads
+      } catch {
+        self.onlyAdmins = was
+        self.problem = ("The topic couldn't be changed", error.localizedDescription)
+      }
     }
   }
 

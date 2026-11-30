@@ -31,6 +31,10 @@ public struct HotlineServerNewsItem: Sendable, Equatable, Identifiable {
   public internal(set) var feeds = 0
   public internal(set) var hasFeedProblem = false
 
+  /// Whether only admins start threads in a topic, which everyone else replies to, as the host
+  /// sets it. A topic with feeds always takes threads only from them, and admins.
+  public internal(set) var onlyAdminsStartThreads = false
+
   /// Whether a topic's articles come from feeds.
   public var hasFeed: Bool {
     self.feeds > 0
