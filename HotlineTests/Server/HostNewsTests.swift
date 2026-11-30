@@ -355,19 +355,26 @@ struct HostNewsTests {
     #expect(shown() == ["General", "Chess Club", "  Move 3"])
     #expect(browser.categories.isEmpty)
 
-    // A topic's feed, set up and checked while it's off, as a test's server fetches it.
+    // A topic's feeds, added and checked while it's off, as a test's server fetches them.
     await server.setFeedFetch { _ in HotlineServerFeedResponse(status: 200, body: ServerFeedsTests.rss([("r1", "One", 1)])) }
     let general = try #require(browser.rows.first { $0.item?.name == "General" }?.item)
     await #expect(throws: HotlineServerFeedFailure.unusableAddress) {
-      try await host.setNewsFeed("feeds.example.com", for: general)
+      try await host.addNewsFeed("ftp://feeds.example.com", to: general)
     }
-    try await host.setNewsFeed("https://example.com/feed.xml", for: general)
-    #expect(try await host.checkNewsFeed(general.id) == 1)
-    #expect(await host.newsFeed(for: general.id)?.title == "Releases Feed")
+    let feed = try await host.addNewsFeed("https://example.com/feed.xml", to: general)
+    #expect(feed.title == "Releases Feed")
+    #expect(try await host.checkNewsFeed(feed) == 0)
+    #expect(await host.newsFeeds(for: general.id).map(\.title) == ["Releases Feed"])
     await browser.reload(host)
-    #expect(browser.rows.first { $0.item?.name == "General" }?.item?.hasFeed == true)
-    try await host.setNewsFeed(nil, for: general)
-    #expect(await host.newsFeed(for: general.id) == nil)
+    #expect(browser.rows.first { $0.item?.name == "General" }?.item?.feeds == 1)
+    #expect(browser.feedProblems.isEmpty)
+    // One that couldn't be checked is said on its topic's row, by its name.
+    await server.setFeedFetch { _ in HotlineServerFeedResponse(status: 404) }
+    await #expect(throws: HotlineServerFeedFailure.status(404)) { try await host.checkNewsFeeds(in: general.id) }
+    await browser.reload(host)
+    #expect(browser.feedProblems[general.id]?.hasPrefix("Releases Feed: ") == true)
+    try await host.removeNewsFeed(feed)
+    #expect(await host.newsFeeds(for: general.id).isEmpty)
     await host.closeForTesting()
   }
 }

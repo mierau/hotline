@@ -1067,7 +1067,7 @@ struct HostFootnote: View {
 }
 
 /// The + and − under a list, for adding to it and removing what's selected.
-private struct HostListButtons: View {
+struct HostListButtons: View {
   let canRemove: Bool
   let add: () -> Void
   let remove: () -> Void

@@ -3,9 +3,9 @@ import SwiftUI
 
 /// News: whether there's any, and what guests can do with it, then all of it, to browse and tidy
 /// as its admin, whether or not your server's on: categories, topics and their threads, which open
-/// as the server window's do, to read, make, rename, move and delete, and topics whose articles
-/// come from feeds. Laid out as the message board's page is: its card, then a heading, then what's
-/// in it.
+/// as the server window's do, to read, make, rename, arrange, move and delete, each category's and
+/// topic's settings, a double click away, and topics' feeds. Laid out as the message board's page
+/// is: its card, then a heading, then what's in it.
 struct HostNewsPage: View {
   let host: ServerHost
 
@@ -21,9 +21,9 @@ struct HostNewsPage: View {
   @State private var makingAt: Int?
   /// What's being asked about deleting.
   @State private var deleting: [HostNewsRow] = []
-  /// The article being read, and the topic whose feed is being set up.
+  /// The article being read, and the category or topic whose settings are open.
   @State private var reading: HostNewsRow?
-  @State private var feedTopic: HotlineServerNewsItem?
+  @State private var settingsFor: HotlineServerNewsItem?
   /// What couldn't be done, and why, to say so.
   @State private var problem: (title: String, reason: String)?
 
@@ -89,8 +89,20 @@ struct HostNewsPage: View {
         }
       }
     }
-    .sheet(item: self.$feedTopic) { topic in
-      HostNewsFeedSheet(host: self.host, topic: topic)
+    .sheet(item: self.$settingsFor, onDismiss: {
+      Task {
+        await self.browser.reload(self.host)
+      }
+    }) { item in
+      if item.kind == .bundle {
+        HostNewsCategorySheet(host: self.host, category: item) {
+          self.delete(item)
+        }
+      } else {
+        HostNewsTopicSheet(host: self.host, topic: item) {
+          self.delete(item)
+        }
+      }
     }
   }
 
@@ -140,7 +152,7 @@ struct HostNewsPage: View {
   private var list: some View {
     List(selection: self.$selection) {
       ForEach(self.browser.rows) { row in
-        HostNewsRowView(row: row, isRenaming: self.renaming == row.id, name: self.$name) {
+        HostNewsRowView(row: row, feedProblem: row.item.flatMap { self.browser.feedProblems[$0.id] }, isRenaming: self.renaming == row.id, name: self.$name) {
           self.toggle(row)
         } finishRenaming: {
           self.finishRenaming(row)
@@ -173,9 +185,16 @@ struct HostNewsPage: View {
     .onDeleteCommand {
       self.askToDelete(self.selection)
     }
-    // Return renames what's selected, as in the Finder, when it's one category or topic.
+    // Return renames what's selected, as in the Finder, when it's one category or topic, and the
+    // arrows open and close it.
     .onKeyPress(.return) {
       self.startRenaming() ? .handled : .ignored
+    }
+    .onKeyPress(.rightArrow) {
+      self.openSelected(true) ? .handled : .ignored
+    }
+    .onKeyPress(.leftArrow) {
+      self.openSelected(false) ? .handled : .ignored
     }
     .dropDestination(for: String.self) { ids, _ in
       let items = self.dragged(ids)
@@ -207,6 +226,10 @@ struct HostNewsPage: View {
     } else {
       if rows.count == 1, let row = rows.first {
         if let item = row.item {
+          Button(item.kind == .bundle ? "Category Settings…" : "Topic Settings…") {
+            self.settingsFor = item
+          }
+          Divider()
           if item.kind == .bundle {
             Button("New Category") {
               self.startMaking(.bundle, in: item.id)
@@ -235,15 +258,10 @@ struct HostNewsPage: View {
           .disabled((self.browser.items[parent] ?? []).count < 2)
         }
       }
-      if rows.count == 1, let topic = items.first, topic.kind == .category {
+      if rows.count == 1, let topic = items.first, topic.hasFeed {
         Divider()
-        Button("Feed…") {
-          self.feedTopic = topic
-        }
-        if topic.hasFeed {
-          Button("Check Feed Now") {
-            self.checkFeed(topic)
-          }
+        Button("Check Feeds Now") {
+          self.checkFeeds(topic)
         }
       }
       Divider()
@@ -278,16 +296,25 @@ struct HostNewsPage: View {
 
   // MARK: - Doing
 
-  /// A double click: a category or topic opens or closes, and an article's read.
+  /// A double click: a category's or topic's settings open, and an article's read.
   private func open(_ ids: Set<String>) {
     guard ids.count == 1, let id = ids.first, let row = self.browser.row(id) else {
       return
     }
-    if row.item != nil {
-      self.toggle(row)
+    if let item = row.item {
+      self.settingsFor = item
     } else {
       self.reading = row
     }
+  }
+
+  /// → and ←: opening or closing what's selected, when it's one row that opens, and isn't already.
+  private func openSelected(_ opening: Bool) -> Bool {
+    guard self.renaming == nil, self.selection.count == 1, let id = self.selection.first, let row = self.browser.row(id), row.opens, row.isOpen != opening else {
+      return false
+    }
+    self.toggle(row)
+    return true
   }
 
   private func toggle(_ row: HostNewsRow) {
@@ -421,12 +448,12 @@ struct HostNewsPage: View {
     }
   }
 
-  private func checkFeed(_ topic: HotlineServerNewsItem) {
+  private func checkFeeds(_ topic: HotlineServerNewsItem) {
     Task {
       do {
-        try await self.host.checkNewsFeed(topic.id)
+        try await self.host.checkNewsFeeds(in: topic.id)
       } catch {
-        self.problem = ("The feed for “\(topic.name)” couldn't be checked", error.localizedDescription)
+        self.problem = ("A feed in “\(topic.name)” couldn't be checked", error.localizedDescription)
       }
       await self.browser.reload(self.host)
     }
@@ -461,6 +488,19 @@ struct HostNewsPage: View {
       return item.kind == .bundle ? "Everything in it is deleted too. This can't be undone." : "Its articles are deleted too. This can't be undone."
     }
     return "Its replies are deleted too. This can't be undone."
+  }
+
+  /// A category or topic, deleted from its settings, with everything in it.
+  private func delete(_ item: HotlineServerNewsItem) {
+    Task {
+      do {
+        try await self.host.deleteNewsItems([item])
+      } catch {
+        self.problem = ("“\(item.name)” couldn't be deleted", error.localizedDescription)
+      }
+      self.selection.remove(HostNewsRow.itemID(item.id))
+      await self.browser.reload(self.host)
+    }
   }
 
   private func delete(_ rows: [HostNewsRow]) {
@@ -555,6 +595,9 @@ final class HostNewsBrowser {
   private(set) var expanded: Set<String> = []
   /// Every category, by the names on the way to it, for moving things into.
   private(set) var categories: [HostNewsPlace] = []
+  /// For each topic shown with a feed that couldn't be checked, or waits for you to check it, the
+  /// first such feed, and why, as its row's help says it.
+  private(set) var feedProblems: [Int64: String] = [:]
   private(set) var isLoaded = false
   private(set) var rows: [HostNewsRow] = []
 
@@ -577,8 +620,16 @@ final class HostNewsBrowser {
         articles[item.id] = await host.newsArticles(in: item.id)
       }
     }
+    var feedProblems: [Int64: String] = [:]
+    for topic in items.values.joined() where topic.hasFeedProblem {
+      if let feed = await host.newsFeeds(for: topic.id).first(where: { $0.isPaused || $0.problem != nil }) {
+        let name = feed.title ?? feed.url.host() ?? feed.url.absoluteString
+        feedProblems[topic.id] = feed.isPaused ? "\(name) is paused until you check it, since it came from a backup." : "\(name): \(feed.problem ?? "")"
+      }
+    }
     self.items = items
     self.articles = articles
+    self.feedProblems = feedProblems
     self.categories = await host.newsCategories().map { HostNewsPlace(id: $0.id, path: $0.path) }
     self.isLoaded = true
     self.refreshRows()
@@ -758,6 +809,8 @@ final class HostNewsBrowser {
 /// field.
 private struct HostNewsRowView: View {
   let row: HostNewsRow
+  /// Why a feed of a topic needs looking at, when one does.
+  let feedProblem: String?
   let isRenaming: Bool
   @Binding var name: String
   let toggle: () -> Void
@@ -805,15 +858,11 @@ private struct HostNewsRowView: View {
             .lineLimit(1)
             .truncationMode(.tail)
         }
-        if item.hasFeed {
-          Image(systemName: "dot.radiowaves.up.forward")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.leading, 6)
-            .help("Its articles come from a feed")
-            .accessibilityLabel("From a feed")
-        }
         Spacer(minLength: 8)
+        if item.hasFeed {
+          HostNewsFeedsLabel(feeds: item.feeds, problem: item.hasFeedProblem ? self.feedProblem ?? "A feed needs looking at." : nil)
+            .padding(.trailing, 10)
+        }
         if item.count > 0 {
           Text(item.count, format: .number)
             .foregroundStyle(.secondary)
@@ -885,6 +934,30 @@ private struct HostNewsRowView: View {
   private func lineIndent(for place: HostNewsDropPlace) -> CGFloat {
     let goesInside = place == .after && self.row.item?.kind == .bundle && self.row.opens && self.row.isOpen
     return CGFloat(self.row.depth + (goesInside ? 1 : 0)) * Self.indent + Self.indent
+  }
+}
+
+/// How many feeds a topic's articles come from, as its row says it, "2 feeds", by the symbol for
+/// them, or in orange, by a warning, when one couldn't be checked, or waits for you to check it,
+/// with why in its help.
+private struct HostNewsFeedsLabel: View {
+  let feeds: Int
+  let problem: String?
+
+  var body: some View {
+    let count = self.feeds == 1 ? "1 feed" : "\(self.feeds.formatted()) feeds"
+    HStack(spacing: 4) {
+      Image(systemName: self.problem == nil ? "dot.radiowaves.up.forward" : "exclamationmark.triangle.fill")
+        .font(.caption)
+        .accessibilityHidden(true)
+      Text(count)
+    }
+    .foregroundStyle(self.problem == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+    .lineLimit(1)
+    .fixedSize()
+    .help(self.problem ?? (self.feeds == 1 ? "Its articles come from a feed" : "Its articles come from \(self.feeds.formatted()) feeds"))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(self.problem.map { "\(count). \($0)" } ?? count)
   }
 }
 

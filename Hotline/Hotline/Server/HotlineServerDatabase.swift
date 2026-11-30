@@ -34,7 +34,7 @@ public actor HotlineServerDatabase {
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 8
+  static let currentVersion: Int32 = 9
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -616,6 +616,30 @@ public actor HotlineServerDatabase {
         SELECT id, ROW_NUMBER() OVER (PARTITION BY parent ORDER BY name COLLATE NOCASE, id) - 1 AS place FROM news_items
       ) AS ranked WHERE ranked.id = news_items.id
     );
+    """,
+    // Feeds of their own, a topic having as many as it's given, each known by its own number, and
+    // no address twice in one topic, with everything each topic's feed had kept.
+    """
+    CREATE TABLE news_feeds_each (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      topic INTEGER NOT NULL REFERENCES news_items(id) ON DELETE CASCADE,
+      url TEXT NOT NULL,
+      title TEXT,
+      etag TEXT,
+      last_modified TEXT,
+      checked REAL,
+      problem TEXT,
+      paused INTEGER NOT NULL DEFAULT 0,
+      due REAL,
+      opened_due REAL,
+      failures INTEGER NOT NULL DEFAULT 0,
+      feed_wait REAL,
+      UNIQUE (topic, url)
+    );
+    INSERT INTO news_feeds_each (topic, url, title, etag, last_modified, checked, problem, paused, due, opened_due, failures, feed_wait)
+      SELECT topic, url, title, etag, last_modified, checked, problem, paused, due, opened_due, failures, feed_wait FROM news_feeds ORDER BY topic;
+    DROP TABLE news_feeds;
+    ALTER TABLE news_feeds_each RENAME TO news_feeds;
     """,
   ]
 }

@@ -2,8 +2,11 @@
 import CryptoKit
 import Foundation
 
-/// A topic in the news whose articles come from an RSS or Atom feed, as the host's shown it.
-public struct HotlineServerNewsFeed: Sendable, Equatable {
+/// A feed a topic in the news takes articles from, RSS or Atom, as the host's shown it. A topic
+/// can have several.
+public struct HotlineServerNewsFeed: Sendable, Equatable, Identifiable {
+  /// Its own number, which stays the same however it's checked.
+  public let id: Int64
   /// The topic, which the protocol calls a category.
   public let topic: Int64
   /// Where it's fetched from.
@@ -56,6 +59,11 @@ public enum HotlineServerFeedFailure: LocalizedError, Equatable {
   case tooBig
   /// What's there isn't RSS or Atom.
   case notAFeed
+  /// The topic has that feed already.
+  case alreadyAdded
+  /// The topic, or the server, has as many feeds as it takes.
+  case topicFeedsFull
+  case serverFeedsFull
 
   public var errorDescription: String? {
     switch self {
@@ -71,6 +79,12 @@ public enum HotlineServerFeedFailure: LocalizedError, Equatable {
       "The feed is larger than 2 MB."
     case .notAFeed:
       "That address isn't an RSS or Atom feed."
+    case .alreadyAdded:
+      "This topic has that feed already."
+    case .topicFeedsFull:
+      "A topic can have up to \(HotlineServer.newsFeedsPerTopic) feeds."
+    case .serverFeedsFull:
+      "Your server can have up to \(HotlineServer.newsFeedsLimit) feeds."
     }
   }
 }

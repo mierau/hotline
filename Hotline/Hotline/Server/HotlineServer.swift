@@ -97,8 +97,8 @@ public actor HotlineServer {
   private var statisticsWrittenAt = ContinuousClock.now
   /// How feeds are fetched, which is over the internet, unless the app or a test says otherwise.
   var feedFetch: HotlineServerFeedFetch = HotlineServerFeeds.fetch
-  /// What checks every feed while the server runs, each feed's check going now, by topic, how many
-  /// are going, and those waiting their turn.
+  /// What checks every feed while the server runs, each feed's check going now, by the feed, how
+  /// many are going, and those waiting their turn.
   var feedChecking: Task<Void, Never>?
   var checkingFeeds: [Int64: Task<Result<Int, any Error>, Never>] = [:]
   var feedChecksGoing = 0

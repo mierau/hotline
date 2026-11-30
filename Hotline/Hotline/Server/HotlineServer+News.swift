@@ -14,6 +14,9 @@ extension HotlineServer {
   static let newsItemsLimit = 2_000
   /// The most articles a category holds, and the most one says, in bytes.
   static let newsArticlesPerCategory = 5_000
+  /// The most feeds a category takes articles from, and the most a server checks, in all.
+  static let newsFeedsPerTopic = 10
+  static let newsFeedsLimit = 100
   static let newsArticleLimit = HotlineTransactionField.maximumDataSize
   /// What anyone who asks for anything in the news but its top is told while it's off.
   static let newsIsOff = "This server's news is off."
@@ -473,56 +476,118 @@ extension HotlineServer {
     self.feedFetch = fetch
   }
 
-  /// A topic's feed, when it has one.
-  public func newsFeed(for topic: Int64) async throws -> HotlineServerNewsFeed? {
-    try await self.database.newsFeed(for: topic)
+  /// A topic's feeds, in the order they were given it.
+  public func newsFeeds(for topic: Int64) async throws -> [HotlineServerNewsFeed] {
+    try await self.database.newsFeeds(in: topic)
   }
 
-  /// Gives a topic a feed, by its address as typed, or another, or takes its feed away for nil or
-  /// nothing, keeping what came from it, and what was seen of it. A check of the one before is
-  /// stopped. Throws why an address can't be a feed's, and `NewsEditFailure.gone` for a topic
-  /// that's gone.
-  public func setNewsFeed(_ address: String?, for topic: HotlineServerNewsItem) async throws {
+  /// Gives a topic a feed, by its address as typed, beside any it has, once it's been read, so
+  /// only one that works is added, putting in what's there, and gives it back as it is then.
+  /// Throws why the address can't be a feed's, or what's there couldn't be read as one, why the
+  /// topic can't take it, and `NewsEditFailure.gone` for a topic that's gone.
+  @discardableResult
+  public func addNewsFeed(_ address: String, to topic: HotlineServerNewsItem) async throws -> HotlineServerNewsFeed {
     guard topic.kind == .category else {
       throw HotlineServerFeedFailure.notATopic
     }
-    let typed = address?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    guard typed.isEmpty || HotlineServerFeeds.feedAddress(typed) != nil else {
+    guard let typed = HotlineServerFeeds.feedAddress(address.trimmingCharacters(in: .whitespacesAndNewlines)) else {
       throw HotlineServerFeedFailure.unusableAddress
     }
-    let current = try await self.database.newsFeed(for: topic.id)
-    if current?.url.absoluteString != typed {
-      self.checkingFeeds.removeValue(forKey: topic.id)?.cancel()
+    // Not fetched at all when the topic has it already, or has as many as it takes.
+    let current = try await self.database.newsFeeds(in: topic.id)
+    if let same = current.first(where: { $0.url.absoluteString == typed.absoluteString }) {
+      guard same.isPaused else {
+        throw HotlineServerFeedFailure.alreadyAdded
+      }
+    } else if current.count >= Self.newsFeedsPerTopic {
+      throw HotlineServerFeedFailure.topicFeedsFull
     }
-    guard let url = HotlineServerFeeds.feedAddress(typed) else {
-      try await self.database.removeNewsFeed(for: topic.id)
-      return
-    }
+    let found = try await self.findFeed(at: typed)
+    let feed: HotlineServerNewsFeed
     do {
-      try await self.database.setNewsFeed(url, for: topic.id)
+      feed = try await self.database.addNewsFeed(found.url, to: topic.id)
     } catch HotlineServerDatabase.Failure.noSuchNewsItem {
       throw NewsEditFailure.gone
     }
+    // Put in from what was read, as it's just been fetched.
+    _ = try? await self.checkFeed(feed.id, waiting: true, read: found.response)
+    return try await self.database.newsFeed(id: feed.id) ?? feed
   }
 
-  /// Checks a topic's feed now, as the host asks, putting in what's new, as threads, and says how
-  /// many came in. A feed that came from a backup starts being checked by itself from now on, as
-  /// the host's seen where it's from. Why it couldn't be checked is kept, for the host to see,
-  /// and thrown.
+  /// Where a feed is, from an address that's been typed, and what it gave back: the address
+  /// itself, when it's a feed. Throws why it isn't one, or couldn't be read.
+  private func findFeed(at url: URL) async throws -> (url: URL, response: HotlineServerFeedResponse) {
+    let response = try await self.fetchFeed(url)
+    let body = response.body
+    try await HotlineServerWork.run {
+      _ = try HotlineServerFeeds.read(body)
+    }
+    return (url, response)
+  }
+
+  /// What's at a feed's address, fetched afresh, or why it couldn't be.
+  private func fetchFeed(_ url: URL) async throws -> HotlineServerFeedResponse {
+    let response: HotlineServerFeedResponse
+    do {
+      response = try await self.feedFetch(HotlineServerFeeds.request(for: url, etag: nil, lastModified: nil))
+    } catch {
+      throw HotlineServerFeeds.reason(for: error)
+    }
+    guard (200..<300).contains(response.status) else {
+      throw HotlineServerFeedFailure.status(response.status)
+    }
+    guard response.body.count <= HotlineServerFeeds.sizeLimit else {
+      throw HotlineServerFeedFailure.tooBig
+    }
+    return response
+  }
+
+  /// Takes a feed away from its topic, keeping what came from it, and what was seen of it, so it
+  /// doesn't come in again if it's given back. A check of it is stopped.
+  public func removeNewsFeed(_ feed: HotlineServerNewsFeed) async throws {
+    self.checkingFeeds.removeValue(forKey: feed.id)?.cancel()
+    try await self.database.removeNewsFeed(feed.id)
+  }
+
+  /// Checks a feed now, as the host asks, putting in what's new, as threads, and says how many
+  /// came in. One that came from a backup starts being checked by itself from now on, as the
+  /// host's seen where it's from. Why it couldn't be checked is kept, for the host to see, and
+  /// thrown.
   @discardableResult
-  public func checkNewsFeed(_ topic: Int64) async throws -> Int {
-    try await self.database.resumeNewsFeed(for: topic)
-    return try await self.checkFeed(topic, waiting: true)
+  public func checkNewsFeed(_ feed: HotlineServerNewsFeed) async throws -> Int {
+    try await self.database.resumeNewsFeed(feed.id)
+    return try await self.checkFeed(feed.id, waiting: true)
+  }
+
+  /// Checks every feed of a topic now, as the host asks, one after another, and says how many
+  /// articles came in. Once they've all been tried, why the first that couldn't be checked
+  /// couldn't is thrown, as it's kept for each.
+  @discardableResult
+  public func checkNewsFeeds(in topic: Int64) async throws -> Int {
+    var added = 0
+    var failure: (any Error)?
+    for feed in try await self.database.newsFeeds(in: topic) {
+      do {
+        added += try await self.checkNewsFeed(feed)
+      } catch {
+        failure = failure ?? error
+      }
+    }
+    if let failure {
+      throw failure
+    }
+    return added
   }
 
   /// How many feeds are checked at once, at most, whoever asks.
   static let feedChecksAtOnce = 2
 
-  /// Checks a topic's feed: one check of a feed at a time, as asked for again meanwhile, that one's
-  /// waited for, and no more than `feedChecksAtOnce` feeds at once, waiting a turn, or for nil
-  /// `waiting`, not checked at all when there isn't one free.
-  private func checkFeed(_ topic: Int64, waiting: Bool) async throws -> Int {
-    if let checking = self.checkingFeeds[topic] {
+  /// Checks a feed: one check of a feed at a time, as asked for again meanwhile, that one's waited
+  /// for, and no more than `feedChecksAtOnce` feeds at once, waiting a turn, or for nil `waiting`,
+  /// not checked at all when there isn't one free. With what it gave back just now, `read`, it
+  /// isn't fetched again.
+  private func checkFeed(_ feed: Int64, waiting: Bool, read: HotlineServerFeedResponse? = nil) async throws -> Int {
+    if let checking = self.checkingFeeds[feed] {
       return try await checking.value.get()
     }
     guard waiting || self.feedChecksGoing < Self.feedChecksAtOnce else {
@@ -532,17 +597,17 @@ extension HotlineServer {
       guard let self else {
         return .failure(CancellationError())
       }
-      return await self.checkFeedInTurn(topic)
+      return await self.checkFeedInTurn(feed, read: read)
     }
-    self.checkingFeeds[topic] = checking
+    self.checkingFeeds[feed] = checking
     let result = await checking.value
-    if self.checkingFeeds[topic] == checking {
-      self.checkingFeeds[topic] = nil
+    if self.checkingFeeds[feed] == checking {
+      self.checkingFeeds[feed] = nil
     }
     return try result.get()
   }
 
-  private func checkFeedInTurn(_ topic: Int64) async -> Result<Int, any Error> {
+  private func checkFeedInTurn(_ feed: Int64, read: HotlineServerFeedResponse?) async -> Result<Int, any Error> {
     while self.feedChecksGoing >= Self.feedChecksAtOnce {
       await withCheckedContinuation { self.feedChecksWaiting.append($0) }
       if Task.isCancelled {
@@ -557,36 +622,42 @@ extension HotlineServer {
       }
     }
     do {
-      return .success(try await self.checkFeedNow(topic))
+      return .success(try await self.checkFeedNow(feed, read: read))
     } catch {
       return .failure(error)
     }
   }
 
-  /// Fetches a feed, with what it said last time, and puts in what's new of it: what isn't known
-  /// already, made into articles, away from the server's queue, as a big feed takes a moment. It's
-  /// noted as checked when it's done, with why it couldn't be, unless it was stopped, and when it's
-  /// due again: later for each failure in a row, and as late as the feed, or its server, asks.
-  private func checkFeedNow(_ topic: Int64) async throws -> Int {
-    guard let feed = try await self.database.newsFeedToCheck(topic) else {
+  /// Fetches a feed, with what it said last time, unless it's just been fetched, `read`, and puts
+  /// in what's new of it in its topic: what isn't known already, made into articles, away from
+  /// the server's queue, as a big feed takes a moment. It's noted as checked when it's done, with
+  /// why it couldn't be, unless it was stopped, and when it's due again: later for each failure in
+  /// a row, and as late as the feed, or its server, asks.
+  private func checkFeedNow(_ id: Int64, read fetched: HotlineServerFeedResponse? = nil) async throws -> Int {
+    guard let feed = try await self.database.newsFeedToCheck(id) else {
       throw NewsEditFailure.gone
     }
+    let topic = feed.topic
     let url = feed.url
     let now = Date.now
     // How long its server asks to be left, when it turned the check away.
     var retryAfter: TimeInterval?
     do {
       let response: HotlineServerFeedResponse
-      do {
-        response = try await self.feedFetch(HotlineServerFeeds.request(for: url, etag: feed.etag, lastModified: feed.lastModified))
-      } catch {
-        throw Task.isCancelled ? CancellationError() : HotlineServerFeeds.reason(for: error)
+      if let fetched {
+        response = fetched
+      } else {
+        do {
+          response = try await self.feedFetch(HotlineServerFeeds.request(for: url, etag: feed.etag, lastModified: feed.lastModified))
+        } catch {
+          throw Task.isCancelled ? CancellationError() : HotlineServerFeeds.reason(for: error)
+        }
       }
       try Task.checkCancellation()
       // Unchanged since last time.
       if response.status == 304 {
         let checked = Date.now
-        try await self.database.noteNewsFeedChecked(topic, url: url, at: checked, problem: nil, timing: Self.feedTiming(at: checked, feedWait: feed.wait, response: response))
+        try await self.database.noteNewsFeedChecked(id, url: url, at: checked, problem: nil, timing: Self.feedTiming(at: checked, feedWait: feed.wait, response: response))
         return 0
       }
       guard (200..<300).contains(response.status) else {
@@ -625,7 +696,7 @@ extension HotlineServer {
       try Task.checkCancellation()
       let checked = Date.now
       let timing = Self.feedTiming(at: checked, feedWait: read.feed.wait, response: response)
-      let imported = try await self.database.importNewsFeed(topic, url: url, articles: made.articles, title: made.title, etag: response.etag, lastModified: response.lastModified, at: checked, timing: timing)
+      let imported = try await self.database.importNewsFeed(id, into: topic, url: url, articles: made.articles, title: made.title, etag: response.etag, lastModified: response.lastModified, at: checked, timing: timing)
       if imported.added > 0, let path = try await self.database.newsPath(of: topic) {
         self.activity.note(HotlineServerActivity(kind: .newsFeedImported, detail: HotlineServerActivity.detail(path.joined(separator: "/"), url.host() ?? url.absoluteString), count: imported.added))
       }
@@ -637,7 +708,7 @@ extension HotlineServer {
       let failures = min(feed.failures, 1_000) + 1
       let waits = HotlineServerFeeds.waits(failures: failures, asked: retryAfter)
       let timing = HotlineServerDatabase.FeedTiming(due: checked + waits.alone, openedDue: checked + waits.opened, failures: failures, feedWait: feed.wait)
-      try? await self.database.noteNewsFeedChecked(topic, url: url, at: checked, problem: error.localizedDescription, timing: timing)
+      try? await self.database.noteNewsFeedChecked(id, url: url, at: checked, problem: error.localizedDescription, timing: timing)
       throw error
     }
   }
@@ -682,33 +753,35 @@ extension HotlineServer {
   /// how long until the next one is: at least a minute, and no more than `lookInterval`, for one
   /// that's given a feed meanwhile.
   private func checkFeedsDue() async -> TimeInterval {
-    for topic in (try? await self.database.newsFeedsDue(at: .now)) ?? [] {
+    for feed in (try? await self.database.newsFeedsDue(at: .now)) ?? [] {
       guard !Task.isCancelled, self.configuration.hasNews, self.status.isRunning else {
         break
       }
-      _ = try? await self.checkFeed(topic, waiting: true)
+      _ = try? await self.checkFeed(feed, waiting: true)
     }
     let next = (try? await self.database.nextNewsFeedDue()) ?? nil
     return min(HotlineServerFeeds.lookInterval, max(60, (next ?? .distantFuture).timeIntervalSinceNow))
   }
 
-  /// Checks a topic's feed in the background, as someone opens the topic, when it's due to be as
-  /// the topic's opened, and it isn't waiting for the host, so they see what's new of it next time.
-  /// Not when as many feeds as are checked at once already are, as it'll be checked again soon.
+  /// Checks a topic's feeds in the background, as someone opens the topic, those due to be as the
+  /// topic's opened, that aren't waiting for the host, so they see what's new of them next time.
+  /// Not when as many feeds as are checked at once already are, as they'll be checked again soon.
   private func checkFeedIfStale(_ topic: HotlineServerNewsItem) {
-    guard topic.hasFeed, self.configuration.hasNews, self.checkingFeeds[topic.id] == nil, self.feedChecksGoing < Self.feedChecksAtOnce else {
+    guard topic.hasFeed, self.configuration.hasNews, self.feedChecksGoing < Self.feedChecksAtOnce else {
       return
     }
     HotlineServerWork.task { [weak self] in
-      await self?.checkFeedInBackground(topic.id)
+      await self?.checkFeedsInBackground(of: topic.id)
     }
   }
 
-  private func checkFeedInBackground(_ topic: Int64) async {
-    guard self.status.isRunning, self.configuration.hasNews, (try? await self.database.newsFeedIsDueAsOpened(topic, at: .now)) == true else {
+  private func checkFeedsInBackground(of topic: Int64) async {
+    guard self.status.isRunning, self.configuration.hasNews else {
       return
     }
-    _ = try? await self.checkFeed(topic, waiting: false)
+    for feed in (try? await self.database.newsFeedsDueAsOpened(in: topic, at: .now)) ?? [] where self.checkingFeeds[feed] == nil {
+      _ = try? await self.checkFeed(feed, waiting: false)
+    }
   }
 
   /// Why something in the news couldn't be made, renamed, moved or deleted from the app.

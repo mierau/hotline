@@ -204,26 +204,42 @@ extension ServerHost {
     }
   }
 
-  /// A topic's feed, when it has one.
-  func newsFeed(for topic: Int64) async -> HotlineServerNewsFeed? {
+  /// A topic's feeds, in the order they were given it.
+  func newsFeeds(for topic: Int64) async -> [HotlineServerNewsFeed] {
     guard let server = try? await self.prepare() else {
-      return nil
+      return []
     }
-    return try? await server.newsFeed(for: topic)
+    return (try? await server.newsFeeds(for: topic)) ?? []
   }
 
-  /// Gives a topic a feed, by its address, as typed, or takes it away, for nil or nothing.
-  func setNewsFeed(_ address: String?, for topic: HotlineServerNewsItem) async throws {
-    try await self.changingNews { server in
-      try await server.setNewsFeed(address, for: topic)
-    }
-  }
-
-  /// Checks a topic's feed now, putting in what's new, and says how many came in.
+  /// Gives a topic a feed, by the address typed, once it's been read, putting in what's there.
   @discardableResult
-  func checkNewsFeed(_ topic: Int64) async throws -> Int {
+  func addNewsFeed(_ address: String, to topic: HotlineServerNewsItem) async throws -> HotlineServerNewsFeed {
     return try await self.changingNews { server in
-      try await server.checkNewsFeed(topic)
+      try await server.addNewsFeed(address, to: topic)
+    }
+  }
+
+  /// Takes a feed away from its topic, keeping what came from it.
+  func removeNewsFeed(_ feed: HotlineServerNewsFeed) async throws {
+    try await self.changingNews { server in
+      try await server.removeNewsFeed(feed)
+    }
+  }
+
+  /// Checks a feed now, putting in what's new, and says how many came in.
+  @discardableResult
+  func checkNewsFeed(_ feed: HotlineServerNewsFeed) async throws -> Int {
+    return try await self.changingNews { server in
+      try await server.checkNewsFeed(feed)
+    }
+  }
+
+  /// Checks every feed of a topic now, putting in what's new, and says how many came in.
+  @discardableResult
+  func checkNewsFeeds(in topic: Int64) async throws -> Int {
+    return try await self.changingNews { server in
+      try await server.checkNewsFeeds(in: topic)
     }
   }
 

@@ -188,17 +188,17 @@ struct ServerFeedsTests {
     }
     await server.setFeedFetch { try await feeds.fetch($0) }
     let releases = try await server.makeNewsItem(.category, named: "Releases", in: 0)
-    try await server.setNewsFeed(" https://example.com/feed.xml ", for: releases)
-    #expect(try await local.database.newsItems(in: 0).first { $0.name == "Releases" }?.hasFeed == true)
 
-    // Oldest first, as threads, from the feed, by its name.
-    #expect(try await server.checkNewsFeed(releases.id) == 3)
+    // Added once it's been read, fetched once, with what's there put in at once: oldest first, as
+    // threads, from the feed, by its name.
+    let feed = try await server.addNewsFeed(" https://example.com/feed.xml ", to: releases)
+    #expect(await feeds.requests.count == 1)
+    #expect(try await local.database.newsItems(in: 0).first { $0.name == "Releases" }?.feeds == 1)
     let articles = try await local.database.newsArticles(in: releases.id)
     #expect(articles.map(\.titleText) == ["One", "Two", "Three"])
     #expect(articles.map(\.parent) == [0, 0, 0])
     #expect(articles.first?.poster == "Releases Feed")
     #expect(articles.first?.posted == Self.date("2026-11-01T10:00:00Z"))
-    let feed = try #require(try await server.newsFeed(for: releases.id))
     #expect(feed.url.absoluteString == "https://example.com/feed.xml")
     #expect(feed.title == "Releases Feed")
     #expect(feed.problem == nil)
@@ -208,14 +208,14 @@ struct ServerFeedsTests {
     await feeds.answer { request in
       request.value(forHTTPHeaderField: "If-None-Match") == "\"v1\"" ? HotlineServerFeedResponse(status: 304) : HotlineServerFeedResponse(status: 500)
     }
-    #expect(try await server.checkNewsFeed(releases.id) == 0)
+    #expect(try await server.checkNewsFeed(feed) == 0)
 
     // Only what's new comes in, and what's been deleted doesn't come back.
     try await server.deleteNewsArticles([(releases.id, 2)])
     await feeds.answer { _ in
       HotlineServerFeedResponse(status: 200, body: Self.rss([("r4", "Four", 4), ("r3", "Three", 3), ("r2", "Two", 2), ("r1", "One", 1)]), etag: "\"v2\"")
     }
-    #expect(try await server.checkNewsFeed(releases.id) == 1)
+    #expect(try await server.checkNewsFeed(feed) == 1)
     #expect(try await local.database.newsArticles(in: releases.id).map(\.titleText) == ["One", "Three", "Four"])
 
     // People reply, but don't start threads, nor reply to what isn't there, which would.
@@ -238,7 +238,7 @@ struct ServerFeedsTests {
     #expect(added.allSatisfy { $0.subtitle == "In “Releases”" })
 
     // Without its feed, it's a topic like any other, with what came from it kept.
-    try await server.setNewsFeed(nil, for: releases)
+    try await server.removeNewsFeed(feed)
     try await ada.client.postNewsArticle(title: "Mine", text: "Hello", path: ["Releases"])
     #expect(try await local.database.newsArticles(in: releases.id).count == 5)
   }
@@ -250,8 +250,8 @@ struct ServerFeedsTests {
     let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
     await server.setFeedFetch { try await feeds.fetch($0) }
     let topic = try await server.makeNewsItem(.category, named: "Releases", in: 0)
-    try await server.setNewsFeed("https://example.com/feed.xml", for: topic)
-    #expect(try await server.checkNewsFeed(topic.id) == 1)
+    let feed = try await server.addNewsFeed("https://example.com/feed.xml", to: topic)
+    #expect(try await local.database.newsArticles(in: topic.id).count == 1)
 
     let failures: [(answer: @Sendable (URLRequest) throws -> HotlineServerFeedResponse, failure: HotlineServerFeedFailure)] = [
       ({ _ in throw URLError(.timedOut) }, .unreachable("It didn't answer in time.")),
@@ -262,37 +262,104 @@ struct ServerFeedsTests {
     ]
     for (answer, failure) in failures {
       await feeds.answer(answer)
-      await #expect(throws: failure) { try await server.checkNewsFeed(topic.id) }
-      #expect(try await server.newsFeed(for: topic.id)?.problem == failure.errorDescription)
+      await #expect(throws: failure) { try await server.checkNewsFeed(feed) }
+      #expect(try await server.newsFeeds(for: topic.id).first?.problem == failure.errorDescription)
       #expect(try await local.database.newsArticles(in: topic.id).count == 1)
     }
-    // Once it works again, what went wrong is forgotten.
+    // Its topic says a feed needs looking at, until it works again, when what went wrong is
+    // forgotten.
+    #expect(try await local.database.newsItem(id: topic.id)?.hasFeedProblem == true)
     await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
-    #expect(try await server.checkNewsFeed(topic.id) == 0)
-    #expect(try await server.newsFeed(for: topic.id)?.problem == nil)
+    #expect(try await server.checkNewsFeed(feed) == 0)
+    #expect(try await server.newsFeeds(for: topic.id).first?.problem == nil)
+    #expect(try await local.database.newsItem(id: topic.id)?.hasFeedProblem == false)
   }
 
   @Test func onlyATopicTakesAFeedAtAWebAddressWithoutAPassword() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
     let server = local.server
+    let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
+    await server.setFeedFetch { try await feeds.fetch($0) }
     let games = try await server.makeNewsItem(.bundle, named: "Games", in: 0)
     let topic = try await server.makeNewsItem(.category, named: "Releases", in: 0)
     await #expect(throws: HotlineServerFeedFailure.notATopic) {
-      try await server.setNewsFeed("https://example.com/feed.xml", for: games)
+      try await server.addNewsFeed("https://example.com/feed.xml", to: games)
     }
     // Only https, as this Mac fetches nothing else unencrypted.
     for address in [
       "ftp://example.com/feed.xml", "https://ada:secret@example.com/feed.xml", "example.com/feed.xml", "http://example.com/feed.xml",
       "javascript:alert(1)", "https:///feed.xml", "https://example.com/" + String(repeating: "a", count: 2_100),
     ] {
-      await #expect(throws: HotlineServerFeedFailure.unusableAddress) { try await server.setNewsFeed(address, for: topic) }
+      await #expect(throws: HotlineServerFeedFailure.unusableAddress) { try await server.addNewsFeed(address, to: topic) }
     }
-    #expect(try await server.newsFeed(for: topic.id) == nil)
-    try await server.setNewsFeed("https://example.com/feed.xml", for: topic)
-    #expect(try await server.newsFeed(for: topic.id)?.url.absoluteString == "https://example.com/feed.xml")
-    try await server.setNewsFeed("   ", for: topic)
-    #expect(try await server.newsFeed(for: topic.id) == nil)
+    #expect(await feeds.requests.isEmpty)
+    #expect(try await server.newsFeeds(for: topic.id).isEmpty)
+    let feed = try await server.addNewsFeed("https://example.com/feed.xml", to: topic)
+    #expect(try await server.newsFeeds(for: topic.id).map(\.url.absoluteString) == ["https://example.com/feed.xml"])
+
+    // Not twice, and only one that's there, to be read as a feed.
+    await #expect(throws: HotlineServerFeedFailure.alreadyAdded) { try await server.addNewsFeed("https://example.com/feed.xml", to: topic) }
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 404) }
+    await #expect(throws: HotlineServerFeedFailure.status(404)) { try await server.addNewsFeed("https://example.com/gone.xml", to: topic) }
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Data("<html><body>Hi</body></html>".utf8)) }
+    await #expect(throws: HotlineServerFeedFailure.notAFeed) { try await server.addNewsFeed("https://pages.example.com/page.html", to: topic) }
+    #expect(try await server.newsFeeds(for: topic.id).count == 1)
+    try await server.removeNewsFeed(feed)
+    #expect(try await server.newsFeeds(for: topic.id).isEmpty)
+  }
+
+  @Test func aTopicTakesArticlesFromSeveralFeedsEachCheckedOnItsOwn() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    // Two feeds with an entry each known by the same name.
+    let feeds = FeedServer { request in
+      request.url?.lastPathComponent == "releases.xml"
+        ? HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "Release", 1)]))
+        : HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "Note", 2)]))
+    }
+    await server.setFeedFetch { try await feeds.fetch($0) }
+    let topic = try await server.makeNewsItem(.category, named: "Everything", in: 0)
+    let releases = try await server.addNewsFeed("https://example.com/releases.xml", to: topic)
+    let notes = try await server.addNewsFeed("https://example.com/notes.xml", to: topic)
+    #expect(try await server.newsFeeds(for: topic.id).map(\.id) == [releases.id, notes.id])
+    #expect(try await local.database.newsItem(id: topic.id)?.feeds == 2)
+    #expect(try await local.database.newsArticles(in: topic.id).map(\.titleText) == ["Release", "Note"])
+
+    // Each is checked on its own: one failing leaves the other, which brings in what's new.
+    await feeds.answer { request in
+      request.url?.lastPathComponent == "notes.xml"
+        ? HotlineServerFeedResponse(status: 500)
+        : HotlineServerFeedResponse(status: 200, body: Self.rss([("r2", "Release 2", 3), ("r1", "Release", 1)]))
+    }
+    await #expect(throws: HotlineServerFeedFailure.status(500)) { try await server.checkNewsFeeds(in: topic.id) }
+    #expect(try await server.newsFeeds(for: topic.id).map { $0.problem == nil } == [true, false])
+    #expect(try await local.database.newsArticles(in: topic.id).count == 3)
+    #expect(try await local.database.newsFeedTiming(for: releases.id)?.failures == 0)
+    #expect(try await local.database.newsFeedTiming(for: notes.id)?.failures == 1)
+
+    // Taken away, it leaves the other, and what came from it.
+    try await server.removeNewsFeed(notes)
+    #expect(try await server.newsFeeds(for: topic.id).map(\.id) == [releases.id])
+    #expect(try await local.database.newsArticles(in: topic.id).count == 3)
+
+    // No more than a topic takes, nor the server, without fetching them.
+    for number in 2...HotlineServer.newsFeedsPerTopic {
+      _ = try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/\(number).xml")), to: topic.id)
+    }
+    let asked = await feeds.requests.count
+    await #expect(throws: HotlineServerFeedFailure.topicFeedsFull) { try await server.addNewsFeed("https://example.com/more.xml", to: topic) }
+    #expect(await feeds.requests.count == asked)
+    for name in 1..<(HotlineServer.newsFeedsLimit / HotlineServer.newsFeedsPerTopic) {
+      let more = try await server.makeNewsItem(.category, named: "More \(name)", in: 0)
+      for number in 1...HotlineServer.newsFeedsPerTopic {
+        _ = try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/\(name)/\(number).xml")), to: more.id)
+      }
+    }
+    let last = try await server.makeNewsItem(.category, named: "Last", in: 0)
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("x", "X", 1)])) }
+    await #expect(throws: HotlineServerFeedFailure.serverFeedsFull) { try await server.addNewsFeed("https://example.com/last.xml", to: last) }
   }
 
   @Test func aStaleFeedIsCheckedAsItsTopicIsOpened() async throws {
@@ -301,25 +368,23 @@ struct ServerFeedsTests {
     let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
     await local.server.setFeedFetch { try await feeds.fetch($0) }
     let topic = try await local.server.makeNewsItem(.category, named: "Releases", in: 0)
-    try await local.server.setNewsFeed("https://example.com/feed.xml", for: topic)
+    let feed = try await local.server.addNewsFeed("https://example.com/feed.xml", to: topic)
     let ada = try await local.connect(name: "Ada")
     defer { Task { await ada.disconnect() } }
 
-    // Answered at once with what's there, which is nothing yet, and checked meanwhile.
-    #expect(try await ada.client.getNewsArticles(path: ["Releases"]).isEmpty)
-    let checked = await eventually { (try? await local.database.newsArticles(in: topic.id).count) == 1 ? true : nil }
-    #expect(checked == true)
-    #expect(try await ada.client.getNewsArticles(path: ["Releases"]).map(\.title) == ["One"])
-    // Checked just now, it isn't again.
+    // Checked just now, as it was added, it isn't as the topic's opened.
     let asked = await feeds.requests.count
-    _ = try await ada.client.getNewsArticles(path: ["Releases"])
+    #expect(try await ada.client.getNewsArticles(path: ["Releases"]).map(\.title) == ["One"])
     try await Task.sleep(for: .milliseconds(300))
     #expect(await feeds.requests.count == asked)
-    // Once it's due as it's opened, a quarter of an hour on, it is.
-    try await local.database.run("UPDATE news_feeds SET opened_due = ?2 WHERE topic = ?1", [.integer(topic.id), .double(Date.now.timeIntervalSince1970 - 1)])
-    _ = try await ada.client.getNewsArticles(path: ["Releases"])
-    let again = await eventually { await feeds.requests.count > asked ? true : nil }
-    #expect(again == true)
+    // Once it's due as it's opened, a quarter of an hour on, it's answered at once with what's
+    // there, and checked meanwhile, for what's new to be there next time.
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r2", "Two", 2), ("r1", "One", 1)])) }
+    try await local.database.run("UPDATE news_feeds SET opened_due = ?2 WHERE id = ?1", [.integer(feed.id), .double(Date.now.timeIntervalSince1970 - 1)])
+    #expect(try await ada.client.getNewsArticles(path: ["Releases"]).map(\.title) == ["One"])
+    let checked = await eventually { (try? await local.database.newsArticles(in: topic.id).count) == 2 ? true : nil }
+    #expect(checked == true)
+    #expect(await feeds.requests.count == asked + 1)
   }
 
   @Test func feedsGoWithACopyOfTheServer() async throws {
@@ -329,22 +394,24 @@ struct ServerFeedsTests {
     let database = try HotlineServerDatabase(url: url)
     let topic = try await database.makeNewsItem(.category, named: "Releases", in: 0)
     let address = try #require(URL(string: "https://example.com/feed.xml"))
-    try await database.setNewsFeed(address, for: topic.id)
+    let given = try await database.addNewsFeed(address, to: topic.id)
+    let other = try await database.addNewsFeed(try #require(URL(string: "https://example.com/other.xml")), to: topic.id)
     let taken = HotlineServerDatabase.FeedArticle(identity: Data(repeating: 7, count: 32), title: HotlineServerText.Said("One"), poster: "Feed", posted: .now, body: HotlineServerText.Said("Hello"))
-    #expect(try await database.importNewsFeed(topic.id, url: address, articles: [taken], title: "Releases Feed", etag: "\"v1\"", lastModified: nil, at: .now, timing: Self.anyTiming).added == 1)
+    #expect(try await database.importNewsFeed(given.id, into: topic.id, url: address, articles: [taken], title: "Releases Feed", etag: "\"v1\"", lastModified: nil, at: .now, timing: Self.anyTiming).added == 1)
     await database.close()
 
     let contents = try HotlineServerDatabase.readUntrusted(url)
     let copy = try HotlineServerDatabase(url: nil)
     try await copy.insert(contents)
     let copied = try #require(try await copy.newsItems(in: 0).first { $0.name == "Releases" })
-    #expect(copied.hasFeed)
-    let feed = try #require(try await copy.newsFeed(for: copied.id))
-    #expect(feed.url == address)
-    #expect(feed.title == "Releases Feed")
-    #expect(feed.isPaused)
+    #expect(copied.feeds == 2)
+    let copiedFeeds = try await copy.newsFeeds(in: copied.id)
+    #expect(copiedFeeds.map(\.url) == [address, other.url])
+    #expect(copiedFeeds.first?.title == "Releases Feed")
+    #expect(copiedFeeds.allSatisfy { $0.isPaused })
     // What was taken from it there isn't taken again here.
-    #expect(try await copy.importNewsFeed(copied.id, url: address, articles: [taken], title: nil, etag: nil, lastModified: nil, at: .now, timing: Self.anyTiming).added == 0)
+    let feed = try #require(copiedFeeds.first)
+    #expect(try await copy.importNewsFeed(feed.id, into: copied.id, url: address, articles: [taken], title: nil, etag: nil, lastModified: nil, at: .now, timing: Self.anyTiming).added == 0)
   }
 
   // MARK: - How Often Feeds Are Checked
@@ -400,47 +467,49 @@ struct ServerFeedsTests {
   @Test func checksFollowTheFeedAndBackOffWhileItFails() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
-    let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 503) }
+    let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
     await local.server.setFeedFetch { try await feeds.fetch($0) }
     let topic = try await local.server.makeNewsItem(.category, named: "Releases", in: 0)
-    try await local.server.setNewsFeed("https://example.com/feed.xml", for: topic)
+    let feed = try await local.server.addNewsFeed("https://example.com/feed.xml", to: topic)
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 503) }
     func timing() async throws -> HotlineServerDatabase.FeedTiming {
-      try #require(try await local.database.newsFeedTiming(for: topic.id))
+      try #require(try await local.database.newsFeedTiming(for: feed.id))
     }
     func isAbout(_ date: Date, _ wait: TimeInterval) -> Bool {
       abs(date.timeIntervalSinceNow - wait) < 60
     }
 
     // Failing, it's left half an hour, then an hour, or as long as its server asks.
-    _ = try? await local.server.checkNewsFeed(topic.id)
+    _ = try? await local.server.checkNewsFeed(feed)
     var now = try await timing()
     #expect(now.failures == 1 && isAbout(now.due, 1_800) && isAbout(now.openedDue, 1_800))
-    _ = try? await local.server.checkNewsFeed(topic.id)
+    _ = try? await local.server.checkNewsFeed(feed)
     now = try await timing()
     #expect(now.failures == 2 && isAbout(now.due, 3_600))
     await feeds.answer { _ in HotlineServerFeedResponse(status: 429, retryAfter: 10_800) }
-    _ = try? await local.server.checkNewsFeed(topic.id)
+    _ = try? await local.server.checkNewsFeed(feed)
     now = try await timing()
     #expect(now.failures == 3 && isAbout(now.due, 10_800))
 
     // Read, it's left as long as it asks, which is kept while it hasn't changed.
-    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)], ttl: 120), etag: "\"v1\"") }
-    #expect(try await local.server.checkNewsFeed(topic.id) == 1)
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r2", "Two", 2), ("r1", "One", 1)], ttl: 120), etag: "\"v1\"") }
+    #expect(try await local.server.checkNewsFeed(feed) == 1)
     now = try await timing()
     #expect(now.failures == 0 && now.feedWait == 7_200 && isAbout(now.due, 7_200) && isAbout(now.openedDue, 7_200))
     await feeds.answer { _ in HotlineServerFeedResponse(status: 304) }
-    #expect(try await local.server.checkNewsFeed(topic.id) == 0)
+    #expect(try await local.server.checkNewsFeed(feed) == 0)
     now = try await timing()
     #expect(now.feedWait == 7_200 && isAbout(now.due, 7_200))
     // Or as long as its server says it's fresh, when that's longer.
     await feeds.answer { _ in HotlineServerFeedResponse(status: 304, freshFor: 14_400) }
-    #expect(try await local.server.checkNewsFeed(topic.id) == 0)
+    #expect(try await local.server.checkNewsFeed(feed) == 0)
     #expect(isAbout(try await timing().due, 14_400))
 
-    // Another address starts over, due at once.
-    try await local.server.setNewsFeed("https://example.com/other.xml", for: topic)
-    #expect(try await local.database.newsFeedTiming(for: topic.id) == nil)
-    #expect(try await local.database.newsFeedsDue(at: .now) == [topic.id])
+    // Another feed has its own: one never checked is due at once.
+    let other = try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/other.xml")), to: topic.id)
+    #expect(try await local.database.newsFeedTiming(for: other.id) == nil)
+    #expect(try await local.database.newsFeedsDue(at: .now) == [other.id])
+    #expect(isAbout(try await timing().due, 14_400))
   }
 
   @Test func aFeedCheckedAMomentAgoIsntCheckedAgainAsTheServerRestarts() async throws {
@@ -450,9 +519,10 @@ struct ServerFeedsTests {
     await local.server.setFeedFetch { try await feeds.fetch($0) }
     let releases = try await local.server.makeNewsItem(.category, named: "Releases", in: 0)
     let notes = try await local.server.makeNewsItem(.category, named: "Notes", in: 0)
-    try await local.server.setNewsFeed("https://example.com/releases.xml", for: releases)
-    try await local.server.setNewsFeed("https://example.com/notes.xml", for: notes)
-    #expect(try await local.server.checkNewsFeed(releases.id) == 1)
+    // One checked as it's added, and one never checked, as one from a backup would be.
+    _ = try await local.server.addNewsFeed("https://example.com/releases.xml", to: releases)
+    _ = try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/notes.xml")), to: notes.id)
+    #expect(try await local.database.newsArticles(in: releases.id).count == 1)
 
     // Started again, the feed that's never been checked is, and the one checked a moment ago isn't.
     await local.server.stop()
@@ -542,10 +612,11 @@ struct ServerFeedsTests {
     let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
     await local.server.setFeedFetch { try await feeds.fetch($0) }
     let topic = try await local.server.makeNewsItem(.category, named: "Releases", in: 0)
-    try await local.server.setNewsFeed("https://example.com/feed.xml", for: topic)
-    // As a backup leaves it.
-    try await local.database.run("UPDATE news_feeds SET paused = 1 WHERE topic = ?1", [.integer(topic.id)])
-    #expect(try await local.server.newsFeed(for: topic.id)?.isPaused == true)
+    let feed = try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/feed.xml")), to: topic.id)
+    // As a backup leaves it, which its topic says needs looking at.
+    try await local.database.run("UPDATE news_feeds SET paused = 1 WHERE id = ?1", [.integer(feed.id)])
+    #expect(try await local.server.newsFeeds(for: topic.id).first?.isPaused == true)
+    #expect(try await local.database.newsItem(id: topic.id)?.hasFeedProblem == true)
 
     // Opening its topic doesn't check it.
     let ada = try await local.connect(name: "Ada")
@@ -554,8 +625,8 @@ struct ServerFeedsTests {
     try await Task.sleep(for: .milliseconds(300))
     #expect(await feeds.requests.isEmpty)
     // The host checking it starts it, from then on.
-    #expect(try await local.server.checkNewsFeed(topic.id) == 1)
-    #expect(try await local.server.newsFeed(for: topic.id)?.isPaused == false)
+    #expect(try await local.server.checkNewsFeed(feed) == 1)
+    #expect(try await local.server.newsFeeds(for: topic.id).first?.isPaused == false)
   }
 
   @Test func stoppingTheServerStopsItsChecks() async throws {
@@ -564,8 +635,8 @@ struct ServerFeedsTests {
     await feeds.wait(.seconds(30))
     await local.server.setFeedFetch { try await feeds.fetch($0) }
     let topic = try await local.server.makeNewsItem(.category, named: "Releases", in: 0)
-    try await local.server.setNewsFeed("https://example.com/feed.xml", for: topic)
-    let checking = Task { try await local.server.checkNewsFeed(topic.id) }
+    let feed = try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/feed.xml")), to: topic.id)
+    let checking = Task { try await local.server.checkNewsFeed(feed) }
     let asked = await eventually { await feeds.requests.isEmpty ? nil : true }
     #expect(asked == true)
     let start = ContinuousClock.now
@@ -581,22 +652,21 @@ struct ServerFeedsTests {
     let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)])) }
     await feeds.wait(.milliseconds(300))
     await local.server.setFeedFetch { try await feeds.fetch($0) }
-    var topics: [Int64] = []
+    var added: [HotlineServerNewsFeed] = []
     for name in ["A", "B", "C", "D"] {
       let topic = try await local.server.makeNewsItem(.category, named: name, in: 0)
-      try await local.server.setNewsFeed("https://example.com/\(name).xml", for: topic)
-      topics.append(topic.id)
+      added.append(try await local.database.addNewsFeed(try #require(URL(string: "https://example.com/\(name).xml")), to: topic.id))
     }
     let server = local.server
     try await withThrowingTaskGroup(of: Void.self) { group in
-      for topic in topics {
-        group.addTask { _ = try await server.checkNewsFeed(topic) }
+      for feed in added {
+        group.addTask { _ = try await server.checkNewsFeed(feed) }
       }
       try await group.waitForAll()
     }
     #expect(await feeds.mostAtOnce == 2)
-    for topic in topics {
-      #expect(try await local.database.newsArticles(in: topic).count == 1)
+    for feed in added {
+      #expect(try await local.database.newsArticles(in: feed.topic).count == 1)
     }
   }
 

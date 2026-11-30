@@ -128,6 +128,47 @@ struct ServerStorageTests {
     #expect(try await updated.newsItems(in: 0).map(\.name) == ["Announcements", "Games", "General", "About"])
   }
 
+  @Test func aTopicsFeedIsKeptWholeAsAnOlderServerIsUpdated() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    var general: Int64 = 0
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      general = try #require(try await database.newsItems(in: 0).first { $0.name == "General" }).id
+      await database.close()
+    }
+    // As a server from before topics had feeds of their own left it: one to a topic, a version
+    // back, with everything it kept of it.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
+    let older = """
+      DROP TABLE news_feeds;
+      CREATE TABLE news_feeds (topic INTEGER PRIMARY KEY REFERENCES news_items(id) ON DELETE CASCADE, url TEXT NOT NULL, title TEXT, etag TEXT, last_modified TEXT, checked REAL, problem TEXT, paused INTEGER NOT NULL DEFAULT 0, due REAL, opened_due REAL, failures INTEGER NOT NULL DEFAULT 0, feed_wait REAL);
+      INSERT INTO news_feeds VALUES (\(general), 'https://example.com/feed.xml', 'Releases', '"v1"', 'Sun, 29 Nov 2026 10:00:00 GMT', 1800000000, 'Timed out', 1, 1800001800, 1800000900, 2, 3600);
+      PRAGMA user_version = 8;
+      """
+    #expect(sqlite3_exec(db, older, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+
+    let updated = try HotlineServerDatabase(url: url)
+    let feeds = try await updated.newsFeeds(in: general)
+    #expect(feeds.count == 1)
+    let feed = try #require(feeds.first)
+    #expect(feed.url.absoluteString == "https://example.com/feed.xml")
+    #expect(feed.title == "Releases")
+    #expect(feed.checked == Date(timeIntervalSince1970: 1_800_000_000))
+    #expect(feed.problem == "Timed out")
+    #expect(feed.isPaused)
+    let checking = try #require(try await updated.newsFeedToCheck(feed.id))
+    #expect(checking.topic == general && checking.etag == "\"v1\"" && checking.lastModified == "Sun, 29 Nov 2026 10:00:00 GMT")
+    #expect(checking.failures == 2 && checking.wait == 3_600)
+    #expect(try await updated.newsFeedTiming(for: feed.id) == HotlineServerDatabase.FeedTiming(due: Date(timeIntervalSince1970: 1_800_001_800), openedDue: Date(timeIntervalSince1970: 1_800_000_900), failures: 2, feedWait: 3_600))
+    // And it takes another beside it now.
+    _ = try await updated.addNewsFeed(try #require(URL(string: "https://example.com/other.xml")), to: general)
+    #expect(try await updated.newsFeeds(in: general).count == 2)
+  }
+
   @Test func aBackupKeepsTheNewsInOrderOrByNameFromAnOlderServer() async throws {
     let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
