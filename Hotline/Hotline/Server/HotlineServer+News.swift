@@ -481,8 +481,9 @@ extension HotlineServer {
     try await self.database.newsFeeds(in: topic)
   }
 
-  /// Gives a topic a feed, by its address as typed, beside any it has, once it's been read, so
-  /// only one that works is added, putting in what's there, and gives it back as it is then.
+  /// Gives a topic a feed, by its address as typed, or a website's, whose page says where its feed
+  /// is, beside any it has, once it's been read, so only one that works is added, putting in
+  /// what's there, and gives it back as it is then.
   /// Throws why the address can't be a feed's, or what's there couldn't be read as one, why the
   /// topic can't take it, and `NewsEditFailure.gone` for a topic that's gone.
   @discardableResult
@@ -490,7 +491,7 @@ extension HotlineServer {
     guard topic.kind == .category else {
       throw HotlineServerFeedFailure.notATopic
     }
-    guard let typed = HotlineServerFeeds.feedAddress(address.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+    guard let typed = HotlineServerFeeds.typedAddress(address) else {
       throw HotlineServerFeedFailure.unusableAddress
     }
     // Not fetched at all when the topic has it already, or has as many as it takes.
@@ -515,14 +516,44 @@ extension HotlineServer {
   }
 
   /// Where a feed is, from an address that's been typed, and what it gave back: the address
-  /// itself, when it's a feed. Throws why it isn't one, or couldn't be read.
+  /// itself, when it's a feed, or for a web page, the first feed it names that can be read, or,
+  /// when it names none, the first of the usual places on its site that's one. A feed a page names
+  /// on another site is only fetched as a redirect would be: with https, on the internet, not this
+  /// Mac or its network. Throws why it isn't a feed, or couldn't be read, or none could be found.
   private func findFeed(at url: URL) async throws -> (url: URL, response: HotlineServerFeedResponse) {
     let response = try await self.fetchFeed(url)
     let body = response.body
-    try await HotlineServerWork.run {
-      _ = try HotlineServerFeeds.read(body)
+    let base = response.url ?? url
+    let contentType = response.contentType
+    let named = try await HotlineServerWork.run { () throws -> [URL]? in
+      if (try? HotlineServerFeeds.read(body)) != nil {
+        return nil
+      }
+      guard HotlineServerFeeds.isPage(body, contentType: contentType) else {
+        throw HotlineServerFeedFailure.notAFeed
+      }
+      return HotlineServerFeeds.feedLinks(inPage: body, at: base)
     }
-    return (url, response)
+    guard let named else {
+      return (url, response)
+    }
+    let followed = named.filter { $0.host() == base.host() || HotlineServerFeeds.allowsRedirect(to: $0) }
+    let tried = followed.isEmpty ? HotlineServerFeeds.usualFeedAddresses(at: base) : followed
+    var failure: (any Error)?
+    for candidate in tried.prefix(HotlineServerFeeds.feedCandidateLimit) {
+      do {
+        let found = try await self.fetchFeed(candidate)
+        let body = found.body
+        try await HotlineServerWork.run {
+          _ = try HotlineServerFeeds.read(body)
+        }
+        return (candidate, found)
+      } catch {
+        failure = failure ?? error
+      }
+    }
+    // Why the feed the page named couldn't be read, or that it named none to be found.
+    throw followed.isEmpty ? HotlineServerFeedFailure.noFeedOnPage : failure ?? HotlineServerFeedFailure.noFeedOnPage
   }
 
   /// What's at a feed's address, fetched afresh, or why it couldn't be.

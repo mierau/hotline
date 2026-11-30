@@ -23,7 +23,9 @@ public struct HotlineServerNewsFeed: Sendable, Equatable, Identifiable {
 
 /// What a feed's address gave back: how it answered, what it said, what to ask it with next time,
 /// so it can say it hasn't changed in a few bytes, how long it says it's fresh for, and for a server
-/// that's busy, or turning away how often it's asked, how long it asks to be left.
+/// that's busy, or turning away how often it's asked, how long it asks to be left. And where it
+/// ended up, after any redirects, and what its server said it is, for a web page's links to its
+/// feed to be read.
 public struct HotlineServerFeedResponse: Sendable {
   public var status: Int
   public var body: Data
@@ -31,14 +33,18 @@ public struct HotlineServerFeedResponse: Sendable {
   public var lastModified: String?
   public var freshFor: TimeInterval?
   public var retryAfter: TimeInterval?
+  public var url: URL?
+  public var contentType: String?
 
-  public init(status: Int, body: Data = Data(), etag: String? = nil, lastModified: String? = nil, freshFor: TimeInterval? = nil, retryAfter: TimeInterval? = nil) {
+  public init(status: Int, body: Data = Data(), etag: String? = nil, lastModified: String? = nil, freshFor: TimeInterval? = nil, retryAfter: TimeInterval? = nil, url: URL? = nil, contentType: String? = nil) {
     self.status = status
     self.body = body
     self.etag = etag
     self.lastModified = lastModified
     self.freshFor = freshFor
     self.retryAfter = retryAfter
+    self.url = url
+    self.contentType = contentType
   }
 }
 
@@ -59,6 +65,9 @@ public enum HotlineServerFeedFailure: LocalizedError, Equatable {
   case tooBig
   /// What's there isn't RSS or Atom.
   case notAFeed
+  /// It's a web page that doesn't link to a feed that can be read, nor has one where sites
+  /// usually keep them.
+  case noFeedOnPage
   /// The topic has that feed already.
   case alreadyAdded
   /// The topic, or the server, has as many feeds as it takes.
@@ -79,6 +88,8 @@ public enum HotlineServerFeedFailure: LocalizedError, Equatable {
       "The feed is larger than 2 MB."
     case .notAFeed:
       "That address isn't an RSS or Atom feed."
+    case .noFeedOnPage:
+      "That page doesn't link to an RSS or Atom feed. Try the feed's own address."
     case .alreadyAdded:
       "This topic has that feed already."
     case .topicFeedsFull:
@@ -126,6 +137,19 @@ enum HotlineServerFeeds {
       return nil
     }
     return url
+  }
+
+  /// A feed's address, or a website's, as someone types it: with https:// in front of one without
+  /// a scheme, as "blog.example.com", and http:// made https://, as nothing's fetched
+  /// unencrypted, then as `feedAddress` takes it, or nil when it isn't one.
+  static func typedAddress(_ typed: String) -> URL? {
+    var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.lowercased().hasPrefix("http://") {
+      text = "https://" + text.dropFirst("http://".count)
+    } else if !text.contains("://") {
+      text = "https://" + text
+    }
+    return Self.feedAddress(text)
   }
 
   /// Whether a feed's redirect can be followed: to another feed's address, never to http from
@@ -255,7 +279,8 @@ enum HotlineServerFeeds {
     return HotlineServerFeedResponse(
       status: http.statusCode, body: body, etag: http.value(forHTTPHeaderField: "ETag"), lastModified: http.value(forHTTPHeaderField: "Last-Modified"),
       freshFor: Self.freshness(cacheControl: http.value(forHTTPHeaderField: "Cache-Control"), expires: http.value(forHTTPHeaderField: "Expires"), date: http.value(forHTTPHeaderField: "Date"), now: now),
-      retryAfter: Self.retryAfter(http.value(forHTTPHeaderField: "Retry-After"), now: now)
+      retryAfter: Self.retryAfter(http.value(forHTTPHeaderField: "Retry-After"), now: now),
+      url: http.url, contentType: http.value(forHTTPHeaderField: "Content-Type")
     )
   }
 
@@ -858,6 +883,87 @@ enum HotlineServerFeeds {
     return Self.tidied(String(decoding: out, as: UTF8.self))
   }
 
+  // MARK: - A Website's Feed
+
+  /// The most of a web page that's read for where its feed is: its head, or this much of it.
+  static let pageHeadLimit = 512 * 1024
+  /// The most addresses tried for a website's feed.
+  static let feedCandidateLimit = 6
+
+  /// Whether what was fetched is a web page, by what its server says it is, or how it starts.
+  static func isPage(_ body: Data, contentType: String?) -> Bool {
+    if contentType?.lowercased().contains("html") == true {
+      return true
+    }
+    let start = String(decoding: body.prefix(1_024), as: UTF8.self).lowercased()
+    return start.contains("<!doctype html") || start.contains("<html")
+  }
+
+  /// The feeds a web page says it has, RSS or Atom, in the order it names them, by the
+  /// `<link rel="alternate">` tags in its head: from `base`, where it ended up, or its own
+  /// `<base>`, when they're relative, and with https, as nothing else is fetched.
+  static func feedLinks(inPage body: Data, at base: URL) -> [URL] {
+    let bytes = Array(body.prefix(Self.pageHeadLimit))
+    // For finding where scripts and styles end, in any case.
+    let lowercased = bytes.map { $0 >= 0x41 && $0 <= 0x5A ? $0 + 0x20 : $0 }
+    var base = base
+    var found: [URL] = []
+    var seen: Set<String> = []
+    var index = 0
+    while index < bytes.count, let open = bytes[index...].firstIndex(of: UInt8(ascii: "<")) {
+      // What's in a comment isn't the page's, nor what's in a script or a style, which can have
+      // "<" in it, as tags.
+      if Self.matches(bytes, at: open, "<!--") {
+        index = Self.find(bytes, "-->", from: open + 4).map { $0 + 3 } ?? bytes.count
+        continue
+      }
+      guard let tag = Self.tag(in: bytes, at: open) else {
+        index = open + 1
+        continue
+      }
+      index = tag.end
+      let name = String(decoding: tag.name, as: UTF8.self)
+      // The head's over at its end, or where the body starts.
+      if (name == "head" && tag.isClosing) || (name == "body" && !tag.isClosing) {
+        break
+      }
+      guard !tag.isClosing else {
+        continue
+      }
+      if name == "script" || name == "style", !tag.isEmpty {
+        index = Self.find(lowercased, "</\(name)", from: tag.end) ?? bytes.count
+        continue
+      }
+      if name == "base", let href = tag.attributes["href"], let url = URL(string: href.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: base)?.absoluteURL {
+        base = url
+        continue
+      }
+      guard name == "link",
+            tag.attributes["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("alternate") == true,
+            let type = tag.attributes["type"]?.lowercased().split(separator: ";").first?.trimmingCharacters(in: .whitespaces),
+            Self.feedTypes.contains(type),
+            let href = tag.attributes["href"],
+            let url = URL(string: href.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: base)?.absoluteURL,
+            let address = Self.typedAddress(url.absoluteString),
+            seen.insert(address.absoluteString).inserted else {
+        continue
+      }
+      found.append(address)
+    }
+    return found
+  }
+
+  /// What a page's link to its feed says it is, for RSS or Atom.
+  private static let feedTypes: Set<String> = ["application/rss+xml", "application/atom+xml", "application/rdf+xml", "application/xml", "text/xml"]
+
+  /// The usual places a site keeps its feed, from its top, for a page that doesn't say where its
+  /// feed is, as Jekyll, WordPress, Hugo and others put them.
+  static func usualFeedAddresses(at base: URL) -> [URL] {
+    ["/feed.xml", "/feed/", "/atom.xml", "/rss.xml", "/index.xml", "/rss"].compactMap { path in
+      URL(string: path, relativeTo: base)?.absoluteURL
+    }
+  }
+
   /// A web address a link or picture names, from `base` when it's relative, as Markdown can hold
   /// it, with what would end it written as escapes, or nil for what isn't one.
   static func webAddress(_ reference: String, from base: URL?) -> String? {
@@ -875,7 +981,7 @@ enum HotlineServerFeeds {
 
   /// The longest a tag's read as, and the attributes kept of one, by their names in lowercase.
   private static let tagLimit = 4_096
-  private static let keptAttributes: [(name: [UInt8], key: String)] = ["href", "src", "alt", "width", "height"].map { (Array($0.utf8), $0) }
+  private static let keptAttributes: [(name: [UInt8], key: String)] = ["href", "src", "alt", "width", "height", "rel", "type"].map { (Array($0.utf8), $0) }
 
   /// A tag that starts at `start`, with its name in lowercase, whether it closes or is empty, the
   /// attributes links and pictures have, with their references read, and where it ends, or nil

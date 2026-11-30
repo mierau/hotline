@@ -286,9 +286,9 @@ struct ServerFeedsTests {
     await #expect(throws: HotlineServerFeedFailure.notATopic) {
       try await server.addNewsFeed("https://example.com/feed.xml", to: games)
     }
-    // Only https, as this Mac fetches nothing else unencrypted.
+    // Only a web address, without a name and password, as this Mac fetches nothing else.
     for address in [
-      "ftp://example.com/feed.xml", "https://ada:secret@example.com/feed.xml", "example.com/feed.xml", "http://example.com/feed.xml",
+      "ftp://example.com/feed.xml", "https://ada:secret@example.com/feed.xml", "ada:secret@example.com/feed.xml",
       "javascript:alert(1)", "https:///feed.xml", "https://example.com/" + String(repeating: "a", count: 2_100),
     ] {
       await #expect(throws: HotlineServerFeedFailure.unusableAddress) { try await server.addNewsFeed(address, to: topic) }
@@ -302,11 +302,108 @@ struct ServerFeedsTests {
     await #expect(throws: HotlineServerFeedFailure.alreadyAdded) { try await server.addNewsFeed("https://example.com/feed.xml", to: topic) }
     await feeds.answer { _ in HotlineServerFeedResponse(status: 404) }
     await #expect(throws: HotlineServerFeedFailure.status(404)) { try await server.addNewsFeed("https://example.com/gone.xml", to: topic) }
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Data("not a feed".utf8)) }
+    await #expect(throws: HotlineServerFeedFailure.notAFeed) { try await server.addNewsFeed("https://pages.example.com/file.txt", to: topic) }
     await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Data("<html><body>Hi</body></html>".utf8)) }
-    await #expect(throws: HotlineServerFeedFailure.notAFeed) { try await server.addNewsFeed("https://pages.example.com/page.html", to: topic) }
+    await #expect(throws: HotlineServerFeedFailure.noFeedOnPage) { try await server.addNewsFeed("https://pages.example.com/page.html", to: topic) }
     #expect(try await server.newsFeeds(for: topic.id).count == 1)
     try await server.removeNewsFeed(feed)
     #expect(try await server.newsFeeds(for: topic.id).isEmpty)
+  }
+
+  @Test func aWebsitesFeedIsFoundFromItsPage() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let topic = try await server.makeNewsItem(.category, named: "Blog", in: 0)
+    // A page that names its feed, as blogs do, with what isn't a link to it around it.
+    let page = """
+      <!DOCTYPE html><html><head><title>Blog</title>
+      <link rel="stylesheet" href="/style.css">
+      <link rel="alternate" type="application/feed+json" href="/feed.json">
+      <LINK TYPE='application/atom+xml' title="The Blog" REL="alternate nofollow" href=/feed.xml?all&amp;v=1>
+      </head><body><link rel="alternate" type="application/rss+xml" href="/not-in-the-head.xml"></body></html>
+      """
+    let feeds = FeedServer { request in
+      switch request.url?.absoluteString {
+      case "https://blog.example.com":
+        HotlineServerFeedResponse(status: 200, body: Data(page.utf8))
+      case "https://blog.example.com/feed.xml?all&v=1", "https://plain.example.com/feed/":
+        HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)]))
+      case "https://plain.example.com/":
+        HotlineServerFeedResponse(status: 200, body: Data("<html><head><title>Plain</title></head><body>Hi</body></html>".utf8), contentType: "text/html")
+      default:
+        HotlineServerFeedResponse(status: 404)
+      }
+    }
+    await server.setFeedFetch { try await feeds.fetch($0) }
+
+    // Typed as a site's name, the feed its page names is added, by its own address, and read once.
+    let feed = try await server.addNewsFeed("blog.example.com", to: topic)
+    #expect(feed.url.absoluteString == "https://blog.example.com/feed.xml?all&v=1")
+    #expect(try await local.database.newsArticles(in: topic.id).map(\.titleText) == ["One"])
+    #expect(await feeds.requests.map { $0.url?.absoluteString } == ["https://blog.example.com", "https://blog.example.com/feed.xml?all&v=1"])
+    // And checked there from then on.
+    #expect(try await server.checkNewsFeed(feed) == 0)
+    #expect(await feeds.requests.last?.url?.absoluteString == "https://blog.example.com/feed.xml?all&v=1")
+
+    // A page that doesn't say has it looked for where sites usually keep them.
+    let plain = try await server.addNewsFeed("http://plain.example.com/", to: topic)
+    #expect(plain.url.absoluteString == "https://plain.example.com/feed/")
+    #expect(await feeds.requests.suffix(3).map { $0.url?.absoluteString } == ["https://plain.example.com/", "https://plain.example.com/feed.xml", "https://plain.example.com/feed/"])
+    // Only over https, however it's typed.
+    #expect(await feeds.requests.allSatisfy { $0.url?.scheme == "https" })
+  }
+
+  @Test func aPagesLinksAreFollowedOnlyAsARedirectWouldBe() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let topic = try await server.makeNewsItem(.category, named: "Blog", in: 0)
+    let page = """
+      <html><head>
+      <link rel="alternate" type="application/rss+xml" href="https://192.168.1.10/feed.xml">
+      <link rel="alternate" type="application/rss+xml" href="https://printer.local/feed.xml">
+      </head></html>
+      """
+    let feeds = FeedServer { request in
+      request.url?.path() == "/"
+        ? HotlineServerFeedResponse(status: 200, body: Data(page.utf8))
+        : HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "One", 1)]))
+    }
+    await server.setFeedFetch { try await feeds.fetch($0) }
+
+    // Not to this Mac's network, but where sites keep them, on the page's own.
+    let feed = try await server.addNewsFeed("https://example.com/", to: topic)
+    #expect(feed.url.absoluteString == "https://example.com/feed.xml")
+    #expect(await feeds.requests.compactMap { $0.url?.host() } == ["example.com", "example.com"])
+
+    // What's read of a page: its head's links to RSS and Atom, from its own base, with https.
+    let links = HotlineServerFeeds.feedLinks(inPage: Data("""
+      <head><base href="https://cdn.example.com/blog/">
+      <link rel=alternate type="application/rss+xml; charset=utf-8" href="feed.xml">
+      <link rel="alternate" type="application/atom+xml" href="http://example.com/atom.xml">
+      <link rel="alternate" type="application/atom+xml" href="http://example.com/atom.xml">
+      <link rel="alternate" type="text/html" href="/other.html">
+      <link rel="alternate" type="application/rss+xml" href="javascript:alert(1)">
+      </head>
+      """.utf8), at: try #require(URL(string: "https://example.com/blog/")))
+    #expect(links.map(\.absoluteString) == ["https://cdn.example.com/blog/feed.xml", "https://example.com/atom.xml"])
+    // Not what's in a comment, nor a script's or a style's "<", as blogs have them.
+    let blog = HotlineServerFeeds.feedLinks(inPage: Data("""
+      <head><!-- <link rel="alternate" type="application/rss+xml" href="/old.xml"> -->
+      <script>if (a<b && c > "<link") { x = '<' }</script><STYLE>a<b{}</STYLE>
+      <!-- atom -->
+      <link type="application/atom+xml" rel="alternate" href="https://blog.example.org/feed.xml" title="The Blog" />
+      </head>
+      """.utf8), at: try #require(URL(string: "https://blog.example.org/")))
+    #expect(blog.map(\.absoluteString) == ["https://blog.example.org/feed.xml"])
+    #expect(HotlineServerFeeds.isPage(Data("{}".utf8), contentType: "text/html; charset=utf-8"))
+    #expect(!HotlineServerFeeds.isPage(Data("<rss></rss>".utf8), contentType: "application/rss+xml"))
+    // Typed, a site's name, or http, is https.
+    #expect(HotlineServerFeeds.typedAddress(" blog.example.com ")?.absoluteString == "https://blog.example.com")
+    #expect(HotlineServerFeeds.typedAddress("HTTP://example.com/feed")?.absoluteString == "https://example.com/feed")
+    #expect(HotlineServerFeeds.typedAddress("ftp://example.com/feed") == nil)
   }
 
   @Test func aTopicTakesArticlesFromSeveralFeedsEachCheckedOnItsOwn() async throws {
