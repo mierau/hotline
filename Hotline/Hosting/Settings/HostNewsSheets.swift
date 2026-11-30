@@ -86,13 +86,14 @@ struct HostNewsArticleSheet: View {
 
 // MARK: - Topics and Categories
 
-/// A topic's settings: its name, whether only admins start threads, and the feeds its articles
-/// come from, each with how checking it last went. A feed's added in the list itself: + gives a
-/// row to type a website's address in, or a feed's, which is found and read as it's done with,
-/// with Return or by leaving it, and only kept once it works. So one that doesn't is gone as the
-/// settings close, and those it had stay, however checking them goes. Feeds change as they're
-/// added and taken away, as trackers do, and the switch as it's switched. The name's saved with
-/// Return, or Done.
+/// A topic's settings: its name, whether only admins start threads, and whether it takes posts
+/// from feeds, a switch that shows them, each with how checking it last went. A feed's added in
+/// the list itself: + gives a row to type a website's address in, or a feed's, which is found and
+/// read as it's done with, with Return or by leaving it, and only kept once it works. So one that
+/// doesn't is gone as the settings close, and those it had stay, however checking them goes.
+/// Switched off, its feeds are taken away, once that's asked, keeping what came from them. Feeds
+/// change as they're added and taken away, as trackers do, and switches as they're switched. The
+/// name's saved with Return, or Done.
 struct HostNewsTopicSheet: View {
   let host: ServerHost
   let topic: HotlineServerNewsItem
@@ -108,6 +109,9 @@ struct HostNewsTopicSheet: View {
   @State private var name: String
   @State private var onlyAdmins: Bool
   @State private var feeds: [HotlineServerNewsFeed] = []
+  /// Whether it takes posts from feeds, which shows them, as it does while it has any.
+  @State private var feedsOn: Bool
+  @State private var stoppingFeeds = false
   @State private var drafts: HostNewsFeedDrafts
   @State private var selection: Row?
   /// The row being typed in.
@@ -127,6 +131,7 @@ struct HostNewsTopicSheet: View {
     self.delete = delete
     self._name = State(initialValue: topic.name)
     self._onlyAdmins = State(initialValue: topic.onlyAdminsStartThreads)
+    self._feedsOn = State(initialValue: topic.hasFeed || !(drafts?.drafts.isEmpty ?? true))
     self._drafts = State(initialValue: drafts ?? HostNewsFeedDrafts())
   }
 
@@ -159,64 +164,26 @@ struct HostNewsTopicSheet: View {
       .disabled(!self.feeds.isEmpty)
 
       VStack(alignment: .leading, spacing: 8) {
-        HostSheetHeader(title: "Feeds", explanation: "A website’s new articles come in here from its RSS or Atom feed. Add the website, and its feed is found for you. While it has feeds, only admins start threads in this topic.")
-        List(selection: self.$selection) {
-          ForEach(self.feeds) { feed in
-            HostNewsFeedRow(feed: feed)
-              .tag(Row.feed(feed.id))
-              .contextMenu {
-                Button("Check Now") {
-                  self.check(feed)
-                }
-                Divider()
-                Button("Remove…", role: .destructive) {
-                  self.removing = feed
-                }
-              }
-          }
-          ForEach(self.drafts.drafts) { draft in
-            HostNewsFeedDraftRow(draft: draft, address: self.drafts.binding(for: draft.id), typingIn: self.$typingIn) {
-              self.add(draft.id, again: true)
-            } cancel: {
-              self.drafts.remove(draft.id)
-            }
-            .tag(Row.draft(draft.id))
-          }
-        }
-        .listStyle(.bordered)
-        .alternatingRowBackgrounds()
-        .overlay {
-          if self.feeds.isEmpty, self.drafts.drafts.isEmpty {
-            Text("No feeds yet")
+        HStack(alignment: .top, spacing: 12) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Feeds")
+              .font(.headline)
+            Text("Automatically add posts from a blog or website to this topic by adding a link to the site or its RSS or Atom feed.")
+              .font(.callout)
               .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
           }
-        }
-        .frame(height: 190)
-        .onDeleteCommand(perform: self.removeSelected)
-        // Found as a row's left, as with Return, and gone, with nothing typed in it.
-        .onChange(of: self.typingIn) { left, _ in
-          if let left {
-            self.add(left, again: false)
-          }
-        }
-
-        // + and −, what checking said, and the way to check them all now.
-        HStack(spacing: 8) {
-          HostListButtons(canRemove: self.selection != nil, add: self.startAdding, remove: self.removeSelected)
-          Group {
-            if self.isChecking {
-              Text("Checking…")
-                .foregroundStyle(.secondary)
-            } else if let outcome = self.outcome {
-              Text(outcome.text)
-                .foregroundStyle(outcome.isProblem ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                .lineLimit(2)
-            }
-          }
-          .font(.callout)
           Spacer(minLength: 8)
-          Button("Check Now", action: self.checkNow)
-            .disabled(self.feeds.isEmpty || self.isChecking)
+          Toggle("Feeds", isOn: Binding {
+            self.feedsOn
+          } set: { on in
+            self.setFeeds(on)
+          })
+          .toggleStyle(.switch)
+          .labelsHidden()
+        }
+        if self.feedsOn {
+          self.feedList
         }
       }
     }
@@ -240,6 +207,14 @@ struct HostNewsTopicSheet: View {
           }
         }
       }
+    }
+    .alert("Stop adding posts from feeds?", isPresented: self.$stoppingFeeds) {
+      Button("Stop Using Feeds", role: .destructive) {
+        self.stopFeeds()
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(self.feeds.count == 1 ? "Its feed is removed. What came from it stays in “\(self.topic.name)”." : "Its \(self.feeds.count) feeds are removed. What came from them stays in “\(self.topic.name)”.")
     }
     .alert("Remove this feed?", isPresented: Binding {
       self.removing != nil
@@ -279,10 +254,113 @@ struct HostNewsTopicSheet: View {
     }
   }
 
+  /// Its feeds, and those being added, to add to, check and take away, while it takes posts from
+  /// feeds.
+  private var feedList: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      List(selection: self.$selection) {
+        ForEach(self.feeds) { feed in
+          HostNewsFeedRow(feed: feed)
+            .tag(Row.feed(feed.id))
+            .contextMenu {
+              Button("Check Now") {
+                self.check(feed)
+              }
+              Divider()
+              Button("Remove…", role: .destructive) {
+                self.removing = feed
+              }
+            }
+        }
+        ForEach(self.drafts.drafts) { draft in
+          HostNewsFeedDraftRow(draft: draft, address: self.drafts.binding(for: draft.id), typingIn: self.$typingIn) {
+            self.add(draft.id, again: true)
+          } cancel: {
+            self.drafts.remove(draft.id)
+          }
+          .tag(Row.draft(draft.id))
+        }
+      }
+      .listStyle(.bordered)
+      .alternatingRowBackgrounds()
+      .overlay {
+        if self.feeds.isEmpty, self.drafts.drafts.isEmpty {
+          Text("No feeds yet")
+            .foregroundStyle(.secondary)
+        }
+      }
+      .frame(height: 190)
+      .onDeleteCommand(perform: self.removeSelected)
+      // Found as a row's left, as with Return, and gone, with nothing typed in it.
+      .onChange(of: self.typingIn) { left, _ in
+        if let left {
+          self.add(left, again: false)
+        }
+      }
+
+      // + and −, what checking said, and the way to check them all now.
+      HStack(spacing: 8) {
+        HostListButtons(canRemove: self.selection != nil, add: self.startAdding, remove: self.removeSelected)
+        Group {
+          if self.isChecking {
+            Text("Checking…")
+              .foregroundStyle(.secondary)
+          } else if let outcome = self.outcome {
+            Text(outcome.text)
+              .foregroundStyle(outcome.isProblem ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+              .lineLimit(2)
+          }
+        }
+        .font(.callout)
+        Spacer(minLength: 8)
+        Button("Check Now", action: self.checkNow)
+          .disabled(self.feeds.isEmpty || self.isChecking)
+      }
+    }
+  }
+
   private func reload() async {
     self.feeds = await self.host.newsFeeds(for: self.topic.id)
+    if !self.feeds.isEmpty {
+      self.feedsOn = true
+    }
     if case .feed(let id)? = self.selection, !self.feeds.contains(where: { $0.id == id }) {
       self.selection = nil
+    }
+  }
+
+  /// Feeds switched on, with a row to type in, when there's nothing in the list, or off, which
+  /// takes its feeds away, once that's asked, or just the rows being added, when it has none.
+  private func setFeeds(_ on: Bool) {
+    if on {
+      self.feedsOn = true
+      if self.feeds.isEmpty, self.drafts.drafts.isEmpty {
+        self.startAdding()
+      }
+    } else if self.feeds.isEmpty {
+      self.feedsOn = false
+      self.drafts.removeAll()
+      self.selection = nil
+    } else {
+      self.stoppingFeeds = true
+    }
+  }
+
+  /// Takes every feed away, keeping what came from them, and switches feeds off.
+  private func stopFeeds() {
+    let feeds = self.feeds
+    Task {
+      do {
+        for feed in feeds {
+          try await self.host.removeNewsFeed(feed)
+        }
+        self.drafts.removeAll()
+        self.selection = nil
+        self.feedsOn = false
+      } catch {
+        self.problem = ("The feeds couldn't be removed", error.localizedDescription)
+      }
+      await self.reload()
     }
   }
 
@@ -484,6 +562,10 @@ final class HostNewsFeedDrafts {
 
   func remove(_ id: UUID) {
     self.drafts.removeAll { $0.id == id }
+  }
+
+  func removeAll() {
+    self.drafts.removeAll()
   }
 
   /// What's typed in a row, for its field.

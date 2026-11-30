@@ -264,6 +264,11 @@ struct HostNewsTests {
     #expect(feed.url.absoluteString == "https://blog.example.com")
     #expect(drafts.drafts.isEmpty)
     #expect(await host.newsFeeds(for: general.id).map(\.id) == [feed.id])
+
+    // Feeds switched off, the rows being added go, with nothing to ask about.
+    drafts.type("half typed", in: drafts.start())
+    drafts.removeAll()
+    #expect(drafts.drafts.isEmpty)
     await host.closeForTesting()
   }
 
