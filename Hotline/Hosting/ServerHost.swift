@@ -1,6 +1,8 @@
 #if os(macOS)
 import AppKit
 import Foundation
+import Network
+import NetSocket
 import Observation
 import os
 import SystemConfiguration
@@ -44,6 +46,9 @@ final class ServerHost {
   private(set) var status = HotlineServerStatus()
   private(set) var people: [HotlineServerPerson] = []
   private(set) var trackerResults: [UUID: HotlineServerTrackerResult] = [:]
+  /// How each tracker answered when it was last asked for its list, and when they all last were.
+  private(set) var trackerChecks: [UUID: HostTrackerCheck] = [:]
+  @ObservationIgnored var trackersCheckedAt: ContinuousClock.Instant?
   /// The certificate secure connections are answered with, to show.
   private(set) var certificate: Data?
   /// Why it isn't taking secure connections, when it should be but can't, or nil.
@@ -899,6 +904,138 @@ struct HostProblem: Equatable {
   init(_ text: String, fix: Fix? = nil) {
     self.text = text
     self.fix = fix
+  }
+}
+// MARK: - Checking Trackers
+
+/// How a tracker answered when it was last asked for its list of servers: online, with how many it
+/// lists and, while yours is being listed, whether yours is one of them, or not, and why.
+enum HostTrackerCheck: Equatable {
+  case checking
+  case online(servers: Int, listsYours: Bool?)
+  case offline(String)
+}
+
+extension ServerHost {
+  /// How a server's found in a tracker's list: by the address trackers see it at, when that's
+  /// known, and otherwise by its name, either on a port it's listed with.
+  struct TrackerIdentity: Sendable {
+    let name: String
+    let ports: Set<UInt16>
+    let address: String?
+
+    func isListed(as listing: HotlineTrackerListing) -> Bool {
+      guard self.ports.contains(listing.port) else {
+        return false
+      }
+      if let address = self.address {
+        return listing.address == address
+      }
+      return (listing.name ?? "").trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(self.name) == .orderedSame
+    }
+  }
+
+  /// How long a tracker has to answer with its list.
+  static let trackerCheckTime: TimeInterval = 10
+
+  /// Asks each tracker for its list, or those in `only`, all at once, saying whether each is
+  /// online, how many servers it lists, and whether yours is one, while it's being listed. With
+  /// `ifOlderThan`, as Audience opens, trackers asked that recently aren't asked again.
+  func checkTrackers(only: [UUID]? = nil, ifOlderThan age: Duration? = nil) async {
+    if let age, let last = self.trackersCheckedAt, ContinuousClock.now - last < age {
+      return
+    }
+    let trackers = self.configuration.trackers.filter { only?.contains($0.id) ?? true }
+    guard !trackers.isEmpty else {
+      return
+    }
+    if only == nil {
+      self.trackersCheckedAt = .now
+    }
+    let yours = self.trackerIdentity
+    for tracker in trackers {
+      self.trackerChecks[tracker.id] = .checking
+    }
+    await withTaskGroup(of: (UUID, HostTrackerCheck).self) { group in
+      for tracker in trackers {
+        group.addTask {
+          (tracker.id, await Self.check(tracker, yours: yours))
+        }
+      }
+      for await (id, check) in group where self.configuration.trackers.contains(where: { $0.id == id }) {
+        self.trackerChecks[id] = check
+      }
+    }
+  }
+
+  /// How it's listed on trackers, while it's being listed: running, for everyone to find.
+  private var trackerIdentity: TrackerIdentity? {
+    guard self.isRunning, self.configuration.listsOnTrackers else {
+      return nil
+    }
+    let port = self.status.port ?? self.configuration.port
+    // Only an address in numbers, as a tracker has it, not a name for it.
+    let address = self.internet.address.flatMap { IPv4Address($0) == nil ? nil : $0 }
+    return TrackerIdentity(
+      name: self.configuration.name.trimmingCharacters(in: .whitespaces),
+      ports: [port, self.configuration.port, self.internet.outsidePort(port)],
+      address: address
+    )
+  }
+
+  /// The port a tracker gives its list on, over TCP: the one before the port it takes listings on,
+  /// as trackers have them, 5498 and 5499.
+  nonisolated static func listPort(of tracker: HotlineServerConfiguration.Tracker) -> UInt16 {
+    tracker.port > 1 ? tracker.port - 1 : tracker.port
+  }
+
+  /// Asks a tracker for its list, as Hotline's Servers window does.
+  nonisolated static func check(_ tracker: HotlineServerConfiguration.Tracker, yours: TrackerIdentity?) async -> HostTrackerCheck {
+    let host = tracker.host
+    let port = Self.listPort(of: tracker)
+    do {
+      let read = try await Task.withTimeout(seconds: Self.trackerCheckTime) { () -> (servers: Int, listsYours: Bool) in
+        var servers = 0
+        var listsYours = false
+        for try await listing in HotlineTrackerClient(tracker: HotlineTracker(host, port: port)).fetchServers(address: host, port: Int(port)) {
+          servers += 1
+          listsYours = listsYours || yours?.isListed(as: listing) == true
+        }
+        return (servers, listsYours)
+      }
+      return .online(servers: read.servers, listsYours: yours == nil ? nil : read.listsYours)
+    } catch {
+      return .offline(Self.trackerProblem(error))
+    }
+  }
+
+  /// Why a tracker couldn't be asked for its list, as the host's told it.
+  nonisolated static func trackerProblem(_ error: any Error) -> String {
+    if error is TaskTimeoutError {
+      return "Not responding"
+    }
+    var underlying: any Error = error
+    if case NetSocketError.failed(let inner) = error {
+      underlying = inner
+    }
+    if let failure = underlying as? NWError {
+      switch failure {
+      case .dns:
+        return "Couldn't be found"
+      case .posix(.ECONNREFUSED):
+        return "Isn't taking connections"
+      case .posix(.ETIMEDOUT):
+        return "Not responding"
+      case .posix(.ENETUNREACH), .posix(.EHOSTUNREACH), .posix(.ENETDOWN):
+        return "Can't be reached from this network"
+      default:
+        break
+      }
+    }
+    if case NetSocketError.decodeFailed = error {
+      return "Didn't answer as a tracker"
+    }
+    return "Couldn't be reached"
   }
 }
 #endif

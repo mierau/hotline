@@ -193,7 +193,11 @@ struct HostAudiencePage: View {
             self.editingTrackers = true
           } label: {
             Text("Trackers")
-            Text(self.trackersSummary)
+            self.trackersStatus
+          }
+          // Each asked for its list, unless it was a moment ago, for the row to say how they are.
+          .task(id: self.host.configuration.trackers) {
+            await self.host.checkTrackers(ifOlderThan: .seconds(120))
           }
         }
       }
@@ -288,6 +292,33 @@ struct HostAudiencePage: View {
     default:
       return "\(names[0]), \(names[1]) and \(names.count - 2) more"
     }
+  }
+
+  /// The trackers, and how many of them aren't answering, or aren't listing your server yet, as
+  /// they were when they were last asked: "hltracker.com and 1 more. 1 isn't responding."
+  private var trackersStatus: Text {
+    var offline = 0
+    var unlisted = 0
+    for tracker in self.host.configuration.trackers {
+      switch self.host.trackerChecks[tracker.id] {
+      case .offline?:
+        offline += 1
+      case .online(_, false)?:
+        unlisted += 1
+      default:
+        break
+      }
+    }
+    let summary = self.trackersSummary
+    if offline > 0 {
+      let problem = Text(offline == 1 ? "1 isn't responding." : "\(offline) aren't responding.").foregroundStyle(.orange)
+      return Text("\(summary). \(problem)")
+    }
+    if unlisted > 0 {
+      let problem = Text(unlisted == 1 ? "1 isn't listing your server yet." : "\(unlisted) aren't listing your server yet.").foregroundStyle(.orange)
+      return Text("\(summary). \(problem)")
+    }
+    return Text(summary)
   }
 
   private var trackersSummary: String {

@@ -158,7 +158,8 @@ struct HostBannerPreview: View {
 
 // MARK: - Trackers
 
-/// The trackers the server's listed on, and how listing it on each last went.
+/// The trackers the server's listed on, each asked for its list as the sheet opens, to say
+/// whether it's online, and whether it lists your server, while it's being listed.
 struct HostTrackersSheet: View {
   let host: ServerHost
 
@@ -170,14 +171,25 @@ struct HostTrackersSheet: View {
   var body: some View {
     let trackers = self.host.configuration.trackers
     VStack(alignment: .leading, spacing: 12) {
-      HostSheetHeader(title: "Trackers", explanation: "Trackers list servers for anyone to find, so yours has to be reachable from the internet. They hear from it every five minutes, and soon after anyone comes or goes.")
+      HStack(alignment: .top, spacing: 12) {
+        HostSheetHeader(title: "Trackers", explanation: "Trackers list servers for anyone to find, so yours has to be reachable from the internet. They hear from it every five minutes, and soon after anyone comes or goes.")
+        Button("Check Again") {
+          Task {
+            await self.host.checkTrackers()
+          }
+        }
+        .disabled(trackers.isEmpty || trackers.contains { self.host.trackerChecks[$0.id] == .checking })
+      }
 
       List(selection: self.$selection) {
         ForEach(trackers) { tracker in
-          VStack(alignment: .leading, spacing: 1) {
-            Text(tracker.port == HotlineServerConfiguration.Tracker.defaultPort ? tracker.host : "\(tracker.host):\(tracker.port)")
-            self.status(of: tracker)
-              .font(.caption)
+          HStack(spacing: 8) {
+            HostTrackerLight(check: self.host.trackerChecks[tracker.id], failed: self.isFailing(tracker))
+            VStack(alignment: .leading, spacing: 1) {
+              Text(tracker.port == HotlineServerConfiguration.Tracker.defaultPort ? tracker.host : "\(tracker.host):\(tracker.port)")
+              self.status(of: tracker)
+                .font(.caption)
+            }
           }
           .padding(.vertical, 2)
           .tag(tracker.id)
@@ -210,6 +222,9 @@ struct HostTrackersSheet: View {
     }
     .padding(20)
     .frame(width: 460)
+    .task {
+      await self.host.checkTrackers()
+    }
     .toolbar {
       ToolbarItem(placement: .confirmationAction) {
         Button("Done") {
@@ -219,18 +234,39 @@ struct HostTrackersSheet: View {
     }
   }
 
+  /// Whether listing your server on it failed, which is said first, as it's why it isn't listed.
+  private func isFailing(_ tracker: HotlineServerConfiguration.Tracker) -> Bool {
+    if case .failed? = self.host.trackerResults[tracker.id] {
+      return true
+    }
+    return false
+  }
+
+  /// How it is: why listing your server on it failed, or how it answered when it was asked for
+  /// its list, as "Online, listing your server and 76 more".
   @ViewBuilder
   private func status(of tracker: HotlineServerConfiguration.Tracker) -> some View {
-    switch self.host.trackerResults[tracker.id] {
-    case .sent(let date)?:
-      Text("Listed \(date, format: .relative(presentation: .named))")
-        .foregroundStyle(.secondary)
-    case .failed(let reason)?:
+    if case .failed(let reason)? = self.host.trackerResults[tracker.id] {
       Text(reason)
         .foregroundStyle(.red)
-    case nil:
-      Text(self.host.isRunning && self.host.configuration.listsOnTrackers ? "Listing…" : "Listed while your server's on")
-        .foregroundStyle(.secondary)
+    } else {
+      switch self.host.trackerChecks[tracker.id] {
+      case .checking?, nil:
+        Text("Checking…")
+          .foregroundStyle(.secondary)
+      case .offline(let reason)?:
+        Text(reason)
+          .foregroundStyle(.red)
+      case .online(let servers, true)?:
+        Text(servers <= 1 ? "Online, listing your server" : "Online, listing your server and \((servers - 1).formatted()) more")
+          .foregroundStyle(.secondary)
+      case .online(_, false)?:
+        Text("Online, but your server isn't listed yet")
+          .foregroundStyle(.orange)
+      case .online(let servers, nil)?:
+        Text(servers == 1 ? "Online, listing 1 server. Yours is listed while it's on." : "Online, listing \(servers.formatted()) servers. Yours is listed while it's on.")
+          .foregroundStyle(.secondary)
+      }
     }
   }
 
@@ -246,6 +282,52 @@ struct HostTrackersSheet: View {
     }
     self.host.update { $0.trackers.append(tracker) }
     self.newTracker = ""
+    // Asked at once, to say whether it's there.
+    Task {
+      await self.host.checkTrackers(only: [tracker.id])
+    }
+  }
+}
+
+/// A tracker's light: green while it's online and listing your server or would, orange when it
+/// isn't listing yours yet, red when it isn't answering, or listing yours failed, and gray as it's
+/// asked.
+private struct HostTrackerLight: View {
+  let check: HostTrackerCheck?
+  let failed: Bool
+
+  var body: some View {
+    Circle()
+      .fill(self.color)
+      .frame(width: 8, height: 8)
+      .accessibilityLabel(self.label)
+  }
+
+  private var color: Color {
+    guard !self.failed else {
+      return .red
+    }
+    switch self.check {
+    case .online(_, false)?:
+      return .orange
+    case .online?:
+      return .green
+    case .offline?:
+      return .red
+    case .checking?, nil:
+      return .gray.opacity(0.5)
+    }
+  }
+
+  private var label: String {
+    switch self.check {
+    case .online?:
+      "Online"
+    case .offline?:
+      "Not responding"
+    case .checking?, nil:
+      "Checking"
+    }
   }
 }
 

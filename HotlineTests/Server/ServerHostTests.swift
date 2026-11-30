@@ -98,6 +98,75 @@ struct ServerHostTests {
     }
   }
 
+  @Test func trackersSayWhetherTheyreOnlineAndListYourServer() async throws {
+    try await withHost { host in
+      let port = host.configuration.port
+      let asked = TrackerAsks()
+      let listing = try await Self.listingTracker([("Elsewhere", 5500), ("Rusty", port)], counting: asked)
+      defer { Task { await listing.stop() } }
+      let closed = try await NetSocket.listen(interface: .loopback)
+      let closedPort = closed.port
+      await closed.stop()
+      host.update {
+        $0.name = "Rusty"
+        $0.hostReach = .everyone
+        $0.trackers = [.init(host: "127.0.0.1", port: listing.port + 1), .init(host: "127.0.0.1", port: closedPort + 1)]
+      }
+      let online = host.configuration.trackers[0].id
+      let gone = host.configuration.trackers[1].id
+
+      // Off, each says whether it's online, and how many it lists.
+      await host.checkTrackers()
+      #expect(host.trackerChecks[online] == .online(servers: 2, listsYours: nil))
+      #expect(host.trackerChecks[gone] == .offline("Isn't taking connections"))
+
+      // Listed as it runs, yours is found by its name and port, and not by another name.
+      await host.start()
+      await host.checkTrackers()
+      #expect(host.trackerChecks[online] == .online(servers: 2, listsYours: true))
+      host.update { $0.name = "Someone Else" }
+      await host.checkTrackers()
+      #expect(host.trackerChecks[online] == .online(servers: 2, listsYours: false))
+
+      // Asked a moment ago, they aren't asked again as Audience opens.
+      let before = await asked.count
+      await host.checkTrackers(ifOlderThan: .seconds(60))
+      #expect(await asked.count == before)
+      await host.stop()
+    }
+  }
+
+  /// A tracker on this Mac that answers each request for its list with `servers`, as trackers do
+  /// over TCP, counting how many times it's asked.
+  static func listingTracker(_ servers: [(name: String, port: UInt16)], counting asked: TrackerAsks) async throws -> NetSocket.Listener {
+    let listener = try await NetSocket.listen(interface: .loopback)
+    var records = Data()
+    for server in servers {
+      records.append(contentsOf: [127, 0, 0, 1, UInt8(server.port >> 8), UInt8(server.port & 0xFF), 0, 0, 0, 0])
+      let name = Array(server.name.utf8)
+      records.append(UInt8(name.count))
+      records.append(contentsOf: name)
+      records.append(0)
+    }
+    let count = UInt16(servers.count)
+    let length = UInt16(records.count + 4)
+    var reply = Data("HTRK".utf8) + Data([0, 1])
+    reply.append(contentsOf: [0, 1, UInt8(length >> 8), UInt8(length & 0xFF), UInt8(count >> 8), UInt8(count & 0xFF), UInt8(count >> 8), UInt8(count & 0xFF)])
+    reply.append(records)
+    let answer = reply
+    Task {
+      for await socket in listener {
+        await asked.add()
+        Task {
+          _ = try? await socket.read(6)
+          _ = try? await socket.write(answer)
+          await socket.close()
+        }
+      }
+    }
+    return listener
+  }
+
   @Test func aPortInUseIsExplained() async throws {
     let blocker = try await NetSocket.listen(interface: .loopback)
     defer { Task { await blocker.stop() } }
@@ -398,5 +467,14 @@ struct ServerHostTests {
       login: HotlineLogin(login: login, password: password, username: name, iconID: 128)
     )
     return await TestClient(client: client)
+  }
+}
+
+/// How many times a test's tracker was asked for its list.
+actor TrackerAsks {
+  private(set) var count = 0
+
+  func add() {
+    self.count += 1
   }
 }
