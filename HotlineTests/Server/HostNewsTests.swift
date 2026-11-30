@@ -215,6 +215,58 @@ struct HostNewsTests {
     await host.closeForTesting()
   }
 
+  @Test func aFeedTypedInItsRowIsOnlyKeptOnceItWorks() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
+    let label = "Hotline News Test \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: url)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: url), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    let server = try await host.prepare()
+    let feeds = FeedServer { request in
+      request.url?.host() == "blog.example.com"
+        ? HotlineServerFeedResponse(status: 200, body: ServerFeedsTests.rss([("r1", "One", 1)]))
+        : HotlineServerFeedResponse(status: 404)
+    }
+    await server.setFeedFetch { try await feeds.fetch($0) }
+    let general = try #require(await host.newsItems(in: 0).first { $0.name == "General" })
+    let drafts = HostNewsFeedDrafts()
+
+    // One row to type in at a time, while it's empty, which goes as it's left empty.
+    let empty = drafts.start()
+    #expect(drafts.start() == empty)
+    #expect(await drafts.add(empty, to: general, host: host, again: false) == nil)
+    #expect(drafts.drafts.isEmpty)
+
+    // One that doesn't work says why, and isn't added, nor tried again as it's left, unchanged,
+    // but is with Return.
+    let row = drafts.start()
+    drafts.type("gone.example.com", in: row)
+    #expect(await drafts.add(row, to: general, host: host) == nil)
+    #expect(drafts.drafts.map(\.problem) == [HotlineServerFeedFailure.status(404).errorDescription])
+    #expect(await host.newsFeeds(for: general.id).isEmpty)
+    #expect(await drafts.add(row, to: general, host: host, again: false) == nil)
+    #expect(await feeds.requests.count == 1)
+    #expect(await drafts.add(row, to: general, host: host, again: true) == nil)
+    #expect(await feeds.requests.count == 2)
+
+    // Changed, what was wrong goes, and one that works takes the row's place, as it's left.
+    drafts.type("blog.example.com", in: row)
+    #expect(drafts.drafts.map(\.problem) == [nil])
+    let feed = try #require(await drafts.add(row, to: general, host: host, again: false))
+    #expect(feed.url.absoluteString == "https://blog.example.com")
+    #expect(drafts.drafts.isEmpty)
+    #expect(await host.newsFeeds(for: general.id).map(\.id) == [feed.id])
+    await host.closeForTesting()
+  }
+
   @Test func whatsDroppedGoesBesideOrIntoWhereItsDropped() async throws {
     let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
     let label = "Hotline News Test \(UUID())"

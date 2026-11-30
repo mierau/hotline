@@ -87,36 +87,47 @@ struct HostNewsArticleSheet: View {
 // MARK: - Topics and Categories
 
 /// A topic's settings: its name, whether only admins start threads, and the feeds its articles
-/// come from, each with how checking it last went, to add to, check, and take away, which keeps
-/// what came from them. Feeds change as they're added and taken away, as trackers do, and the
-/// switch as it's switched. The name's saved with Return, or Done.
+/// come from, each with how checking it last went. A feed's added in the list itself: + gives a
+/// row to type a website's address in, or a feed's, which is found and read as it's done with,
+/// with Return or by leaving it, and only kept once it works. So one that doesn't is gone as the
+/// settings close, and those it had stay, however checking them goes. Feeds change as they're
+/// added and taken away, as trackers do, and the switch as it's switched. The name's saved with
+/// Return, or Done.
 struct HostNewsTopicSheet: View {
   let host: ServerHost
   let topic: HotlineServerNewsItem
   let delete: () -> Void
 
+  /// A row in the list: a feed the topic has, or one being added.
+  enum Row: Hashable {
+    case feed(Int64)
+    case draft(UUID)
+  }
+
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
   @State private var onlyAdmins: Bool
   @State private var feeds: [HotlineServerNewsFeed] = []
-  @State private var selection: HotlineServerNewsFeed.ID?
-  @State private var address = ""
-  /// Whether a feed's being found and added, or every feed checked, now.
-  @State private var isAdding = false
+  @State private var drafts: HostNewsFeedDrafts
+  @State private var selection: Row?
+  /// The row being typed in.
+  @FocusState private var typingIn: UUID?
+  /// Whether feeds are being checked now, and what checking said: what went wrong, or how many
+  /// came in.
   @State private var isChecking = false
-  /// What adding or checking said: what went wrong, or how many came in.
   @State private var outcome: (text: String, isProblem: Bool)?
   @State private var removing: HotlineServerNewsFeed?
   @State private var confirmingDelete = false
   @State private var problem: (title: String, reason: String)?
-  @FocusState private var addingFocused: Bool
 
-  init(host: ServerHost, topic: HotlineServerNewsItem, delete: @escaping () -> Void) {
+  /// A topic's settings, with feeds being added, as a test has them.
+  init(host: ServerHost, topic: HotlineServerNewsItem, drafts: HostNewsFeedDrafts? = nil, delete: @escaping () -> Void) {
     self.host = host
     self.topic = topic
     self.delete = delete
     self._name = State(initialValue: topic.name)
     self._onlyAdmins = State(initialValue: topic.onlyAdminsStartThreads)
+    self._drafts = State(initialValue: drafts ?? HostNewsFeedDrafts())
   }
 
   var body: some View {
@@ -151,66 +162,62 @@ struct HostNewsTopicSheet: View {
         HostSheetHeader(title: "Feeds", explanation: "Articles from a website’s feed come in here as it posts them. While it has feeds, only admins start threads in this topic.")
         List(selection: self.$selection) {
           ForEach(self.feeds) { feed in
-            VStack(alignment: .leading, spacing: 1) {
-              Text(feed.title ?? feed.url.host() ?? feed.url.absoluteString)
-                .lineLimit(1)
-              Text(feed.url.absoluteString)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-              HostNewsFeedStatus(feed: feed)
+            HostNewsFeedRow(feed: feed)
+              .tag(Row.feed(feed.id))
+              .contextMenu {
+                Button("Check Now") {
+                  self.check(feed)
+                }
+                Divider()
+                Button("Remove…", role: .destructive) {
+                  self.removing = feed
+                }
+              }
+          }
+          ForEach(self.drafts.drafts) { draft in
+            HostNewsFeedDraftRow(draft: draft, address: self.drafts.binding(for: draft.id), typingIn: self.$typingIn) {
+              self.add(draft.id, again: true)
+            } cancel: {
+              self.drafts.remove(draft.id)
             }
-            .font(.callout)
-            .padding(.vertical, 2)
-            .tag(feed.id)
+            .tag(Row.draft(draft.id))
           }
         }
         .listStyle(.bordered)
         .alternatingRowBackgrounds()
         .overlay {
-          if self.feeds.isEmpty {
+          if self.feeds.isEmpty, self.drafts.drafts.isEmpty {
             Text("No feeds yet")
               .foregroundStyle(.secondary)
           }
         }
-        .frame(height: 170)
-        .onDeleteCommand {
-          self.removing = self.feeds.first { $0.id == self.selection }
+        .frame(height: 190)
+        .onDeleteCommand(perform: self.removeSelected)
+        // Found as a row's left, as with Return, and gone, with nothing typed in it.
+        .onChange(of: self.typingIn) { left, _ in
+          if let left {
+            self.add(left, again: false)
+          }
         }
 
-        HStack {
-          HostListButtons(canRemove: self.selection != nil) {
-            self.addingFocused = true
-          } remove: {
-            self.removing = self.feeds.first { $0.id == self.selection }
+        // + and −, what checking said, and the way to check them all now.
+        HStack(spacing: 8) {
+          HostListButtons(canRemove: self.selection != nil, add: self.startAdding, remove: self.removeSelected)
+          Group {
+            if self.isChecking {
+              Text("Checking…")
+                .foregroundStyle(.secondary)
+            } else if let outcome = self.outcome {
+              Text(outcome.text)
+                .foregroundStyle(outcome.isProblem ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .lineLimit(2)
+            }
           }
-          TextField("Feed", text: self.$address, prompt: Text("Add a website or feed by its address"))
-            .labelsHidden()
-            .focused(self.$addingFocused)
-            .onSubmit(self.add)
-            .disabled(self.isAdding)
-          Button("Add", action: self.add)
-            .disabled(self.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || self.isAdding)
-        }
-
-        // What finding, adding or checking said, and the way to check them all now.
-        HStack(alignment: .firstTextBaseline) {
-          if self.isAdding {
-            Text("Finding feed…")
-              .foregroundStyle(.secondary)
-          } else if self.isChecking {
-            Text("Checking…")
-              .foregroundStyle(.secondary)
-          } else if let outcome = self.outcome {
-            Text(outcome.text)
-              .foregroundStyle(outcome.isProblem ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-              .fixedSize(horizontal: false, vertical: true)
-          }
+          .font(.callout)
           Spacer(minLength: 8)
           Button("Check Now", action: self.checkNow)
-            .disabled(self.feeds.isEmpty || self.isChecking || self.isAdding)
+            .disabled(self.feeds.isEmpty || self.isChecking)
         }
-        .font(.callout)
       }
     }
     .padding(20)
@@ -274,7 +281,7 @@ struct HostNewsTopicSheet: View {
 
   private func reload() async {
     self.feeds = await self.host.newsFeeds(for: self.topic.id)
-    if let selection = self.selection, !self.feeds.contains(where: { $0.id == selection }) {
+    if case .feed(let id)? = self.selection, !self.feeds.contains(where: { $0.id == id }) {
       self.selection = nil
     }
   }
@@ -310,33 +317,60 @@ struct HostNewsTopicSheet: View {
     }
   }
 
-  /// Finds the feed at what's typed, a feed's address or a website's, adds it, and puts in what's
-  /// there, or says why it couldn't.
-  private func add() {
-    let typed = self.address.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !typed.isEmpty, !self.isAdding else {
-      return
+  /// +: a row to type a new feed's address in, or the empty one there is, with the keys.
+  private func startAdding() {
+    let id = self.drafts.start()
+    self.selection = .draft(id)
+    // Once the row's there to take them.
+    Task { @MainActor in
+      self.typingIn = id
     }
+  }
+
+  /// −, or Delete: taking away what's selected. A feed's asked about first, as what came from it
+  /// stays, and a row being added just goes.
+  private func removeSelected() {
+    switch self.selection {
+    case .feed(let id)?:
+      self.removing = self.feeds.first { $0.id == id }
+    case .draft(let id)?:
+      self.drafts.remove(id)
+      self.selection = nil
+    case nil:
+      NSSound.beep()
+    }
+  }
+
+  /// Finds the feed typed in a new row and adds it in the row's place, when it works. `again`
+  /// tries what's typed even when it was just tried, as Return does.
+  private func add(_ id: UUID, again: Bool) {
     Task {
-      self.isAdding = true
-      self.outcome = nil
-      defer {
-        self.isAdding = false
+      guard let feed = await self.drafts.add(id, to: self.topic, host: self.host, again: again) else {
+        return
       }
-      do {
-        let feed = try await self.host.addNewsFeed(typed, to: self.topic)
-        self.address = ""
-        await self.reload()
-        self.selection = feed.id
-        self.outcome = ("Added “\(feed.title ?? feed.url.host() ?? feed.url.absoluteString)”", false)
-      } catch {
-        self.outcome = (error.localizedDescription, true)
+      await self.reload()
+      if self.selection == .draft(id) || self.selection == nil {
+        self.selection = .feed(feed.id)
       }
     }
   }
 
-  /// Checks every feed now, saying how many articles came in, or why one couldn't be checked.
+  /// Checks one feed now, from its menu.
+  private func check(_ feed: HotlineServerNewsFeed) {
+    self.checking {
+      try await self.host.checkNewsFeed(feed)
+    }
+  }
+
+  /// Checks every feed now.
   private func checkNow() {
+    self.checking {
+      try await self.host.checkNewsFeeds(in: self.topic.id)
+    }
+  }
+
+  /// Checks feeds, saying how many articles came in, or why one couldn't be checked.
+  private func checking(_ check: @escaping () async throws -> Int) {
     Task {
       self.isChecking = true
       self.outcome = nil
@@ -344,7 +378,7 @@ struct HostNewsTopicSheet: View {
         self.isChecking = false
       }
       do {
-        let added = try await self.host.checkNewsFeeds(in: self.topic.id)
+        let added = try await check()
         self.outcome = (added == 0 ? "Nothing new" : added == 1 ? "1 new article" : "\(added.formatted()) new articles", false)
       } catch {
         self.outcome = (error.localizedDescription, true)
@@ -361,6 +395,144 @@ struct HostNewsTopicSheet: View {
         self.problem = ("The feed couldn't be removed", error.localizedDescription)
       }
       await self.reload()
+    }
+  }
+}
+
+/// A feed a topic has, as its row in the topic's settings says it: what it calls itself, where it
+/// is, and how checking it last went.
+private struct HostNewsFeedRow: View {
+  let feed: HotlineServerNewsFeed
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 1) {
+      Text(self.feed.title ?? self.feed.url.host() ?? self.feed.url.absoluteString)
+        .lineLimit(1)
+      Text(self.feed.url.absoluteString)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .truncationMode(.middle)
+      HostNewsFeedStatus(feed: self.feed)
+    }
+    .font(.callout)
+    .padding(.vertical, 2)
+  }
+}
+
+/// A feed being added, as its row in a topic's settings has it: a field for a website's address,
+/// or a feed's, and under it, that it's being found, or why it couldn't be. Escape takes it away.
+private struct HostNewsFeedDraftRow: View {
+  let draft: HostNewsFeedDrafts.Draft
+  @Binding var address: String
+  var typingIn: FocusState<UUID?>.Binding
+  let submit: () -> Void
+  let cancel: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 3) {
+      TextField("Feed", text: self.$address, prompt: Text("Website or feed address"))
+        .labelsHidden()
+        .textFieldStyle(.roundedBorder)
+        .focused(self.typingIn, equals: self.draft.id)
+        .disabled(self.draft.isFinding)
+        .onSubmit(self.submit)
+        .onExitCommand(perform: self.cancel)
+      if self.draft.isFinding {
+        HStack(spacing: 5) {
+          ProgressView()
+            .controlSize(.mini)
+          Text("Finding feed…")
+        }
+        .foregroundStyle(.secondary)
+      } else if let problem = self.draft.problem {
+        Text(problem)
+          .foregroundStyle(.orange)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .font(.callout)
+    .padding(.vertical, 2)
+  }
+}
+
+/// The feeds being added in a topic's settings, as rows, before each is found and read: what's
+/// typed in each, whether it's being found, and why it couldn't be. They're only kept while the
+/// settings are open, as a feed's only kept once it works.
+@MainActor @Observable
+final class HostNewsFeedDrafts {
+  struct Draft: Identifiable, Equatable {
+    let id = UUID()
+    var address = ""
+    var isFinding = false
+    var problem: String?
+    /// What was tried last, which isn't tried again as the row's left, until it's changed.
+    var tried: String?
+  }
+
+  private(set) var drafts: [Draft] = []
+
+  /// A new row to type in, or the empty one there is.
+  func start() -> UUID {
+    if let empty = self.drafts.first(where: { $0.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.isFinding }) {
+      return empty.id
+    }
+    let draft = Draft()
+    self.drafts.append(draft)
+    return draft.id
+  }
+
+  func remove(_ id: UUID) {
+    self.drafts.removeAll { $0.id == id }
+  }
+
+  /// What's typed in a row, for its field.
+  func binding(for id: UUID) -> Binding<String> {
+    Binding {
+      self.drafts.first { $0.id == id }?.address ?? ""
+    } set: { typed in
+      self.type(typed, in: id)
+    }
+  }
+
+  /// Types in a row, which clears why it couldn't be found, as that was of what was there.
+  func type(_ typed: String, in id: UUID) {
+    guard let index = self.drafts.firstIndex(where: { $0.id == id }), self.drafts[index].address != typed else {
+      return
+    }
+    self.drafts[index].address = typed
+    self.drafts[index].problem = nil
+    self.drafts[index].tried = nil
+  }
+
+  /// Finds the feed typed in a row and adds it to `topic`, taking the row away, and gives it back,
+  /// or keeps why it couldn't be, for the row to say. A row with nothing typed is taken away. One
+  /// being found is left to it, as is what was tried last, unless it's tried `again`.
+  func add(_ id: UUID, to topic: HotlineServerNewsItem, host: ServerHost, again: Bool = true) async -> HotlineServerNewsFeed? {
+    guard let index = self.drafts.firstIndex(where: { $0.id == id }), !self.drafts[index].isFinding else {
+      return nil
+    }
+    let typed = self.drafts[index].address.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !typed.isEmpty else {
+      self.remove(id)
+      return nil
+    }
+    guard again || typed != self.drafts[index].tried else {
+      return nil
+    }
+    self.drafts[index].isFinding = true
+    self.drafts[index].problem = nil
+    self.drafts[index].tried = typed
+    do {
+      let feed = try await host.addNewsFeed(typed, to: topic)
+      self.remove(id)
+      return feed
+    } catch {
+      if let index = self.drafts.firstIndex(where: { $0.id == id }) {
+        self.drafts[index].isFinding = false
+        self.drafts[index].problem = error.localizedDescription
+      }
+      return nil
     }
   }
 }
