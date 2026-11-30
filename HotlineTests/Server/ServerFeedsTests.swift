@@ -698,6 +698,20 @@ struct ServerFeedsTests {
     #expect(!HotlineServerFeeds.allowsRedirect(to: try #require(URL(string: "https://192.168.1.1/x"))))
   }
 
+  @Test func aLongArticleIsMadeMarkdownToItsEnd() throws {
+    // However many tags it has, all of it, not only its start, with each heading's anchor, which
+    // a reader doesn't see, left out.
+    let paragraph = "<p>Some <em>words</em> with <a rel=\"external\" href=\"https://example.com/more\">a link</a> and <code>code</code>.</p>\n"
+    let html = "<h2 id=\"benefits\"><a class=\"anchor\" href=\"#benefits\" aria-hidden=\"true\"></a>\nBenefits</h2>\n"
+      + String(repeating: paragraph, count: 300)
+      + "<table><tr><td>Last</td></tr></table><p>The <strong>end</strong>.</p>"
+    let markdown = HotlineServerFeeds.markdown(fromHTML: html, base: URL(string: "https://example.com/post/"))
+    #expect(markdown.hasPrefix("## Benefits\n\nSome *words* with [a link](https://example.com/more) and `code`."))
+    #expect(!markdown.contains("<"))
+    #expect(!markdown.contains("#benefits"))
+    #expect(markdown.hasSuffix("The **end**."))
+  }
+
   @Test func hostileHTMLTakesNoLongerThanItIsLong() throws {
     let base = try #require(URL(string: "https://example.com/" + String(repeating: "a", count: 2_000)))
     let hostile = [

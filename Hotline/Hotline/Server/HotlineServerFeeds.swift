@@ -696,9 +696,9 @@ enum HotlineServerFeeds {
       marks.remove(at: found)
     }
 
-    /// A link's end: its words, linked, or where it goes, for none, or its words alone, for an
-    /// address that isn't the web's. One that's its own address is left as it is, as Hotline makes
-    /// addresses links.
+    /// A link's end: its words, linked, or nothing, for none, as a heading's anchor has, which a
+    /// reader doesn't see, or its words alone, for an address that isn't the web's. One that's its
+    /// own address is left as it is, as Hotline makes addresses links.
     func closeLink() {
       guard let open = link else {
         return
@@ -719,10 +719,7 @@ enum HotlineServerFeeds {
       let isAddress = length == address.count && out[start...].elementsEqual(address)
       let isPicture = length >= 2 && out[start] == 0x21 && out[start + 1] == 0x5B
       let cantBracket = length > 4_096 || out[start...].contains { $0 == 0x5B || $0 == 0x5D || $0 == 0x0A }
-      if length == 0 {
-        beforeWords()
-        out.append(contentsOf: address)
-      } else if isAddress || isPicture {
+      if length == 0 || isAddress || isPicture {
         return
       } else if cantBracket {
         // Words that can't go between brackets, with where it goes after them.
@@ -747,12 +744,17 @@ enum HotlineServerFeeds {
           continue
         }
         // A tag, when there's a ">" near enough for one, read no further than a tag can be, while
-        // there's time for reading tags, or else a "<" on its own.
+        // there's time for reading tags, or else a "<" on its own. What reading takes is its tag's
+        // length, or as much as a tag can be, for one that isn't, which only a page made to waste
+        // time has many of, so reading tags never takes more than a few passes over it in all.
         if nextClose < index {
           nextClose = bytes[index...].firstIndex(of: UInt8(ascii: ">")) ?? Int.max
         }
-        let tag = nextClose - index <= Self.tagLimit && tagBudget > 0 ? Self.tag(in: bytes, at: index) : nil
-        tagBudget -= min(Self.tagLimit, bytes.count - index)
+        var tag: (name: [UInt8], isClosing: Bool, isEmpty: Bool, attributes: [String: String], end: Int)?
+        if nextClose - index <= Self.tagLimit, tagBudget > 0 {
+          tag = Self.tag(in: bytes, at: index)
+          tagBudget -= tag.map { $0.end - index } ?? min(Self.tagLimit, bytes.count - index)
+        }
         guard let tag else {
           if skipping == nil {
             write([byte])
