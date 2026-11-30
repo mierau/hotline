@@ -140,10 +140,17 @@ enum HotlineServerFeeds {
   }
 
   /// A feed's address, or a website's, as someone types it: with https:// in front of one without
-  /// a scheme, as "blog.example.com", and http:// made https://, as nothing's fetched
+  /// a scheme, as "blog.example.com", feed:// and http:// made https://, as nothing's fetched
   /// unencrypted, then as `feedAddress` takes it, or nil when it isn't one.
   static func typedAddress(_ typed: String) -> URL? {
     var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    // A feed: address, as some sites link their feeds, is what follows it.
+    if text.lowercased().hasPrefix("feed:") {
+      text = String(text.dropFirst("feed:".count))
+      if text.hasPrefix("//") {
+        text = "https:" + text
+      }
+    }
     if text.lowercased().hasPrefix("http://") {
       text = "https://" + text.dropFirst("http://".count)
     } else if !text.contains("://") {
@@ -885,10 +892,10 @@ enum HotlineServerFeeds {
 
   // MARK: - A Website's Feed
 
-  /// The most of a web page that's read for where its feed is: its head, or this much of it.
-  static let pageHeadLimit = 512 * 1024
-  /// The most addresses tried for a website's feed.
-  static let feedCandidateLimit = 6
+  /// The most addresses tried for a website's feed, and the most links in its page kept that look
+  /// like they're to one.
+  static let feedCandidateLimit = 8
+  static let linkedFeedLimit = 5
 
   /// Whether what was fetched is a web page, by what its server says it is, or how it starts.
   static func isPage(_ body: Data, contentType: String?) -> Bool {
@@ -899,16 +906,20 @@ enum HotlineServerFeeds {
     return start.contains("<!doctype html") || start.contains("<html")
   }
 
-  /// The feeds a web page says it has, RSS or Atom, in the order it names them, by the
-  /// `<link rel="alternate">` tags in its head: from `base`, where it ended up, or its own
-  /// `<base>`, when they're relative, and with https, as nothing else is fetched.
-  static func feedLinks(inPage body: Data, at base: URL) -> [URL] {
-    let bytes = Array(body.prefix(Self.pageHeadLimit))
+  /// What a web page says of its feeds, RSS or Atom, each in the order it has them: those its
+  /// head names, by `<link rel="alternate">` tags, and links anywhere in it that look like they're
+  /// to a feed, by what they say they are or where they point, as an "RSS" link in its footer does.
+  /// From `base`, where it ended up, or its own `<base>`, when they're relative, and with https,
+  /// as nothing else is fetched.
+  static func feedLinks(inPage body: Data, at base: URL) -> (named: [URL], linked: [URL]) {
+    let bytes = Array(body.prefix(Self.sizeLimit))
     // For finding where scripts and styles end, in any case.
     let lowercased = bytes.map { $0 >= 0x41 && $0 <= 0x5A ? $0 + 0x20 : $0 }
     var base = base
-    var found: [URL] = []
+    var named: [URL] = []
+    var linked: [URL] = []
     var seen: Set<String> = []
+    var inHead = true
     var index = 0
     while index < bytes.count, let open = bytes[index...].firstIndex(of: UInt8(ascii: "<")) {
       // What's in a comment isn't the page's, nor what's in a script or a style, which can have
@@ -925,7 +936,8 @@ enum HotlineServerFeeds {
       let name = String(decoding: tag.name, as: UTF8.self)
       // The head's over at its end, or where the body starts.
       if (name == "head" && tag.isClosing) || (name == "body" && !tag.isClosing) {
-        break
+        inHead = false
+        continue
       }
       guard !tag.isClosing else {
         continue
@@ -934,24 +946,44 @@ enum HotlineServerFeeds {
         index = Self.find(lowercased, "</\(name)", from: tag.end) ?? bytes.count
         continue
       }
-      if name == "base", let href = tag.attributes["href"], let url = URL(string: href.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: base)?.absoluteURL {
+      guard let href = tag.attributes["href"], let url = URL(string: href.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: base)?.absoluteURL else {
+        continue
+      }
+      if name == "base", inHead {
         base = url
         continue
       }
-      guard name == "link",
-            tag.attributes["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("alternate") == true,
-            let type = tag.attributes["type"]?.lowercased().split(separator: ";").first?.trimmingCharacters(in: .whitespaces),
-            Self.feedTypes.contains(type),
-            let href = tag.attributes["href"],
-            let url = URL(string: href.trimmingCharacters(in: .whitespacesAndNewlines), relativeTo: base)?.absoluteURL,
-            let address = Self.typedAddress(url.absoluteString),
-            seen.insert(address.absoluteString).inserted else {
-        continue
+      let isFeedType = tag.attributes["type"]?.lowercased().split(separator: ";").first.map { Self.feedTypes.contains($0.trimmingCharacters(in: .whitespaces)) } ?? false
+      if name == "link", inHead, isFeedType, tag.attributes["rel"]?.lowercased().split(whereSeparator: \.isWhitespace).contains("alternate") == true {
+        if let address = Self.typedAddress(url.absoluteString), seen.insert(address.absoluteString).inserted {
+          named.append(address)
+        }
+      } else if name == "a", isFeedType || Self.looksLikeFeed(url), linked.count < Self.linkedFeedLimit {
+        if let address = Self.typedAddress(url.absoluteString), seen.insert(address.absoluteString).inserted {
+          linked.append(address)
+        }
       }
-      found.append(address)
     }
-    return found
+    return (named, linked)
   }
+
+  /// Whether a link looks like it's to a feed, by where it points: a feed: address, one whose path
+  /// ends in feed, rss or atom, as "/feed/", "/rss.xml", "/atom" or "/news.rss", or one that asks
+  /// for one, as "?feed=rss2" does.
+  static func looksLikeFeed(_ url: URL) -> Bool {
+    if url.scheme?.lowercased() == "feed" {
+      return true
+    }
+    let last = url.path().lowercased().split(separator: "/").last.map(String.init) ?? ""
+    if Self.feedNames.contains(last) || last.hasSuffix(".rss") || last.hasSuffix(".atom") {
+      return true
+    }
+    let query = url.query()?.lowercased() ?? ""
+    return query.contains("feed=") || query.contains("format=rss") || query.contains("format=atom")
+  }
+
+  /// The last parts of the paths feeds are usually at.
+  private static let feedNames: Set<String> = ["feed", "feeds", "rss", "rss2", "atom", "feed.xml", "rss.xml", "atom.xml", "index.xml", "rss2.xml", "feed.rss", "index.rss"]
 
   /// What a page's link to its feed says it is, for RSS or Atom.
   private static let feedTypes: Set<String> = ["application/rss+xml", "application/atom+xml", "application/rdf+xml", "application/xml", "text/xml"]

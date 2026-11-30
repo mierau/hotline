@@ -159,7 +159,7 @@ struct HostNewsTopicSheet: View {
       .disabled(!self.feeds.isEmpty)
 
       VStack(alignment: .leading, spacing: 8) {
-        HostSheetHeader(title: "Feeds", explanation: "Articles from a website’s feed come in here as it posts them. While it has feeds, only admins start threads in this topic.")
+        HostSheetHeader(title: "Feeds", explanation: "A website’s new articles come in here from its RSS or Atom feed. Add the website, and its feed is found for you. While it has feeds, only admins start threads in this topic.")
         List(selection: self.$selection) {
           ForEach(self.feeds) { feed in
             HostNewsFeedRow(feed: feed)
@@ -430,7 +430,7 @@ private struct HostNewsFeedDraftRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 3) {
-      TextField("Feed", text: self.$address, prompt: Text("Website or feed address"))
+      TextField("Feed", text: self.$address, prompt: Text("Website or RSS feed address"))
         .labelsHidden()
         .textFieldStyle(.roundedBorder)
         .focused(self.typingIn, equals: self.draft.id)

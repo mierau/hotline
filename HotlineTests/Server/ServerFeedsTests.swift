@@ -392,7 +392,7 @@ struct ServerFeedsTests {
       <link rel="alternate" type="application/rss+xml" href="javascript:alert(1)">
       </head>
       """.utf8), at: try #require(URL(string: "https://example.com/blog/")))
-    #expect(links.map(\.absoluteString) == ["https://cdn.example.com/blog/feed.xml", "https://example.com/atom.xml"])
+    #expect(links.named.map(\.absoluteString) == ["https://cdn.example.com/blog/feed.xml", "https://example.com/atom.xml"])
     // Not what's in a comment, nor a script's or a style's "<", as blogs have them.
     let blog = HotlineServerFeeds.feedLinks(inPage: Data("""
       <head><!-- <link rel="alternate" type="application/rss+xml" href="/old.xml"> -->
@@ -401,13 +401,57 @@ struct ServerFeedsTests {
       <link type="application/atom+xml" rel="alternate" href="https://blog.example.org/feed.xml" title="The Blog" />
       </head>
       """.utf8), at: try #require(URL(string: "https://blog.example.org/")))
-    #expect(blog.map(\.absoluteString) == ["https://blog.example.org/feed.xml"])
+    #expect(blog.named.map(\.absoluteString) == ["https://blog.example.org/feed.xml"])
     #expect(HotlineServerFeeds.isPage(Data("{}".utf8), contentType: "text/html; charset=utf-8"))
     #expect(!HotlineServerFeeds.isPage(Data("<rss></rss>".utf8), contentType: "application/rss+xml"))
     // Typed, a site's name, or http, is https.
     #expect(HotlineServerFeeds.typedAddress(" blog.example.com ")?.absoluteString == "https://blog.example.com")
     #expect(HotlineServerFeeds.typedAddress("HTTP://example.com/feed")?.absoluteString == "https://example.com/feed")
     #expect(HotlineServerFeeds.typedAddress("ftp://example.com/feed") == nil)
+  }
+
+  @Test func aFeedAPageLinksToIsFoundToo() async throws {
+    // Links anywhere in a page that look like they're to a feed, by where they point, or what they
+    // say they are, in the order they're in, but not what's in a script.
+    let links = HotlineServerFeeds.feedLinks(inPage: Data("""
+      <html><head><title>Shop</title></head><body>
+      <a href="/about">About</a> <a href="/blog/rss-tips.html">Tips</a>
+      <a href="/blog/rss.xml">RSS</a>
+      <a href="https://feeds.example.net/shop/feed">Subscribe</a>
+      <a href="feed://example.com/atom">Atom</a>
+      <a href="/?feed=rss2">Comments</a>
+      <a type="application/rss+xml" href="/latest">Latest</a>
+      <script>var link = '<a href="/script.rss">';</script>
+      </body></html>
+      """.utf8), at: try #require(URL(string: "https://example.com/")))
+    #expect(links.named.isEmpty)
+    #expect(links.linked.map(\.absoluteString) == [
+      "https://example.com/blog/rss.xml", "https://feeds.example.net/shop/feed", "https://example.com/atom", "https://example.com/?feed=rss2", "https://example.com/latest",
+    ])
+    #expect(HotlineServerFeeds.typedAddress("feed://example.com/rss")?.absoluteString == "https://example.com/rss")
+    #expect(HotlineServerFeeds.typedAddress("feed:https://example.com/atom")?.absoluteString == "https://example.com/atom")
+
+    // A page that only links to its feed has it added, before the usual places are tried.
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let topic = try await server.makeNewsItem(.category, named: "Shop", in: 0)
+    let page = "<html><head><title>Shop</title></head><body><footer><a href=\"/news/rss.xml\">RSS</a></footer></body></html>"
+    let feeds = FeedServer { request in
+      switch request.url?.absoluteString {
+      case "https://shop.example.com":
+        HotlineServerFeedResponse(status: 200, body: Data(page.utf8), contentType: "text/html")
+      case "https://shop.example.com/news/rss.xml":
+        HotlineServerFeedResponse(status: 200, body: Self.rss([("r1", "Sale", 1)]))
+      default:
+        HotlineServerFeedResponse(status: 404)
+      }
+    }
+    await server.setFeedFetch { try await feeds.fetch($0) }
+    let feed = try await server.addNewsFeed("shop.example.com", to: topic)
+    #expect(feed.url.absoluteString == "https://shop.example.com/news/rss.xml")
+    #expect(await feeds.requests.map { $0.url?.absoluteString } == ["https://shop.example.com", "https://shop.example.com/news/rss.xml"])
+    #expect(try await local.database.newsArticles(in: topic.id).map(\.titleText) == ["Sale"])
   }
 
   @Test func aTopicTakesArticlesFromSeveralFeedsEachCheckedOnItsOwn() async throws {

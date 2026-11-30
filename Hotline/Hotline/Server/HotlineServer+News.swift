@@ -535,16 +535,16 @@ extension HotlineServer {
   }
 
   /// Where a feed is, from an address that's been typed, and what it gave back: the address
-  /// itself, when it's a feed, or for a web page, the first feed it names that can be read, or,
-  /// when it names none, the first of the usual places on its site that's one. A feed a page names
-  /// on another site is only fetched as a redirect would be: with https, on the internet, not this
-  /// Mac or its network. Throws why it isn't a feed, or couldn't be read, or none could be found.
+  /// itself, when it's a feed, or for a web page, the first that can be read of the feeds it names
+  /// in its head, then those it links to, then the usual places on its site. One on another site
+  /// is only fetched as a redirect would be: with https, on the internet, not this Mac or its
+  /// network. Throws why it isn't a feed, or couldn't be read, or none could be found.
   private func findFeed(at url: URL) async throws -> (url: URL, response: HotlineServerFeedResponse) {
     let response = try await self.fetchFeed(url)
     let body = response.body
     let base = response.url ?? url
     let contentType = response.contentType
-    let named = try await HotlineServerWork.run { () throws -> [URL]? in
+    let page = try await HotlineServerWork.run { () throws -> (named: [URL], linked: [URL])? in
       if (try? HotlineServerFeeds.read(body)) != nil {
         return nil
       }
@@ -553,11 +553,14 @@ extension HotlineServer {
       }
       return HotlineServerFeeds.feedLinks(inPage: body, at: base)
     }
-    guard let named else {
+    guard let page else {
       return (url, response)
     }
-    let followed = named.filter { $0.host() == base.host() || HotlineServerFeeds.allowsRedirect(to: $0) }
-    let tried = followed.isEmpty ? HotlineServerFeeds.usualFeedAddresses(at: base) : followed
+    let followed = (page.named + page.linked).filter { $0.host() == base.host() || HotlineServerFeeds.allowsRedirect(to: $0) }
+    var tried: [URL] = []
+    for candidate in followed + HotlineServerFeeds.usualFeedAddresses(at: base) where !tried.contains(candidate) {
+      tried.append(candidate)
+    }
     var failure: (any Error)?
     for candidate in tried.prefix(HotlineServerFeeds.feedCandidateLimit) {
       do {
@@ -571,7 +574,8 @@ extension HotlineServer {
         failure = failure ?? error
       }
     }
-    // Why the feed the page named couldn't be read, or that it named none to be found.
+    // Why the first feed the page named, or linked to, couldn't be read, or that it had none to
+    // be found.
     throw followed.isEmpty ? HotlineServerFeedFailure.noFeedOnPage : failure ?? HotlineServerFeedFailure.noFeedOnPage
   }
 
