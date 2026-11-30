@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Hotline
@@ -330,6 +331,207 @@ struct HostNewsTests {
     #expect(browser.newPlace(in: [HostNewsRow.itemID(chess.id)]) == (games.id, 1))
     #expect(browser.newPlace(in: [article.id]) == (games.id, 1))
     #expect(browser.newPlace(in: []) == (0, nil))
+    await host.closeForTesting()
+  }
+
+  @Test func aDragGoesByTheRowItsOverAndShowsWhereItllGoBetweenThem() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
+    let label = "Hotline News Test \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: url)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: url), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    let server = try await host.prepare()
+    let games = try await host.makeNewsItem(.bundle, named: "Games", in: 0)
+    let chess = try await host.makeNewsItem(.category, named: "Chess", in: games.id)
+    _ = try await host.makeNewsItem(.category, named: "Go", in: games.id)
+    let zebra = try await host.makeNewsItem(.category, named: "Zebra", in: 0)
+    _ = try await server.database.postNewsArticle(
+      in: chess.id, replyingTo: 0, title: HotlineServerText.Said("Openings"), poster: "Ada",
+      login: nil, address: nil, flags: 0, body: HotlineServerText.Said("e4")
+    )
+    let browser = HostNewsBrowser()
+    await browser.reload(host)
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(games.id))), host: host)
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(chess.id))), host: host)
+    #expect(browser.rows.map { $0.item?.name ?? $0.article?.article.titleText ?? "?" } == ["General", "Games", "Chess", "Openings", "Go", "Zebra"])
+    // Shown 20 tall, 28 apart, so each row's edges are halfway across the 8 between them: from 96,
+    // 28 at a time, to 264.
+    for (index, row) in browser.rows.enumerated() {
+      browser.frames[row.id] = CGRect(x: 20, y: 100 + 28 * CGFloat(index), width: 380, height: 20)
+    }
+    func place(_ y: CGFloat) -> String {
+      let (row, place) = browser.dropPlace(at: CGPoint(x: 100, y: y))
+      return "\(row.map { $0.item?.name ?? $0.article?.article.titleText ?? "?" } ?? "end") \(place)"
+    }
+
+    // Each row's top half is before it, and its bottom half after, with a category's middle half
+    // into it, the space between two going to the nearer, and below them all, after everything.
+    #expect(place(50) == "General before")
+    #expect(place(109) == "General before")
+    #expect(place(111) == "General after")
+    #expect(place(122) == "General after")
+    #expect(place(126) == "Games before")
+    #expect(place(138) == "Games into")
+    #expect(place(150) == "Games after")
+    #expect(place(190) == "Openings before")
+    #expect(place(300) == "end after")
+    #expect((96..<264).allSatisfy { browser.dropPlace(at: CGPoint(x: 100, y: CGFloat($0))).row != nil })
+
+    // A line, where it'll go, from where its icon will start, 15 further in for each level from
+    // the rows' 20: after one row and before the next, the same line, between them.
+    func mark(_ y: CGFloat, moving: [HotlineServerNewsItem] = [zebra]) -> HostNewsDropTarget.Mark? {
+      browser.dragOver(CGPoint(x: 100, y: y), moving: moving)
+      return browser.drop?.mark
+    }
+    #expect(mark(111) == .line(y: 124, x: 35))
+    #expect(mark(126) == .line(y: 124, x: 35))
+    // Under an open category, first in it.
+    #expect(mark(150) == .line(y: 152, x: 50))
+    // After an open topic, under its articles, and by an article, after its topic too.
+    #expect(mark(170) == .line(y: 208, x: 50))
+    #expect(mark(190) == .line(y: 208, x: 50))
+    // After the last thing in a category, in it, and before what's after the category, out of it.
+    #expect(mark(230) == .line(y: 236, x: 50))
+    #expect(mark(240) == .line(y: 236, x: 35))
+    // Below everything, after it, at the top.
+    #expect(mark(300) == .line(y: 264, x: 35))
+    // Into a category, it lights up, but not into itself.
+    #expect(mark(138) == .row(top: 124, bottom: 152))
+    #expect(mark(138, moving: [games]) == nil)
+    #expect(browser.drop == nil)
+    browser.dragOver(CGPoint(x: 100, y: 111), moving: [zebra])
+    browser.dragEnded()
+    #expect(browser.drop == nil)
+    await host.closeForTesting()
+  }
+
+  @Test func aPressIsHeldUntilItsAClickAndAClickOnWhatsSelectedsNameRenamesIt() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
+    let label = "Hotline News Test \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: url)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: url), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    let server = try await host.prepare()
+    let games = try await host.makeNewsItem(.bundle, named: "Games", in: 0)
+    let chess = try await host.makeNewsItem(.category, named: "Chess", in: games.id)
+    _ = try await host.makeNewsItem(.category, named: "Go", in: games.id)
+    _ = try await host.makeNewsItem(.category, named: "Zebra", in: 0)
+    _ = try await server.database.postNewsArticle(
+      in: chess.id, replyingTo: 0, title: HotlineServerText.Said("Openings"), poster: "Ada",
+      login: nil, address: nil, flags: 0, body: HotlineServerText.Said("e4")
+    )
+    let browser = HostNewsBrowser()
+    await browser.reload(host)
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(games.id))), host: host)
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(chess.id))), host: host)
+    // General, Games, Chess, Openings, Go and Zebra, 20 tall and 28 apart from 100, each name 60
+    // wide past its icon, and Games's arrow at its left.
+    for (index, row) in browser.rows.enumerated() {
+      let top = 100 + 28 * CGFloat(index)
+      browser.frames[row.id] = CGRect(x: 20, y: top, width: 380, height: 20)
+      if row.item != nil {
+        browser.nameFrames[row.id] = CGRect(x: 20 + CGFloat(row.depth + 1) * 15 + 22, y: top + 2, width: 60, height: 16)
+      }
+    }
+    let rows = browser.rows
+    browser.arrowFrames[rows[1].id] = CGRect(x: 20, y: 131, width: 10, height: 14)
+    // A press goes with the row it's on, reaching halfway to the next, but not on an arrow, or below
+    // them all.
+    #expect(browser.row(at: CGPoint(x: 100, y: 122))?.id == rows[0].id)
+    #expect(browser.row(at: CGPoint(x: 100, y: 126))?.id == rows[1].id)
+    #expect(browser.row(at: CGPoint(x: 25, y: 138)) == nil)
+    #expect(browser.row(at: CGPoint(x: 100, y: 300)) == nil)
+
+    let window = NSWindow(contentRect: NSRect(x: -4000, y: 0, width: 500, height: 400), styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let dragOut = HostNewsDragOut()
+    dragOut.doubleClickInterval = 0.2
+    var selection: Set<String> = []
+    var renamed: [String] = []
+    var renaming: String?
+    dragOut.browser = browser
+    dragOut.selection = { selection }
+    dragOut.select = { selection = $0 }
+    dragOut.isRenaming = { renaming == $0 }
+    dragOut.rename = { renamed.append($0) }
+    let anchor = HostNewsDragAnchorView(frame: NSRect(x: 0, y: 0, width: 500, height: 400))
+    anchor.owner = dragOut
+    dragOut.anchor = anchor
+    dragOut.anchorFrame = CGRect(x: 0, y: 0, width: 500, height: 400)
+    window.contentView?.addSubview(anchor)
+    window.orderFrontRegardless()
+    // A press at a point in the list, from the top, as the rows are, with its release waiting, so
+    // one that's held is a click. True when it's held.
+    func press(_ point: CGPoint, count: Int = 1, flags: NSEvent.ModifierFlags = []) throws -> Bool {
+      let location = NSPoint(x: point.x, y: 400 - point.y)
+      func event(_ type: NSEvent.EventType) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+          with: type, location: location, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1
+        ))
+      }
+      NSApp.postEvent(try event(.leftMouseUp), atStart: false)
+      return dragOut.press(try event(.leftMouseDown))
+    }
+    // Long enough for a rename to start, and for the press put back to go by.
+    func settle() async throws {
+      try await Task.sleep(for: .milliseconds(400))
+    }
+    // Long enough for the press put back to go to the list, as it does before another comes.
+    func replayed() async throws {
+      try await Task.sleep(for: .milliseconds(40))
+    }
+    let generalName = CGPoint(x: 70, y: 110)
+
+    // A press on a row is held, and selects it at once, but doesn't rename what wasn't selected.
+    #expect(try press(generalName))
+    #expect(selection == [rows[0].id])
+    try await settle()
+    #expect(renamed.isEmpty)
+    // A click on the name of what's all that's selected renames it, a moment later.
+    #expect(try press(generalName))
+    try await settle()
+    #expect(renamed == [rows[0].id])
+    // Not beside its name, nor the first click of a double click, which goes to the list.
+    #expect(try press(CGPoint(x: 300, y: 110)))
+    try await settle()
+    #expect(try press(generalName))
+    try await replayed()
+    #expect(try !press(generalName, count: 2))
+    try await settle()
+    #expect(renamed == [rows[0].id])
+    // Presses on an arrow, with a key held, on an article, on a name being renamed, or below the rows
+    // go to the list as they are.
+    #expect(try !press(CGPoint(x: 25, y: 138)))
+    #expect(try !press(CGPoint(x: 100, y: 250), flags: .command))
+    #expect(try !press(CGPoint(x: 100, y: 194)))
+    renaming = rows[0].id
+    #expect(try !press(generalName))
+    renaming = nil
+    #expect(try !press(CGPoint(x: 100, y: 300)))
+    #expect(selection == [rows[0].id])
+    // The space between rows is the nearer one's.
+    #expect(try press(CGPoint(x: 300, y: 125)))
+    #expect(selection == [rows[1].id])
+    try await settle()
+    #expect(renamed == [rows[0].id])
     await host.closeForTesting()
   }
 
