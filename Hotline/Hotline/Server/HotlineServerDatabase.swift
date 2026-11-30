@@ -34,7 +34,7 @@ public actor HotlineServerDatabase {
   }
 
   /// The version the tables are at, as `user_version`.
-  static let currentVersion: Int32 = 7
+  static let currentVersion: Int32 = 8
 
   private var db: OpaquePointer?
   private var statements: [String: OpaquePointer] = [:]
@@ -606,6 +606,16 @@ public actor HotlineServerDatabase {
     ALTER TABLE bans ADD COLUMN reason TEXT;
     ALTER TABLE bans ADD COLUMN by_name TEXT;
     ALTER TABLE bans ADD COLUMN by_login TEXT;
+    """,
+    // Where each bundle and category is among those beside it, as the host arranges them, from
+    // the order of their names, as they were listed before, so nothing moves.
+    """
+    ALTER TABLE news_items ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+    UPDATE news_items SET position = (
+      SELECT ranked.place FROM (
+        SELECT id, ROW_NUMBER() OVER (PARTITION BY parent ORDER BY name COLLATE NOCASE, id) - 1 AS place FROM news_items
+      ) AS ranked WHERE ranked.id = news_items.id
+    );
     """,
   ]
 }

@@ -215,6 +215,67 @@ struct HostNewsTests {
     await host.closeForTesting()
   }
 
+  @Test func whatsDroppedGoesBesideOrIntoWhereItsDropped() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
+    let label = "Hotline News Test \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: url)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: url), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    let server = try await host.prepare()
+    let games = try await host.makeNewsItem(.bundle, named: "Games", in: 0)
+    let chess = try await host.makeNewsItem(.category, named: "Chess", in: games.id)
+    let go = try await host.makeNewsItem(.category, named: "Go", in: games.id)
+    let zebra = try await host.makeNewsItem(.category, named: "Zebra", in: 0)
+    _ = try await server.database.postNewsArticle(
+      in: chess.id, replyingTo: 0, title: HotlineServerText.Said("Openings"), poster: "Ada",
+      login: nil, address: nil, flags: 0, body: HotlineServerText.Said("e4")
+    )
+    let browser = HostNewsBrowser()
+    await browser.reload(host)
+    let general = try #require(browser.rows.first { $0.item?.name == "General" }?.item)
+    // Where it goes, as "category:place", "end" for after everything, or nil where it can't.
+    func dropping(_ moving: [HotlineServerNewsItem], _ place: HostNewsDropPlace, on item: HotlineServerNewsItem) throws -> String? {
+      let row = try #require(browser.row(HostNewsRow.itemID(item.id)))
+      return browser.destination(of: moving, dropped: place, on: row).map { "\($0.parent):\($0.index.map(String.init) ?? "end")" }
+    }
+
+    // Beside a row, at its place among what's staying.
+    #expect(try dropping([zebra], .before, on: general) == "0:0")
+    #expect(try dropping([zebra], .after, on: general) == "0:1")
+    #expect(try dropping([general], .after, on: zebra) == "0:2")
+    #expect(try dropping([zebra], .after, on: games) == "0:2")
+    // Into a category, after what's in it, but not into itself or what's in it.
+    #expect(try dropping([zebra], .into, on: games) == "\(games.id):end")
+    #expect(try dropping([games], .into, on: games) == nil)
+    #expect(browser.endIndex(in: 0, moving: [zebra]) == 2)
+
+    // Just under an open category, first in it, and beside what's in it.
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(games.id))), host: host)
+    #expect(try dropping([zebra], .after, on: games) == "\(games.id):0")
+    #expect(try dropping([zebra], .before, on: chess) == "\(games.id):0")
+    #expect(try dropping([zebra], .after, on: go) == "\(games.id):2")
+    #expect(try dropping([games], .before, on: chess) == nil)
+    // On an article, after its topic.
+    await browser.toggle(try #require(browser.row(HostNewsRow.itemID(chess.id))), host: host)
+    let article = try #require(browser.rows.first { $0.article != nil })
+    #expect(browser.destination(of: [zebra], dropped: .before, on: article).map { "\($0.parent):\($0.index ?? -1)" } == "\(games.id):1")
+
+    // Something made goes in a selected category, after what's in it, or just after a topic.
+    #expect(browser.newPlace(in: [HostNewsRow.itemID(games.id)]) == (games.id, nil))
+    #expect(browser.newPlace(in: [HostNewsRow.itemID(chess.id)]) == (games.id, 1))
+    #expect(browser.newPlace(in: [article.id]) == (games.id, 1))
+    #expect(browser.newPlace(in: []) == (0, nil))
+    await host.closeForTesting()
+  }
+
   @Test func theNewsPageBrowsesAndTidiesNewsWhileTheServerIsOff() async throws {
     let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
     let label = "Hotline News Test \(UUID())"
@@ -245,8 +306,8 @@ struct HostNewsTests {
       )
     }
 
-    // A level at a time, as each opens: the top, sorted by name, then what's in Games, then
-    // Chess's threads, newest first, each with its replies under it once it's open.
+    // A level at a time, as each opens: the top, in the order it's arranged, then what's in
+    // Games, then Chess's threads, newest first, each with its replies under it once it's open.
     let browser = HostNewsBrowser()
     await browser.reload(host)
     func shown() -> [String] {
@@ -254,17 +315,17 @@ struct HostNewsTests {
         String(repeating: "  ", count: row.depth) + (row.item?.name ?? row.article?.article.titleText ?? "?")
       }
     }
-    #expect(shown() == ["Games", "General"])
+    #expect(shown() == ["General", "Games"])
     await browser.toggle(try #require(browser.row(HostNewsRow.itemID(games.id))), host: host)
-    #expect(shown() == ["Games", "  Chess", "General"])
+    #expect(shown() == ["General", "Games", "  Chess"])
     await browser.toggle(try #require(browser.row(HostNewsRow.itemID(chess.id))), host: host)
-    #expect(shown() == ["Games", "  Chess", "    Move 3", "    Move 1", "General"])
+    #expect(shown() == ["General", "Games", "  Chess", "    Move 3", "    Move 1"])
     let first = try #require(browser.rows.first { $0.article?.article.number == 1 })
     #expect(first.opens)
     await browser.toggle(first, host: host)
-    #expect(shown() == ["Games", "  Chess", "    Move 3", "    Move 1", "      Move 2", "General"])
+    #expect(shown() == ["General", "Games", "  Chess", "    Move 3", "    Move 1", "      Move 2"])
     await browser.toggle(try #require(browser.rows.first { $0.article?.article.number == 2 }), host: host)
-    #expect(shown().suffix(3) == ["      Move 2", "        Move 4", "General"])
+    #expect(shown().suffix(2) == ["      Move 2", "        Move 4"])
 
     // Every category, for Move To, and what's in what.
     #expect(browser.categories.map(\.path) == [["Games"]])
@@ -279,20 +340,19 @@ struct HostNewsTests {
     // What's open stays open as it's renamed, and moved.
     let renamed = try await host.renameNewsItem(chess, to: "Chess Club")
     await browser.reload(host)
-    #expect(shown().prefix(3) == ["Games", "  Chess Club", "    Move 3"])
+    #expect(shown().prefix(4) == ["General", "Games", "  Chess Club", "    Move 3"])
     try await host.moveNewsItems([renamed], into: 0)
     await browser.reload(host)
-    #expect(shown().first == "Chess Club")
-    #expect(shown().contains("Games"))
+    #expect(shown().prefix(4) == ["General", "Games", "Chess Club", "  Move 3"])
     #expect(browser.rows.first { $0.item?.id == games.id }?.opens == false)
 
     // An article goes with its replies, and a category with what's in it.
     try await host.deleteNewsArticles([(renamed.id, 1)])
     await browser.reload(host)
-    #expect(shown() == ["Chess Club", "  Move 3", "Games", "General"])
+    #expect(shown() == ["General", "Games", "Chess Club", "  Move 3"])
     try await host.deleteNewsItems([games])
     await browser.reload(host)
-    #expect(shown() == ["Chess Club", "  Move 3", "General"])
+    #expect(shown() == ["General", "Chess Club", "  Move 3"])
     #expect(browser.categories.isEmpty)
 
     // A topic's feed, set up and checked while it's off, as a test's server fetches it.

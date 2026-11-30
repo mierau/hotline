@@ -14,9 +14,11 @@ struct HostNewsPage: View {
   /// What's being renamed where it's shown, and the name it's being given.
   @State private var renaming: String?
   @State private var name = ""
-  /// What's being made, from New Category or New Topic, and the category it goes in, or 0.
+  /// What's being made, from New Category or New Topic, the category it goes in, or 0, and where
+  /// among what's there, or after it all for nil.
   @State private var making: HotlineServerNewsItem.Kind?
   @State private var makingIn: Int64 = 0
+  @State private var makingAt: Int?
   /// What's being asked about deleting.
   @State private var deleting: [HostNewsRow] = []
   /// The article being read, and the topic whose feed is being set up.
@@ -133,7 +135,8 @@ struct HostNewsPage: View {
   // MARK: - Browser
 
   /// Everything in the news, a level at a time, as each is opened, on a card, as the board's posts
-  /// are. Something dropped on its empty space goes to the top.
+  /// are. Something dropped on a row goes before or after it, or into it, for a category, and on
+  /// its empty space, after everything at the top.
   private var list: some View {
     List(selection: self.$selection) {
       ForEach(self.browser.rows) { row in
@@ -143,8 +146,8 @@ struct HostNewsPage: View {
           self.finishRenaming(row)
         } cancelRenaming: {
           self.renaming = nil
-        } drop: { ids in
-          self.drop(ids, into: row.dropTarget)
+        } drop: { ids, place in
+          self.drop(ids, place, on: row)
         }
         .tag(row.id)
         // Without lines between them, as an outline in the Finder and the server window has.
@@ -175,7 +178,10 @@ struct HostNewsPage: View {
       self.startRenaming() ? .handled : .ignored
     }
     .dropDestination(for: String.self) { ids, _ in
-      _ = self.drop(ids, into: 0)
+      let items = self.dragged(ids)
+      if !items.isEmpty {
+        self.move(items, into: 0, at: self.browser.endIndex(in: 0, moving: items))
+      }
     }
   }
 
@@ -193,6 +199,11 @@ struct HostNewsPage: View {
       Button("New Topic") {
         self.startMaking(.category, in: 0)
       }
+      Divider()
+      Button("Sort by Name") {
+        self.sort(0)
+      }
+      .disabled((self.browser.items[0] ?? []).count < 2)
     } else {
       if rows.count == 1, let row = rows.first {
         if let item = row.item {
@@ -216,6 +227,13 @@ struct HostNewsPage: View {
       }
       if !items.isEmpty, items.count == rows.count {
         self.moveMenu(for: items)
+        // The level they're in, when they're all in one.
+        if let parent = items.first?.parent, items.allSatisfy({ $0.parent == parent }) {
+          Button("Sort by Name") {
+            self.sort(parent)
+          }
+          .disabled((self.browser.items[parent] ?? []).count < 2)
+        }
       }
       if rows.count == 1, let topic = items.first, topic.kind == .category {
         Divider()
@@ -278,10 +296,14 @@ struct HostNewsPage: View {
     }
   }
 
-  /// Making a category or topic, in `parent`, or for nil, where what's selected is: in it, for a
-  /// category, and beside it, for anything else, or at the top.
+  /// Making a category or topic, in `parent`, after what's there, or for nil, where what's selected
+  /// is: in it, for a category, and just after it, for anything else, or at the top.
   private func startMaking(_ kind: HotlineServerNewsItem.Kind, in parent: Int64? = nil) {
-    self.makingIn = parent ?? self.browser.placeForNew(in: self.selection)
+    if let parent {
+      (self.makingIn, self.makingAt) = (parent, nil)
+    } else {
+      (self.makingIn, self.makingAt) = self.browser.newPlace(in: self.selection)
+    }
     self.making = kind
   }
 
@@ -297,9 +319,10 @@ struct HostNewsPage: View {
 
   private func make(_ kind: HotlineServerNewsItem.Kind, named name: String) {
     let parent = self.makingIn
+    let index = self.makingAt
     Task {
       do {
-        let item = try await self.host.makeNewsItem(kind, named: name, in: parent)
+        let item = try await self.host.makeNewsItem(kind, named: name, in: parent, at: index)
         // Shown where it went, and selected.
         if parent != 0 {
           self.browser.open(HostNewsRow.itemID(parent))
@@ -349,10 +372,10 @@ struct HostNewsPage: View {
     }
   }
 
-  private func move(_ items: [HotlineServerNewsItem], into parent: Int64) {
+  private func move(_ items: [HotlineServerNewsItem], into parent: Int64, at index: Int? = nil) {
     Task {
       do {
-        try await self.host.moveNewsItems(items, into: parent)
+        try await self.host.moveNewsItems(items, into: parent, at: index)
       } catch {
         self.problem = (items.count == 1 ? "“\(items[0].name)” couldn't be moved" : "Not everything could be moved", error.localizedDescription)
       }
@@ -364,17 +387,38 @@ struct HostNewsPage: View {
     }
   }
 
-  /// What's dropped, by its rows, moved into `parent`: all that's selected, when what was dragged
-  /// is, as in the Finder.
-  private func drop(_ ids: [String], into parent: Int64) -> Bool {
+  /// What's dropped on a row, moved where that says: before or after it, or into it, for a
+  /// category. Into itself, or what's in it, it goes nowhere.
+  private func drop(_ ids: [String], _ place: HostNewsDropPlace, on row: HostNewsRow) {
+    let items = self.dragged(ids)
+    guard !items.isEmpty else {
+      return
+    }
+    guard let destination = self.browser.destination(of: items, dropped: place, on: row) else {
+      NSSound.beep()
+      return
+    }
+    self.move(items, into: destination.parent, at: destination.index)
+  }
+
+  /// The categories and topics dragged, by their rows: all that's selected, when what was dragged
+  /// is, as in the Finder, in the order they're shown.
+  private func dragged(_ ids: [String]) -> [HotlineServerNewsItem] {
     let dragged = Set(ids)
     let moving = dragged.isSubset(of: self.selection) ? self.selection : dragged
-    let items = self.browser.rows(moving).compactMap(\.item)
-    guard !items.isEmpty else {
-      return false
+    return self.browser.rows(moving).compactMap(\.item)
+  }
+
+  /// Puts what's in a category, or at the top for 0, in order by name.
+  private func sort(_ parent: Int64) {
+    Task {
+      do {
+        try await self.host.sortNewsItems(in: parent)
+      } catch {
+        self.problem = ("The news couldn't be sorted", error.localizedDescription)
+      }
+      await self.browser.reload(self.host)
     }
-    self.move(items, into: parent)
-    return true
   }
 
   private func checkFeed(_ topic: HotlineServerNewsItem) {
@@ -485,17 +529,13 @@ struct HostNewsRow: Identifiable, Equatable {
   var articlePlace: (topic: Int64, number: Int64)? {
     self.article.map { ($0.topic.id, $0.article.number) }
   }
+}
 
-  /// The category what's dropped on it goes into: its own, for a category, and otherwise the one
-  /// it's in, as in the Finder.
-  var dropTarget: Int64 {
-    switch self.content {
-    case .item(let item):
-      item.kind == .bundle ? item.id : item.parent
-    case .article(_, let topic):
-      topic.parent
-    }
-  }
+/// Where something dragged onto a row goes: before it, after it, or into it, for a category.
+enum HostNewsDropPlace: Equatable {
+  case before
+  case after
+  case into
 }
 
 /// A category, by the names on the way to it, its own last, as Move To lists them.
@@ -575,13 +615,71 @@ final class HostNewsBrowser {
     self.rows.filter { ids.contains($0.id) }
   }
 
-  /// Where something made goes, for what's selected: in it, for one category, beside it, for one
-  /// topic or article, and otherwise at the top.
+  /// The category something made goes in, for what's selected, as `newPlace(in:)` has it.
   func placeForNew(in selection: Set<String>) -> Int64 {
+    self.newPlace(in: selection).parent
+  }
+
+  /// Where something made goes, for what's selected: in one category, after what's in it, just
+  /// after one topic, or an article's topic, and otherwise after everything at the top.
+  func newPlace(in selection: Set<String>) -> (parent: Int64, index: Int?) {
     guard selection.count == 1, let id = selection.first, let row = self.row(id) else {
-      return 0
+      return (0, nil)
     }
-    return row.dropTarget
+    let beside: HotlineServerNewsItem
+    switch row.content {
+    case .item(let item) where item.kind == .bundle:
+      return (item.id, nil)
+    case .item(let item):
+      beside = item
+    case .article(_, let topic):
+      beside = topic
+    }
+    let index = (self.items[beside.parent] ?? []).firstIndex { $0.id == beside.id }
+    return (beside.parent, index.map { $0 + 1 })
+  }
+
+  /// Where what's being moved goes, dropped `place` on `row`: into a category, after what's in it,
+  /// or first in one that's open, dropped just under it, and otherwise beside the row, before or
+  /// after it, at its place among what's there that isn't being moved. On an article, it goes
+  /// after the article's topic. Nil where it can't go: into itself, or what's in it.
+  func destination(of moving: [HotlineServerNewsItem], dropped place: HostNewsDropPlace, on row: HostNewsRow) -> (parent: Int64, index: Int?)? {
+    let target: HotlineServerNewsItem
+    var place = place
+    switch row.content {
+    case .item(let item):
+      target = item
+    case .article(_, let topic):
+      target = topic
+      place = .after
+    }
+    let parent: Int64
+    var index: Int?
+    if target.kind == .bundle, place == .into {
+      parent = target.id
+    } else if target.kind == .bundle, place == .after, row.item != nil, row.opens, row.isOpen {
+      parent = target.id
+      index = 0
+    } else {
+      parent = target.parent
+      let movingIDs = Set(moving.map(\.id))
+      let beside = self.items[parent] ?? []
+      guard let at = beside.firstIndex(where: { $0.id == target.id }) else {
+        return nil
+      }
+      let staying = beside[..<at].filter { !movingIDs.contains($0.id) }.count
+      index = staying + (place == .after && !movingIDs.contains(target.id) ? 1 : 0)
+    }
+    guard !moving.contains(where: { self.category(parent, isWithin: $0) }) else {
+      return nil
+    }
+    return (parent, index)
+  }
+
+  /// The place after everything in a category, or at the top for 0, that isn't being moved.
+  func endIndex(in parent: Int64, moving: [HotlineServerNewsItem]) -> Int {
+    let movingIDs = Set(moving.map(\.id))
+    return (self.items[parent] ?? []).filter { !movingIDs.contains($0.id) }.count
   }
 
   /// Whether a category is `item`, or in it, by the names on the way to each.
@@ -654,8 +752,9 @@ final class HostNewsBrowser {
 
 /// A row in the News page's browser, drawn as the server window's news are: further in for each
 /// level, with a chevron for what opens, the category or topic icon, its name, and on the right,
-/// how much is in it, or for an article, who posted it beside its title, and when. A category's
-/// row takes what's dropped on it, and anything else's goes where it is. Renaming, its name's a
+/// how much is in it, or for an article, who posted it beside its title, and when. What's dragged
+/// over it goes before or after it, by which half it's over, shown with a line where it'll go, or
+/// for a category, into it, over its middle, shown by the row lighting up. Renaming, its name's a
 /// field.
 private struct HostNewsRowView: View {
   let row: HostNewsRow
@@ -664,9 +763,10 @@ private struct HostNewsRowView: View {
   let toggle: () -> Void
   let finishRenaming: () -> Void
   let cancelRenaming: () -> Void
-  let drop: ([String]) -> Bool
+  let drop: ([String], HostNewsDropPlace) -> Void
 
-  @State private var isTargeted = false
+  /// Where what's being dragged over it would go.
+  @State private var dropPlace: HostNewsDropPlace?
 
   /// How far in each level is, as the server window has it.
   private static let indent: CGFloat = 15
@@ -739,17 +839,70 @@ private struct HostNewsRowView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .contentShape(.rect)
     .background {
-      if self.isTargeted {
+      if self.dropPlace == .into {
         RoundedRectangle(cornerRadius: 5, style: .continuous)
           .fill(Color.accentColor.opacity(0.18))
       }
     }
-    .modifier(HostNewsDrag(id: self.row.item == nil ? nil : self.row.id))
-    .dropDestination(for: String.self) { ids, _ in
-      self.drop(ids)
-    } isTargeted: { targeted in
-      self.isTargeted = targeted
+    .overlay(alignment: self.dropPlace == .before ? .top : .bottom) {
+      if let place = self.dropPlace, place != .into, self.row.item != nil {
+        HostNewsInsertionLine()
+          .padding(.leading, self.lineIndent(for: place))
+      }
     }
+    .modifier(HostNewsDrag(id: self.row.item == nil ? nil : self.row.id))
+    .dropDestination(for: String.self) { ids, session in
+      let place = self.place(at: session.location, in: session.size)
+      self.dropPlace = nil
+      self.drop(ids, place)
+    }
+    .onDropSessionUpdated { session in
+      switch session.phase {
+      case .entering, .active:
+        self.dropPlace = self.place(at: session.location, in: session.size)
+      default:
+        self.dropPlace = nil
+      }
+    }
+  }
+
+  /// Where something dropped at `location` goes: over a category's top or bottom quarter, before
+  /// or after it, and over its middle, into it; over any other row's top or bottom half, before or
+  /// after it; and over an article, after its topic.
+  private func place(at location: CGPoint, in size: CGSize) -> HostNewsDropPlace {
+    guard let item = self.row.item else {
+      return .after
+    }
+    let fraction = location.y / max(size.height, 1)
+    if item.kind == .bundle {
+      return fraction < 0.25 ? .before : fraction > 0.75 ? .after : .into
+    }
+    return fraction < 0.5 ? .before : .after
+  }
+
+  /// How far in the line where it'll go starts: at the level it'll be at, under where an icon
+  /// there starts, which for under an open category is the first thing in it.
+  private func lineIndent(for place: HostNewsDropPlace) -> CGFloat {
+    let goesInside = place == .after && self.row.item?.kind == .bundle && self.row.opens && self.row.isOpen
+    return CGFloat(self.row.depth + (goesInside ? 1 : 0)) * Self.indent + Self.indent
+  }
+}
+
+/// Where something dragged will go, between rows: a line, from a ring at its start, as the Finder
+/// draws it.
+private struct HostNewsInsertionLine: View {
+  var body: some View {
+    HStack(spacing: 0) {
+      Circle()
+        .strokeBorder(Color.accentColor, lineWidth: 2)
+        .frame(width: 7, height: 7)
+      Rectangle()
+        .fill(Color.accentColor)
+        .frame(height: 2)
+    }
+    .frame(height: 7)
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
   }
 }
 

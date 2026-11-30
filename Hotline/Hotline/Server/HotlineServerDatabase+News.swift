@@ -4,9 +4,10 @@ import Foundation
 /// News: bundles and categories, a row each under their parent, 0 at the top, and categories'
 /// articles, numbered in each, from 1, and never numbered the same again.
 extension HotlineServerDatabase {
-  /// What's in a bundle, or at the top of the news for 0, sorted by name, with how much is in each.
+  /// What's in a bundle, or at the top of the news for 0, in the order the host's arranged it,
+  /// with how much is in each.
   public func newsItems(in parent: Int64) throws -> [HotlineServerNewsItem] {
-    try self.rows("\(Self.newsItemSelect) WHERE n.parent = ?1 ORDER BY n.name COLLATE NOCASE, n.id", [.integer(parent)]) { row in
+    try self.rows("\(Self.newsItemSelect) WHERE n.parent = ?1 ORDER BY n.position, n.id", [.integer(parent)]) { row in
       Self.newsItem(from: row)
     }.compactMap { $0 }
   }
@@ -24,11 +25,11 @@ extension HotlineServerDatabase {
     }.first ?? (0, 0, 0)
   }
 
-  /// Makes a bundle or category in `parent`, a bundle, or the top for 0. Throws `newsItemExists`
-  /// when something there has that name, in any case, `noSuchNewsItem` when `parent` has gone, and
-  /// `newsFull` when it, or the news, holds as much as a server keeps, all as it's made, so nothing
-  /// done meanwhile can get past them.
-  func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, at date: Date = .now) throws -> HotlineServerNewsItem {
+  /// Makes a bundle or category in `parent`, a bundle, or the top for 0, at `index` among what's
+  /// there, or after it all for nil. Throws `newsItemExists` when something there has that name,
+  /// in any case, `noSuchNewsItem` when `parent` has gone, and `newsFull` when it, or the news,
+  /// holds as much as a server keeps, all as it's made, so nothing done meanwhile can get past them.
+  func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, index: Int? = nil, at date: Date = .now) throws -> HotlineServerNewsItem {
     self.newsVersion &+= 1
     var item: HotlineServerNewsItem?
     try self.transaction {
@@ -41,7 +42,16 @@ extension HotlineServerDatabase {
       guard inParent < HotlineServer.newsItemsPerBundle, try self.countNewsItems() < HotlineServer.newsItemsLimit else {
         throw Failure.newsFull
       }
-      item = try self.writeNewsItem(kind, named: name, in: parent, at: date)
+      // After everything there, however they've been numbered, then put in its place.
+      let order = try self.newsOrder(in: parent)
+      let end = try self.rows("SELECT COALESCE(MAX(position) + 1, 0) FROM news_items WHERE parent = ?1", [.integer(parent)]) { $0.int64(0) }.first ?? 0
+      let made = try self.writeNewsItem(kind, named: name, in: parent, position: end, at: date)
+      if let index, index < order.count {
+        var arranged = order
+        arranged.insert(made.id, at: max(0, index))
+        try self.number(arranged)
+      }
+      item = made
     }
     guard let item else {
       throw Failure.noSuchNewsItem
@@ -49,14 +59,15 @@ extension HotlineServerDatabase {
     return item
   }
 
-  /// Writes a bundle or category, in a transaction already going.
-  private func writeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, at date: Date) throws -> HotlineServerNewsItem {
+  /// Writes a bundle or category, at `position` among what's beside it, in a transaction already
+  /// going.
+  private func writeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, position: Int64, at date: Date) throws -> HotlineServerNewsItem {
     var random = SystemRandomNumberGenerator()
     let guid = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &random) })
     do {
       try self.run(
-        "INSERT INTO news_items (parent, kind, name, name_key, guid, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        [.integer(parent), .integer(kind.rawValue), .text(name), .text(Self.newsKey(for: name)), .blob(guid), .double(date.timeIntervalSince1970)]
+        "INSERT INTO news_items (parent, kind, name, name_key, guid, created, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        [.integer(parent), .integer(kind.rawValue), .text(name), .text(Self.newsKey(for: name)), .blob(guid), .double(date.timeIntervalSince1970), .integer(position)]
       )
     } catch Failure.sqlite(let code, _) where code & 0xFF == 19 {
       // SQLITE_CONSTRAINT: the name's taken.
@@ -152,8 +163,8 @@ extension HotlineServerDatabase {
     return item
   }
 
-  /// Moves a bundle or category, with everything in it, into a bundle, or to the top for 0, giving
-  /// it back as it is now. Throws `noSuchNewsItem` when either's gone, or where it's going isn't a
+  /// Moves a bundle or category, with everything in it, into a bundle, or to the top for 0, after
+  /// what's there, giving it back as it is now. Throws `noSuchNewsItem` when either's gone, or where it's going isn't a
   /// bundle, `newsMoveInside` for a bundle going into itself or what's in it, `newsTooDeep` when
   /// what's in it would go deeper than news goes, `newsFull` when there's no room there, and
   /// `newsItemExists` when something there has its name, in any case, all as it's moved, so
@@ -185,7 +196,10 @@ extension HotlineServerDatabase {
         throw Failure.newsFull
       }
       do {
-        try self.run("UPDATE news_items SET parent = ?2 WHERE id = ?1", [.integer(id), .integer(parent)])
+        try self.run(
+          "UPDATE news_items SET parent = ?2, position = (SELECT COALESCE(MAX(position) + 1, 0) FROM news_items WHERE parent = ?2) WHERE id = ?1",
+          [.integer(id), .integer(parent)]
+        )
       } catch Failure.sqlite(let code, _) where code & 0xFF == 19 {
         throw Failure.newsItemExists
       }
@@ -195,6 +209,52 @@ extension HotlineServerDatabase {
       throw Failure.noSuchNewsItem
     }
     return moved
+  }
+
+  /// Puts bundles and categories that are in `parent` at `index` among the others there, in the
+  /// order given, as one change. Any that aren't there are passed over.
+  func placeNewsItems(_ ids: [Int64], in parent: Int64, at index: Int) throws {
+    self.newsVersion &+= 1
+    try self.transaction {
+      let order = try self.newsOrder(in: parent)
+      let there = Set(order)
+      let placing = ids.filter { there.contains($0) }
+      let placingSet = Set(placing)
+      var arranged = order.filter { !placingSet.contains($0) }
+      arranged.insert(contentsOf: placing, at: min(max(0, index), arranged.count))
+      try self.number(arranged)
+    }
+  }
+
+  /// Puts what's in a bundle, or at the top for 0, in order by name, as the Finder sorts names.
+  func sortNewsItems(in parent: Int64) throws {
+    self.newsVersion &+= 1
+    try self.transaction {
+      let named = try self.rows("SELECT id, name FROM news_items WHERE parent = ?1 ORDER BY position, id", [.integer(parent)]) { row in
+        (id: row.int64(0), name: row.text(1) ?? "")
+      }
+      let sorted = named.enumerated().sorted { first, second in
+        switch first.element.name.localizedStandardCompare(second.element.name) {
+        case .orderedAscending: true
+        case .orderedDescending: false
+        case .orderedSame: first.offset < second.offset
+        }
+      }
+      try self.number(sorted.map(\.element.id))
+    }
+  }
+
+  /// What's in a bundle, or at the top for 0, in order, by id.
+  private func newsOrder(in parent: Int64) throws -> [Int64] {
+    try self.rows("SELECT id FROM news_items WHERE parent = ?1 ORDER BY position, id", [.integer(parent)]) { $0.int64(0) }
+  }
+
+  /// Numbers bundles and categories beside each other in the order given, in a transaction
+  /// already going.
+  private func number(_ ids: [Int64]) throws {
+    for (position, id) in ids.enumerated() {
+      try self.run("UPDATE news_items SET position = ?2 WHERE id = ?1 AND position != ?2", [.integer(id), .integer(Int64(position))])
+    }
   }
 
   // MARK: - Articles
@@ -552,6 +612,8 @@ extension HotlineServerDatabase {
     let posts: Int64
     let deletes: Int64
     let nextArticle: Int64
+    /// Where it was among what was beside it, or 0 from a server that kept them by name.
+    let position: Int64
   }
 
   /// An article read from another server's database, in the category it had there.
@@ -571,7 +633,10 @@ extension HotlineServerDatabase {
     guard tables.contains("news_items") else {
       return ([], [])
     }
-    let read = try Self.select("SELECT id, parent, kind, name, guid, posts, deletes, next_article FROM news_items ORDER BY id LIMIT \(HotlineServer.newsItemsLimit * 2)", on: db) { row -> NewsItemCopy? in
+    // Where each was among the others, from a server that arranged them.
+    let columns = Set(try Self.select("SELECT name FROM pragma_table_info('news_items')", on: db) { $0.text(0) }.compactMap { $0 })
+    let position = columns.contains("position") ? "position" : "0"
+    let read = try Self.select("SELECT id, parent, kind, name, guid, posts, deletes, next_article, \(position) FROM news_items ORDER BY id LIMIT \(HotlineServer.newsItemsLimit * 2)", on: db) { row -> NewsItemCopy? in
       guard let kind = HotlineServerNewsItem.Kind(rawValue: row.int64(2)), row.int64(0) > 0 else {
         return nil
       }
@@ -583,7 +648,7 @@ extension HotlineServerDatabase {
       return NewsItemCopy(
         id: row.int64(0), parent: row.int64(1), kind: kind, name: name, guid: guid,
         posts: max(1, min(row.int64(5), Int64(UInt32.max))), deletes: max(1, min(row.int64(6), Int64(UInt32.max))),
-        nextArticle: max(1, min(row.int64(7), Int64(UInt32.max)))
+        nextArticle: max(1, min(row.int64(7), Int64(UInt32.max))), position: row.int64(8)
       )
     }.compactMap { $0 }
     let seen = Dictionary(read.map { ($0.id, 1) }, uniquingKeysWith: +)
@@ -732,12 +797,33 @@ extension HotlineServerDatabase {
       highest[copy.category] = max(highest[copy.category] ?? 0, copy.article.number)
     }
     var ids: [Int64: Int64] = [0: 0]
-    // Parents before what's in them, as they were kept.
+    // Parents before what's in them, as they were kept, each where it was among the others, or
+    // by name, from a server that kept them that way.
+    var beside: [Int64: [NewsItemCopy]] = [:]
+    for item in items {
+      beside[item.parent, default: []].append(item)
+    }
+    var positions: [Int64: Int64] = [:]
+    for (_, those) in beside {
+      let arranged = those.sorted { first, second in
+        if first.position != second.position {
+          return first.position < second.position
+        }
+        switch first.name.localizedCaseInsensitiveCompare(second.name) {
+        case .orderedAscending: return true
+        case .orderedDescending: return false
+        case .orderedSame: return first.id < second.id
+        }
+      }
+      for (position, item) in arranged.enumerated() {
+        positions[item.id] = Int64(position)
+      }
+    }
     for item in items {
       guard let parent = ids[item.parent] else {
         continue
       }
-      let made = try self.writeNewsItem(item.kind, named: item.name, in: parent, at: .now)
+      let made = try self.writeNewsItem(item.kind, named: item.name, in: parent, position: positions[item.id] ?? 0, at: .now)
       ids[item.id] = made.id
       try self.run(
         "UPDATE news_items SET guid = ?2, posts = ?3, deletes = ?4, next_article = ?5 WHERE id = ?1",

@@ -99,6 +99,65 @@ struct ServerStorageTests {
     }
   }
 
+  @Test func newsKeepsItsOrderAsAnOlderServerIsUpdated() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    do {
+      // Made out of order by name, as an older server listed them by name anyway.
+      let database = try HotlineServerDatabase(url: url)
+      let games = try await database.makeNewsItem(.bundle, named: "Games", in: 0)
+      _ = try await database.makeNewsItem(.category, named: "Chess", in: games.id)
+      _ = try await database.makeNewsItem(.category, named: "backgammon", in: games.id)
+      _ = try await database.makeNewsItem(.category, named: "Announcements", in: 0)
+      await database.close()
+    }
+    // As a server from before they were arranged left it: no places, a version back.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
+    #expect(sqlite3_exec(db, "ALTER TABLE news_items DROP COLUMN position; PRAGMA user_version = 7", nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+
+    // In the order it was listed in, by name in any case, with what's made after it, after.
+    let updated = try HotlineServerDatabase(url: url)
+    let top = try await updated.newsItems(in: 0)
+    #expect(top.map(\.name) == ["Announcements", "Games", "General"])
+    let games = try #require(top.first { $0.name == "Games" })
+    #expect(try await updated.newsItems(in: games.id).map(\.name) == ["backgammon", "Chess"])
+    _ = try await updated.makeNewsItem(.category, named: "About", in: 0)
+    #expect(try await updated.newsItems(in: 0).map(\.name) == ["Announcements", "Games", "General", "About"])
+  }
+
+  @Test func aBackupKeepsTheNewsInOrderOrByNameFromAnOlderServer() async throws {
+    let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(component: "Server.sqlite")
+    do {
+      let database = try HotlineServerDatabase(url: url)
+      let games = try await database.makeNewsItem(.bundle, named: "Games", in: 0)
+      _ = try await database.makeNewsItem(.category, named: "Chess", in: games.id)
+      _ = try await database.makeNewsItem(.category, named: "Backgammon", in: games.id)
+      _ = try await database.makeNewsItem(.category, named: "Announcements", in: 0, index: 0)
+      await database.close()
+    }
+    let arranged = try HotlineServerDatabase(url: nil)
+    try await arranged.insert(try HotlineServerDatabase.readUntrusted(url))
+    let top = try await arranged.newsItems(in: 0)
+    #expect(top.map(\.name) == ["Announcements", "General", "Games"])
+    #expect(try await arranged.newsItems(in: try #require(top.last).id).map(\.name) == ["Chess", "Backgammon"])
+
+    // From a server that kept them by name, by name.
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK)
+    #expect(sqlite3_exec(db, "ALTER TABLE news_items DROP COLUMN position; PRAGMA user_version = 7", nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+    let byName = try HotlineServerDatabase(url: nil)
+    try await byName.insert(try HotlineServerDatabase.readUntrusted(url))
+    let named = try await byName.newsItems(in: 0)
+    #expect(named.map(\.name) == ["Announcements", "Games", "General"])
+    #expect(try await byName.newsItems(in: try #require(named.first { $0.name == "Games" }).id).map(\.name) == ["Backgammon", "Chess"])
+  }
+
   @Test func dataFromANewerHotlineIsLeftAlone() async throws {
     let folder = FileManager.default.temporaryDirectory.appending(component: "Server-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }

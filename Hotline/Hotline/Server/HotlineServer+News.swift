@@ -357,10 +357,10 @@ extension HotlineServer {
   // MARK: - For the App
 
   /// Makes a category, which the protocol calls a bundle, or a topic, which it calls a category,
-  /// in a bundle, or at the top for 0, as the server's host can, by a name tidied as anyone's is,
-  /// noting it, and gives it back.
+  /// in a bundle, or at the top for 0, at `index` among what's there, or after it all for nil, as
+  /// the server's host can, by a name tidied as anyone's is, noting it, and gives it back.
   @discardableResult
-  public func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named typed: String, in parent: Int64) async throws -> HotlineServerNewsItem {
+  public func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named typed: String, in parent: Int64, at index: Int? = nil) async throws -> HotlineServerNewsItem {
     let name = try Self.newsName(typed).get()
     let place = try await self.newsBundlePath(parent)
     guard place.count + 1 <= Self.newsDepthLimit else {
@@ -371,7 +371,7 @@ extension HotlineServer {
     }
     let item: HotlineServerNewsItem
     do {
-      item = try await self.database.makeNewsItem(kind, named: name, in: parent)
+      item = try await self.database.makeNewsItem(kind, named: name, in: parent, index: index)
     } catch {
       throw Self.newsEditFailure(error, name: name)
     }
@@ -404,9 +404,11 @@ extension HotlineServer {
   }
 
   /// Moves categories and topics, with everything in them, into a category, or to the top for 0,
-  /// as the server's host can, noting each. It stops at the first that can't go, saying why, with
-  /// those before it moved. Clients see them where they are when they next list them.
-  public func moveNewsItems(_ items: [HotlineServerNewsItem], into parent: Int64) async throws {
+  /// as the server's host can, noting each that changes places, after what's there, or at `index`
+  /// among what's there that isn't being moved, in the order given, which arranges those already
+  /// there. It stops at the first that can't go, saying why, with those before it moved. Clients
+  /// see them where they are when they next list them.
+  public func moveNewsItems(_ items: [HotlineServerNewsItem], into parent: Int64, at index: Int? = nil) async throws {
     let place = try await self.newsBundlePath(parent)
     for item in items {
       guard let current = try await self.database.newsItem(id: item.id), let path = try await self.database.newsPath(of: item.id) else {
@@ -425,6 +427,16 @@ extension HotlineServer {
       }
       self.noteNewsEdit(.newsItemMoved, path.joined(separator: "/"), place.joined(separator: "/"), Self.newsWord(for: current.kind))
     }
+    if let index {
+      try await self.database.placeNewsItems(items.map(\.id), in: parent, at: index)
+    }
+  }
+
+  /// Puts what's in a category, or at the top for 0, in order by name, as the Finder sorts names,
+  /// as the server's host can. Clients see it that way when they next list it.
+  public func sortNewsItems(in parent: Int64) async throws {
+    _ = try await self.newsBundlePath(parent)
+    try await self.database.sortNewsItems(in: parent)
   }
 
   /// Deletes categories and topics, with everything in them, as the server's host can, noting

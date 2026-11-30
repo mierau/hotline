@@ -125,7 +125,8 @@ extension ServerHost {
 
   // MARK: - News
 
-  /// What's in a category, or at the top for 0, sorted by name, for the News page's browser.
+  /// What's in a category, or at the top for 0, in the order you've arranged it, for the News
+  /// page's browser.
   func newsItems(in parent: Int64) async -> [HotlineServerNewsItem] {
     guard let server = try? await self.prepare() else {
       return []
@@ -158,11 +159,11 @@ extension ServerHost {
   }
 
   /// Makes a category, which the protocol calls a bundle, or a topic, in a category, or at the
-  /// top for 0.
+  /// top for 0, at `index` among what's there, or after it all for nil.
   @discardableResult
-  func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64) async throws -> HotlineServerNewsItem {
+  func makeNewsItem(_ kind: HotlineServerNewsItem.Kind, named name: String, in parent: Int64, at index: Int? = nil) async throws -> HotlineServerNewsItem {
     return try await self.changingNews { server in
-      try await server.makeNewsItem(kind, named: name, in: parent)
+      try await server.makeNewsItem(kind, named: name, in: parent, at: index)
     }
   }
 
@@ -174,10 +175,18 @@ extension ServerHost {
     }
   }
 
-  /// Moves categories and topics, with everything in them, into a category, or to the top for 0.
-  func moveNewsItems(_ items: [HotlineServerNewsItem], into parent: Int64) async throws {
+  /// Moves categories and topics, with everything in them, into a category, or to the top for 0,
+  /// after what's there, or at `index` among what's there that isn't being moved.
+  func moveNewsItems(_ items: [HotlineServerNewsItem], into parent: Int64, at index: Int? = nil) async throws {
     try await self.changingNews { server in
-      try await server.moveNewsItems(items, into: parent)
+      try await server.moveNewsItems(items, into: parent, at: index)
+    }
+  }
+
+  /// Puts what's in a category, or at the top for 0, in order by name.
+  func sortNewsItems(in parent: Int64) async throws {
+    try await self.changingNews { server in
+      try await server.sortNewsItems(in: parent)
     }
   }
 

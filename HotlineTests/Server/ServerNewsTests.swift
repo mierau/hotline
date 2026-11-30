@@ -16,10 +16,11 @@ struct ServerNewsTests {
     #expect(try await admin.client.getNewsCategories().map(\.name) == ["General"])
     try await admin.client.newNewsFolder(name: "Games")
     try await admin.client.newNewsCategory(name: "Chess", path: ["Games"])
+    // After what's there, as they're made.
     let top = try await admin.client.getNewsCategories()
-    #expect(top.map(\.name) == ["Games", "General"])
-    #expect(top.map(\.type) == [2, 3])
-    #expect(top.first?.count == 1)
+    #expect(top.map(\.name) == ["General", "Games"])
+    #expect(top.map(\.type) == [3, 2])
+    #expect(top.last?.count == 1)
     #expect(try await admin.client.getNewsCategories(path: ["Games"]).map(\.name) == ["Chess"])
 
     await ServerFilesTests.expect("Something named “games” is already there.") {
@@ -250,8 +251,8 @@ struct ServerNewsTests {
     let copy = try HotlineServerDatabase(url: nil)
     try await copy.insert(contents)
     let top = try await copy.newsItems(in: 0)
-    #expect(top.map(\.name) == ["Games", "General"])
-    let copiedGames = try #require(top.first)
+    #expect(top.map(\.name) == ["General", "Games"])
+    let copiedGames = try #require(top.last)
     let copiedChess = try #require(try await copy.newsItems(in: copiedGames.id).first)
     #expect(copiedChess.name == "Chess")
     #expect(copiedChess.guid == chess.guid)
@@ -376,6 +377,53 @@ struct ServerNewsTests {
 
   // MARK: - The Host, from the App
 
+  @Test func theHostArrangesTheNewsAndClientsListItSo() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let database = local.database
+    func names(in parent: Int64) async throws -> [String] {
+      try await database.newsItems(in: parent).map(\.name)
+    }
+
+    // Made after what's there, or where it's put.
+    let games = try await server.makeNewsItem(.bundle, named: "Games", in: 0)
+    let zebra = try await server.makeNewsItem(.category, named: "Zebra", in: 0)
+    let welcome = try await server.makeNewsItem(.category, named: "Welcome", in: 0, at: 0)
+    #expect(try await names(in: 0) == ["Welcome", "General", "Games", "Zebra"])
+
+    // Moved among what's beside it, and into a category, at a place there, in the order given,
+    // or after what's there without one.
+    try await server.moveNewsItems([zebra], into: 0, at: 1)
+    #expect(try await names(in: 0) == ["Welcome", "Zebra", "General", "Games"])
+    let chess = try await server.makeNewsItem(.category, named: "Chess", in: games.id)
+    try await server.moveNewsItems([welcome, zebra], into: games.id, at: 0)
+    #expect(try await names(in: games.id) == ["Welcome", "Zebra", "Chess"])
+    #expect(try await names(in: 0) == ["General", "Games"])
+    try await server.moveNewsItems([welcome], into: 0)
+    #expect(try await names(in: 0) == ["General", "Games", "Welcome"])
+    // Only what's moved somewhere else is noted.
+    await server.writeActivity()
+    let moves = try await database.activity(of: nil, limit: 50).filter { $0.kind == .newsItemMoved }
+    #expect(moves.count == 3)
+
+    // Clients list it as it's arranged.
+    let admin = try await local.connectAsAdmin()
+    defer { Task { await admin.disconnect() } }
+    #expect(try await admin.client.getNewsCategories().map(\.name) == ["General", "Games", "Welcome"])
+    #expect(try await admin.client.getNewsCategories(path: ["Games"]).map(\.name) == ["Zebra", "Chess"])
+    // What a client makes goes after what's there.
+    try await admin.client.newNewsFolder(name: "Archive")
+    #expect(try await names(in: 0).last == "Archive")
+
+    // Sorted by name, as the Finder sorts names, numbers and all, in any case.
+    _ = try await server.makeNewsItem(.category, named: "Topic 10", in: 0)
+    _ = try await server.makeNewsItem(.category, named: "topic 9", in: 0)
+    try await server.sortNewsItems(in: 0)
+    #expect(try await names(in: 0) == ["Archive", "Games", "General", "topic 9", "Topic 10", "Welcome"])
+    await #expect(throws: HotlineServer.NewsEditFailure.gone) { try await server.sortNewsItems(in: chess.id) }
+  }
+
   @Test func theHostMakesRenamesMovesAndDeletesWhatsInTheNews() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
@@ -418,7 +466,7 @@ struct ServerNewsTests {
     let board = try await server.makeNewsItem(.bundle, named: "Board", in: games.id)
     _ = try await server.makeNewsItem(.category, named: "Go", in: board.id)
     try await server.moveNewsItems([board], into: 0)
-    #expect(try await names(in: 0) == ["Board", "Games", "General"])
+    #expect(try await names(in: 0) == ["General", "Games", "Board"])
     #expect(try await names(in: board.id) == ["Go"])
     await #expect(throws: Failure.gone) { try await server.moveNewsItems([games], into: chess.id) }
     await #expect(throws: Failure.intoItself) { try await server.moveNewsItems([games], into: games.id) }
@@ -427,7 +475,7 @@ struct ServerNewsTests {
     let general = try #require(try await database.newsItems(in: 0).first { $0.name == "General" })
     _ = try await server.makeNewsItem(.category, named: "General", in: board.id)
     await #expect(throws: Failure.nameTaken("General")) { try await server.moveNewsItems([general], into: board.id) }
-    #expect(try await names(in: 0) == ["Board", "Games", "General"])
+    #expect(try await names(in: 0) == ["General", "Games", "Board"])
 
     // No deeper than news goes: eight levels, counting the topic at the bottom. Board and its
     // topic take two, so they fit in the sixth level down, and not the seventh.
