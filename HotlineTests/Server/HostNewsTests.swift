@@ -109,6 +109,38 @@ struct HostNewsTests {
     await host.closeForTesting()
   }
 
+  @Test func aNewPostIsShownOnceThoughTwoReadsFindIt() async throws {
+    let url = FileManager.default.temporaryDirectory.appending(component: "Hotline News Test \(UUID())")
+    let label = "Hotline News Test \(UUID())"
+    defer {
+      HotlineServerIdentity.removeFromKeychain(label: label)
+      try? FileManager.default.removeItem(at: url)
+    }
+    let host = ServerHost(folder: HotlineServerFolder(url: url), keychainLabel: label, affectsThisMac: false)
+    host.update {
+      $0.reach = .thisMac
+      $0.advertisesOnNetwork = false
+      $0.port = UInt16.random(in: 20_000...45_000)
+      $0.encryption.port = $0.port + 2
+    }
+    let server = try await host.prepare()
+
+    // The first post on an empty board, found by two reads at once, as posting and the page's
+    // own reading do: the second has nothing to put in.
+    let first = try await server.database.addBoardPost(name: "Ada", login: nil, address: nil, said: HotlineServerText.Said("First"))
+    let page = await host.boardPosts(limit: 10)
+    var shown: [HostBoardDraft] = []
+    for _ in 0..<2 {
+      shown.insert(contentsOf: HostBoardDraft.newer(in: page, than: shown).map(HostBoardDraft.init), at: 0)
+    }
+    #expect(shown.map(\.id) == [first.id])
+
+    // Only what's newer goes on top.
+    let second = try await server.database.addBoardPost(name: "Bea", login: nil, address: nil, said: HotlineServerText.Said("Second"))
+    #expect(HostBoardDraft.newer(in: await host.boardPosts(limit: 10), than: shown).map(\.id) == [second.id])
+    await host.closeForTesting()
+  }
+
   @Test func guestsRowsSayWhatGuestsCanDoOnEachPage() {
     let read: HotlineUserAccessOptions = .canReadMessageBoard
     let post: HotlineUserAccessOptions = .canPostMessageBoard

@@ -118,6 +118,10 @@ struct HostBoardPage: View {
       await self.readMore(after: 0)
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(5))
+        // Not once more as it's stopped, as it is when a change starts another in its place.
+        guard !Task.isCancelled else {
+          return
+        }
         await self.readNewer()
         await self.host.countNews()
       }
@@ -241,9 +245,9 @@ struct HostBoardPage: View {
     guard !self.reading, !self.drafts.contains(where: { $0.isFocused }) else {
       return
     }
-    let newest = self.drafts.first?.id ?? 0
     let page = await self.host.boardPosts(limit: Self.page)
-    let newer = page.filter { $0.id > newest }
+    // Judged by what's shown once it's read, as another read may have put some in meanwhile.
+    let newer = HostBoardDraft.newer(in: page, than: self.drafts)
     guard !newer.isEmpty, !self.drafts.contains(where: { $0.isFocused }) else {
       return
     }
@@ -395,6 +399,14 @@ final class HostBoardDraft: Identifiable {
     self.id = post.id
     self.post = post
     self.text = post.text
+  }
+
+  /// The posts of `page`, the newest first, that are newer than any `shown`, and not among them,
+  /// to put at the top.
+  static func newer(in page: [HotlineServerBoardPost], than shown: [HostBoardDraft]) -> [HotlineServerBoardPost] {
+    let newest = shown.first?.id ?? 0
+    let ids = Set(shown.map(\.id))
+    return page.filter { $0.id > newest && !ids.contains($0.id) }
   }
 
   /// Whether nothing's left in it, which takes it off, once that's said, as deleting it does.
