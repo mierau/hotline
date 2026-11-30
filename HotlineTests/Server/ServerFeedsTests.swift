@@ -247,6 +247,40 @@ struct ServerFeedsTests {
     #expect(try await local.database.newsArticles(in: releases.id).count == 6)
   }
 
+  @Test func aFeedAddedAgainRemakesWhatItBroughtIn() async throws {
+    let local = try await LocalServer.start()
+    defer { Task { await local.stop() } }
+    let server = local.server
+    let entries = [("r3", "Three", 3), ("r2", "Two", 2), ("r1", "One", 1)]
+    let feeds = FeedServer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss(entries)) }
+    await server.setFeedFetch { try await feeds.fetch($0) }
+    let releases = try await server.makeNewsItem(.category, named: "Releases", in: 0)
+    let feed = try await server.addNewsFeed("https://example.com/feed.xml", to: releases)
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    try await ada.client.postNewsArticle(title: "Re: One", text: "Nice", path: ["Releases"], parentID: 1)
+    #expect(try await ada.client.getNewsArticle(id: 1, path: ["Releases"]) == "About One")
+    try await server.deleteNewsArticles([(releases.id, 2)])
+    try await server.removeNewsFeed(feed)
+
+    // Added again, what it brought in is made again from what it says now, in its place, with
+    // its replies, and what was deleted stays deleted.
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss(entries, about: "Now about")) }
+    let again = try await server.addNewsFeed("https://example.com/feed.xml", to: releases)
+    let articles = try await local.database.newsArticles(in: releases.id)
+    #expect(articles.map(\.titleText) == ["One", "Three", "Re: One"])
+    #expect(articles.map(\.parent) == [0, 0, 1])
+    #expect(try await local.database.newsArticle(in: releases.id, number: 1)?.text == "Now about One")
+    #expect(try await local.database.newsArticle(in: releases.id, number: 3)?.text == "Now about Three")
+    #expect(try await local.database.newsArticle(in: releases.id, number: 4)?.text == "Nice")
+    #expect(try await ada.client.getNewsArticle(id: 1, path: ["Releases"]) == "Now about One")
+
+    // Checked as it always is, only what's new comes in.
+    await feeds.answer { _ in HotlineServerFeedResponse(status: 200, body: Self.rss(entries, about: "Later about")) }
+    #expect(try await server.checkNewsFeed(again) == 0)
+    #expect(try await local.database.newsArticle(in: releases.id, number: 1)?.text == "Now about One")
+  }
+
   @Test func whyAFeedCouldntBeCheckedIsKeptAndNothingsLost() async throws {
     let local = try await LocalServer.start()
     defer { Task { await local.stop() } }
@@ -835,9 +869,9 @@ struct ServerFeedsTests {
   /// November it's from.
   static let anyTiming = HotlineServerDatabase.FeedTiming(due: .now, openedDue: .now, failures: 0, feedWait: nil)
 
-  nonisolated static func rss(_ items: [(guid: String, title: String, day: Int)], ttl: Int? = nil) -> Data {
+  nonisolated static func rss(_ items: [(guid: String, title: String, day: Int)], ttl: Int? = nil, about: String = "About") -> Data {
     let entries = items.map { item in
-      "<item><title>\(item.title)</title><guid>\(item.guid)</guid><pubDate>\(item.day) Nov 2026 10:00:00 GMT</pubDate><description>About \(item.title)</description></item>"
+      "<item><title>\(item.title)</title><guid>\(item.guid)</guid><pubDate>\(item.day) Nov 2026 10:00:00 GMT</pubDate><description>\(about) \(item.title)</description></item>"
     }.joined()
     let ttl = ttl.map { "<ttl>\($0)</ttl>" } ?? ""
     return Data("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Releases Feed</title>\(ttl)\(entries)</channel></rss>".utf8)

@@ -601,6 +601,36 @@ extension HotlineServerDatabase {
   /// Why a feed's newest entries are waiting.
   static let feedFull = "This topic has as many articles as a server keeps. Delete some to make room for the rest."
 
+  /// Puts what entries of a category's feeds say now in place of what they said as they came in,
+  /// for those still there: each found by its title and when it was posted, as a thread that came
+  /// from a feed, with no login or address, when there's just one. Replies stay as they are, and
+  /// those that were deleted stay deleted. Gives back how many changed.
+  func refreshNewsArticles(in category: Int64, from articles: [FeedArticle]) throws -> Int {
+    var changed = 0
+    try self.transaction {
+      for article in articles {
+        let found = try self.rows(
+          "SELECT number, body FROM news_articles WHERE topic = ?1 AND parent = 0 AND login IS NULL AND address IS NULL AND posted = ?2 AND title = ?3",
+          [.integer(category), .double(article.posted.timeIntervalSince1970), .text(article.title.text)]
+        ) { row in
+          (number: row.int64(0), body: row.text(1) ?? "")
+        }
+        guard found.count == 1, let match = found.first, match.body != article.body.text else {
+          continue
+        }
+        try self.run(
+          "UPDATE news_articles SET poster = ?3, body = ?4, body_original = NULL, original_encoding = NULL, size = ?5 WHERE topic = ?1 AND number = ?2",
+          [.integer(category), .integer(match.number), .text(article.poster), .text(article.body.text), .integer(Int64(article.body.text.utf8.count))]
+        )
+        changed += 1
+      }
+    }
+    if changed > 0 {
+      self.newsVersion &+= 1
+    }
+    return changed
+  }
+
   private static func newsFeed(from row: Row) -> HotlineServerNewsFeed? {
     guard let url = URL(string: row.text(2) ?? "") else {
       return nil
