@@ -69,7 +69,8 @@ struct HostServerRow: View {
   }
 
   private var icon: some View {
-    HostIcon(size: Self.iconSize)
+    ServerIcon(name: "Server Large", isSecure: self.host.takesSecureConnections)
+      .frame(width: 28, height: 28)
       .accessibilityHidden(true)
   }
 

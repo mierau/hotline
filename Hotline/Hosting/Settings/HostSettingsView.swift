@@ -224,7 +224,7 @@ private struct HostWelcome: View {
   var body: some View {
     VStack(spacing: 14) {
       HostHeroBanner(host: self.host, isOn: true)
-      VStack(spacing: 4) {
+      VStack(spacing: 8) {
         HostServerTitle(host: self.host, title: "Hotline Server")
         // Smaller than the title, as System Settings has a pane's few words about itself, and
         // narrower than the card, so it isn't up against its edges.
@@ -286,7 +286,7 @@ private struct HostServerCard: View {
       HostHeroBanner(host: self.host, isOn: isOn)
       // Its name alone, as its description is on the Appearance page, and how it's doing under
       // it, as the welcome has what it's for, before the button that changes it.
-      VStack(spacing: 4) {
+      VStack(spacing: 8) {
         HostServerTitle(host: self.host, title: self.host.configuration.name)
         HostStatusLine(host: self.host)
       }
@@ -334,7 +334,7 @@ private struct HostServerTitle: View {
   let title: String
 
   var body: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: 4) {
       ServerIcon(name: "Server Large", isSecure: self.host.takesSecureConnections)
         .frame(width: 28, height: 28)
       Text(self.title)
@@ -956,31 +956,6 @@ private struct HostCopiedMoment: ViewModifier {
         self.copiedAt = nil
       }
     }
-  }
-}
-
-/// The server's icon, in the style of Settings' others: green while it's on.
-struct HostIcon: View {
-  /// What's on it, and what the menu bar shows: broadcasting, until the server has an icon of its
-  /// own. Not Wi-Fi, which the menu bar has already, and Audience has for your network.
-  static let symbol = "dot.radiowaves.left.and.right"
-
-  var size: CGFloat = 22
-  var isOn = true
-
-  var body: some View {
-    RoundedRectangle(cornerRadius: self.size * 0.225, style: .continuous)
-      .fill(LinearGradient(
-        colors: self.isOn ? [Color(red: 0.36, green: 0.82, blue: 0.42), Color(red: 0.18, green: 0.64, blue: 0.29)] : [Color(white: 0.68), Color(white: 0.52)],
-        startPoint: .top, endPoint: .bottom
-      ))
-      .overlay {
-        Image(systemName: Self.symbol)
-          .font(.system(size: self.size * 0.5, weight: .semibold))
-          .foregroundStyle(.white)
-      }
-      .frame(width: self.size, height: self.size)
-      .shadow(color: .black.opacity(0.08), radius: 1, y: 1)
   }
 }
 
