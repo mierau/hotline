@@ -57,6 +57,23 @@ extension HotlineServerDatabase {
     return written + self.statistics.waiting(since: hour)
   }
 
+  /// How busy each hour's been from the hour `date` is in, as written, and as counted and not
+  /// written yet, by the hour, as hours since 1970. Hours nothing was counted in are left out.
+  public func hourlyStatistics(since date: Date) throws -> [Int64: HotlineServerStatistics] {
+    let since = HotlineServerCounter.hour(of: date)
+    var hours: [Int64: HotlineServerStatistics] = [:]
+    let written = try self.rows("SELECT \(Self.statisticsColumns) FROM statistics WHERE hour >= ?1", [.integer(since)]) { row in
+      (hour: row.int64(0), counts: Self.statistics(from: row))
+    }
+    for (hour, counts) in written {
+      hours[hour] = counts
+    }
+    for (hour, counts) in self.statistics.waitingHours(since: since) {
+      hours[hour] = (hours[hour] ?? HotlineServerStatistics()) + counts
+    }
+    return hours
+  }
+
   /// Forgets hours before the one `date` is in.
   public func pruneStatistics(before date: Date) throws {
     try self.run("DELETE FROM statistics WHERE hour < ?1", [.integer(HotlineServerCounter.hour(of: date))])

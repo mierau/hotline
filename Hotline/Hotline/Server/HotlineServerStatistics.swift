@@ -27,7 +27,7 @@ public struct HotlineServerStatistics: Sendable, Equatable {
   }
 
   /// Both together, as two hours are a longer time.
-  static func + (lhs: Self, rhs: Self) -> Self {
+  public static func + (lhs: Self, rhs: Self) -> Self {
     Self(
       visits: lhs.visits &+ rhs.visits, chatMessages: lhs.chatMessages &+ rhs.chatMessages,
       privateMessages: lhs.privateMessages &+ rhs.privateMessages, downloads: lhs.downloads &+ rhs.downloads,
@@ -132,8 +132,13 @@ final class HotlineServerCounter: Sendable {
 
   /// What's still waiting, from `hour` on, to count with what's been written.
   func waiting(since hour: Int64) -> HotlineServerStatistics {
+    self.waitingHours(since: hour).values.reduce(HotlineServerStatistics(), +)
+  }
+
+  /// The same, by the hour it was counted in.
+  func waitingHours(since hour: Int64) -> [Int64: HotlineServerStatistics] {
     self.state.withLock { state in
-      state.waiting.filter { $0.key >= hour }.values.reduce(HotlineServerStatistics(), +)
+      state.waiting.filter { $0.key >= hour }
     }
   }
 

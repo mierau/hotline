@@ -537,6 +537,16 @@ final class ServerHost {
     return try await server.database.statistics(since: date)
   }
 
+  /// How busy each hour's been from `date` on, by when the hour started. Hours nothing was counted
+  /// in are left out.
+  func hourlyStatistics(since date: Date) async throws -> [Date: HotlineServerStatistics] {
+    let server = try await self.prepare()
+    let hours = try await server.database.hourlyStatistics(since: date)
+    return Dictionary(uniqueKeysWithValues: hours.map { hour, counts in
+      (Date(timeIntervalSince1970: Double(hour) * 3_600), counts)
+    })
+  }
+
   /// What's going on now, while it's running: who's on, what's being transferred, and how fast.
   func liveStatistics() async -> HotlineServerLiveStatistics? {
     guard self.isRunning, let server = self.server else {

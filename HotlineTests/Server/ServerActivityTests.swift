@@ -382,6 +382,79 @@ struct ServerActivityTests {
     #expect(try await database.statistics(since: .distantPast).visits == 2)
   }
 
+  @Test func howBusyEachHoursBeenIsReadByTheHour() async throws {
+    let database = try HotlineServerDatabase(url: nil)
+    let counter = database.statistics
+    let now = Date.now
+    let thisHour = HotlineServerCounter.hour(of: now)
+    let earlier = now.addingTimeInterval(-3 * 3_600)
+    counter.count(\.visits, at: now.addingTimeInterval(-30 * 3_600))
+    counter.count(\.visits, by: 2, at: earlier)
+    try await database.writeStatistics()
+    // Some written, and some still waiting, in an hour that's written and one that isn't.
+    counter.count(\.visits, at: earlier)
+    counter.count(\.downloads, at: now)
+
+    let hours = try await database.hourlyStatistics(since: now.addingTimeInterval(-86_400))
+    #expect(hours == [thisHour - 3: HotlineServerStatistics(visits: 3), thisHour: HotlineServerStatistics(downloads: 1)])
+  }
+
+  @Test func theChartHasTheLastDayByTheHour() {
+    let now = Date(timeIntervalSince1970: 1_764_633_600 + 1_234)
+    let thisHour = Date(timeIntervalSince1970: 1_764_633_600)
+    let stats = HostActivityStats(period: .day, hours: [
+      thisHour: HotlineServerStatistics(visits: 2),
+      thisHour.addingTimeInterval(-5 * 3_600): HotlineServerStatistics(visits: 1, chatMessages: 4),
+      // A day ago, so just before the first bar.
+      thisHour.addingTimeInterval(-24 * 3_600): HotlineServerStatistics(visits: 9),
+    ], now: now)
+    #expect(stats.bars.count == 24)
+    #expect(stats.bars.first?.start == thisHour.addingTimeInterval(-23 * 3_600))
+    #expect(stats.bars.last?.start == thisHour)
+    #expect(stats.bars[18].counts == HotlineServerStatistics(visits: 1, chatMessages: 4))
+    #expect(stats.total == HotlineServerStatistics(visits: 3, chatMessages: 4))
+  }
+
+  @Test func theChartHasWeeksAndMonthsByTheDay() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    func time(_ month: Int, _ day: Int, _ hour: Int) throws -> Date {
+      try #require(calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour)))
+    }
+    let now = try time(11, 30, 15).addingTimeInterval(20 * 60)
+    let today = calendar.startOfDay(for: now)
+    let hours = [
+      try time(11, 29, 23): HotlineServerStatistics(downloads: 2),
+      try time(11, 30, 9): HotlineServerStatistics(downloads: 1, uploads: 1),
+      try time(11, 30, 10): HotlineServerStatistics(downloads: 3),
+      // Before the month, whose first day's Nov 1, the day the clocks went back.
+      try time(10, 31, 12): HotlineServerStatistics(downloads: 50),
+    ]
+    let week = HostActivityStats(period: .week, hours: hours, now: now, calendar: calendar)
+    #expect(week.bars.count == 7)
+    #expect(week.bars.last?.start == today)
+    #expect(week.bars.last?.counts == HotlineServerStatistics(downloads: 4, uploads: 1))
+    #expect(week.bars[5].counts.downloads == 2)
+    #expect(week.total.downloads == 6)
+
+    let month = HostActivityStats(period: .month, hours: hours, now: now, calendar: calendar)
+    #expect(month.bars.count == 30)
+    #expect(month.bars.first?.start == (try time(11, 1, 0)))
+    #expect(month.total.downloads == 6)
+  }
+
+  @Test func theChartsLinesAreRoundWithRoomOverTheTallestBar() {
+    #expect(HostActivityStats.scale(for: 0) == (top: 2, step: 1))
+    #expect(HostActivityStats.scale(for: 1) == (top: 2, step: 1))
+    #expect(HostActivityStats.scale(for: 3) == (top: 4, step: 2))
+    #expect(HostActivityStats.scale(for: 7) == (top: 10, step: 5))
+    #expect(HostActivityStats.scale(for: 10) == (top: 15, step: 5))
+    #expect(HostActivityStats.scale(for: 23) == (top: 30, step: 10))
+    #expect(HostActivityStats.scale(for: 37) == (top: 50, step: 25))
+    #expect(HostActivityStats.scale(for: 140) == (top: 200, step: 100))
+    #expect(HostActivityStats.scale(for: 1_234) == (top: 1_500, step: 500))
+  }
+
   @Test func howFastItsSendingIsWorkedOutOverTheLastFewSeconds() {
     let counter = HotlineServerCounter()
     let start = Date(timeIntervalSince1970: 1_700_000_000)

@@ -214,4 +214,184 @@ final class HostActivityModel {
     return said.contains { $0.localizedCaseInsensitiveContains(search) }
   }
 }
+
+// MARK: - How Busy It's Been
+
+/// How busy your server's been, for the chart at the top of All Activity: the counts the menu
+/// bar's panel has, over the last day, week or month, an hour or a day to a bar.
+struct HostActivityStats: Equatable {
+  enum Period: String, CaseIterable, Identifiable {
+    case day
+    case week
+    case month
+
+    var id: Self {
+      self
+    }
+
+    var title: String {
+      switch self {
+      case .day:
+        "24 Hours"
+      case .week:
+        "7 Days"
+      case .month:
+        "30 Days"
+      }
+    }
+
+    /// How many bars it has, the last for the hour or day going on.
+    var bars: Int {
+      switch self {
+      case .day:
+        24
+      case .week:
+        7
+      case .month:
+        30
+      }
+    }
+
+    /// Whether each bar's an hour, rather than a day.
+    var isHourly: Bool {
+      self == .day
+    }
+  }
+
+  enum Metric: String, CaseIterable, Identifiable {
+    case visits
+    case chat
+    case downloads
+    case uploads
+
+    var id: Self {
+      self
+    }
+
+    var title: String {
+      switch self {
+      case .visits:
+        "Visits"
+      case .chat:
+        "Chat"
+      case .downloads:
+        "Downloads"
+      case .uploads:
+        "Uploads"
+      }
+    }
+
+    func count(in counts: HotlineServerStatistics) -> Int {
+      switch self {
+      case .visits:
+        counts.visits
+      case .chat:
+        counts.chatMessages
+      case .downloads:
+        counts.downloads
+      case .uploads:
+        counts.uploads
+      }
+    }
+
+    /// How many, in words, as "1 visit" or "12 messages".
+    func words(_ count: Int) -> String {
+      let one = count == 1
+      let things = switch self {
+      case .visits:
+        one ? "visit" : "visits"
+      case .chat:
+        one ? "message" : "messages"
+      case .downloads:
+        one ? "download" : "downloads"
+      case .uploads:
+        one ? "upload" : "uploads"
+      }
+      return "\(count.formatted()) \(things)"
+    }
+
+    /// Said over a chart with none of it, as "No visits in the last 7 days".
+    func nothing(in period: Period) -> String {
+      let things = switch self {
+      case .visits:
+        "visits"
+      case .chat:
+        "chat"
+      case .downloads:
+        "downloads"
+      case .uploads:
+        "uploads"
+      }
+      return "No \(things) in the last \(period.title.lowercased())"
+    }
+  }
+
+  /// A bar: when its hour or day starts, and what was counted in it.
+  struct Bar: Identifiable, Equatable {
+    let start: Date
+    let counts: HotlineServerStatistics
+
+    var id: Date {
+      self.start
+    }
+  }
+
+  let period: Period
+  let bars: [Bar]
+
+  /// The bars for `period`, the last for the hour or day `now` is in, from what was counted each
+  /// hour, by when it started.
+  init(period: Period, hours: [Date: HotlineServerStatistics], now: Date = .now, calendar: Calendar = .current) {
+    self.period = period
+    var counts: [Date: HotlineServerStatistics] = [:]
+    for (hour, counted) in hours {
+      let start = period.isHourly ? hour : calendar.startOfDay(for: hour)
+      counts[start] = (counts[start] ?? HotlineServerStatistics()) + counted
+    }
+    self.bars = Self.starts(of: period, now: now, calendar: calendar).map { start in
+      Bar(start: start, counts: counts[start] ?? HotlineServerStatistics())
+    }
+  }
+
+  /// What was counted over the whole period.
+  var total: HotlineServerStatistics {
+    self.bars.reduce(HotlineServerStatistics()) { $0 + $1.counts }
+  }
+
+  /// When each of `period`'s bars starts, the earliest first: whole hours, as they're counted by,
+  /// or days, as they are here.
+  static func starts(of period: Period, now: Date, calendar: Calendar = .current) -> [Date] {
+    if period.isHourly {
+      let hour = (now.timeIntervalSince1970 / 3_600).rounded(.down) * 3_600
+      return (0..<period.bars).reversed().map { Date(timeIntervalSince1970: hour - Double($0) * 3_600) }
+    }
+    let today = calendar.startOfDay(for: now)
+    return (0..<period.bars).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
+  }
+
+  /// How far up the chart goes, and the step between its lines: the lowest round number with room
+  /// over the tallest bar for what's said as the pointer's on it, two to four steps of whole counts
+  /// up, the fewer the better.
+  static func scale(for tallest: Int) -> (top: Int, step: Int) {
+    let wanted = max(2, Double(tallest) * 1.15)
+    var steps: [Int] = []
+    var magnitude = 1
+    while magnitude <= Int(wanted) {
+      steps += [magnitude, 2 * magnitude, 5 * magnitude]
+      // 25, 250 and so on, but not 2.5.
+      if magnitude >= 10 {
+        steps.append(magnitude * 5 / 2)
+      }
+      magnitude *= 10
+    }
+    let scales = steps.compactMap { step -> (top: Int, step: Int, lines: Int)? in
+      let lines = Int((wanted / Double(step)).rounded(.up))
+      return (2...4).contains(lines) ? (lines * step, step, lines) : nil
+    }
+    guard let best = scales.min(by: { ($0.top, $0.lines) < ($1.top, $1.lines) }) else {
+      return (2, 1)
+    }
+    return (best.top, best.step)
+  }
+}
 #endif

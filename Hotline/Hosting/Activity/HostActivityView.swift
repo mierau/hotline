@@ -1,4 +1,5 @@
 #if os(macOS)
+import Charts
 import SwiftUI
 
 /// The window your server's activity is in, opened from Settings and the menu bar's server menu,
@@ -143,7 +144,14 @@ private struct HostActivityDetail: View {
           ProgressView()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          ContentUnavailableView("Nothing Yet", systemImage: "clock", description: Text("What happens on your server shows here."))
+          VStack(spacing: 0) {
+            if self.model.shownVisitor == nil {
+              HostActivityChart(host: self.host)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+            }
+            ContentUnavailableView("Nothing Yet", systemImage: "clock", description: Text("What happens on your server shows here."))
+          }
         }
       } else {
         HostTimeline(model: self.model)
@@ -259,6 +267,14 @@ private struct HostTimeline: View {
   var body: some View {
     let folding = self.model.loadedScope == .everyone
     List {
+      // How busy it's been, over everything, scrolling away with it.
+      if folding {
+        HostActivityChart(host: self.model.host)
+          .padding(.top, 12)
+          .padding(.bottom, 4)
+          .listRowSeparator(.hidden)
+          .listRowInsets(Self.inset)
+      }
       ForEach(Self.days(of: self.model.entries), id: \.start) { day in
         Section {
           HostDayHeading(day: day.start)
@@ -581,6 +597,320 @@ private struct HostTrailingCutout: View {
       .frame(height: self.size.height)
       Rectangle()
     }
+  }
+}
+
+// MARK: - How Busy It's Been
+
+/// How busy your server's been, over All Activity's timeline, scrolling away with it: the counts
+/// the menu bar's panel has, totaled over the last day, week or month, each a tab for its chart,
+/// an hour or a day to a bar, which says what it counted while the pointer's on it.
+private struct HostActivityChart: View {
+  let host: ServerHost
+
+  @SceneStorage("activityChartPeriod") private var period = HostActivityStats.Period.week
+  @SceneStorage("activityChartMetric") private var metric = HostActivityStats.Metric.visits
+  /// The bars, once they've been read, for the period they were read for.
+  @State private var stats: HostActivityStats?
+  /// When the bar the pointer's on starts.
+  @State private var hovered: Date?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      // The period beside the counts, or over them, when there isn't room for both.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 12) {
+          self.tabs
+          Spacer(minLength: 0)
+          self.periodPicker
+        }
+        VStack(alignment: .leading, spacing: 10) {
+          self.periodPicker
+          self.tabs
+        }
+      }
+      self.chart
+        .frame(height: 128)
+    }
+    .padding(14)
+    .background(Color.primary.opacity(0.04), in: .rect(cornerRadius: 10, style: .continuous))
+    .task(id: Reload(period: self.period, version: self.host.activityVersion)) {
+      // Again as more's written, and every minute, for what's been counted since.
+      while !Task.isCancelled {
+        await self.load()
+        do {
+          try await Task.sleep(for: .seconds(60))
+        } catch {
+          return
+        }
+      }
+    }
+  }
+
+  private var tabs: some View {
+    HStack(spacing: 2) {
+      ForEach(HostActivityStats.Metric.allCases) { metric in
+        HostStatTab(title: metric.title, count: self.stats.map { metric.count(in: $0.total) }, isSelected: metric == self.metric) {
+          withAnimation(.snappy) {
+            self.metric = metric
+          }
+        }
+      }
+    }
+    .fixedSize()
+  }
+
+  /// The periods, drawn here as a segmented control's segments are, rather than with one: AppKit's,
+  /// in a list's row, asks the row for its accessibility as it's updated, which updates the row and
+  /// it again, over and over, which hung the app while anything was reading the screen.
+  private var periodPicker: some View {
+    HStack(spacing: 0) {
+      ForEach(HostActivityStats.Period.allCases) { period in
+        HostPeriodSegment(title: period.title, isSelected: period == self.period) {
+          self.period = period
+        }
+      }
+    }
+    .padding(2)
+    .background(Color.primary.opacity(0.06), in: .rect(cornerRadius: 7, style: .continuous))
+    .fixedSize()
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Period")
+  }
+
+  @ViewBuilder
+  private var chart: some View {
+    let stats = self.stats
+    // As the bars were read for, until the next period's are.
+    let period = stats?.period ?? self.period
+    let metric = self.metric
+    let bars = stats?.bars ?? []
+    let tallest = bars.map { metric.count(in: $0.counts) }.max() ?? 0
+    let scale = HostActivityStats.scale(for: tallest)
+    let labeled = Set(Self.labeled(bars, in: period).map(Self.key))
+    Chart(bars) { bar in
+      let count = metric.count(in: bar.counts)
+      // Each bar's a place of its own, by when it starts, so its label's centered under it.
+      BarMark(
+        x: .value("When", Self.key(of: bar.start)),
+        y: .value(metric.title, count),
+        width: period == .week ? .fixed(22) : .ratio(0.62)
+      )
+      // Rounded at the top, and square on the line it stands on.
+      .clipShape(UnevenRoundedRectangle(topLeadingRadius: 3, topTrailingRadius: 3, style: .continuous))
+      .foregroundStyle(Color.accentColor.opacity(self.hovered == nil || self.hovered == bar.start ? 1 : 0.35))
+      .accessibilityLabel(Self.name(of: bar.start, in: period))
+      .accessibilityValue(metric.words(count))
+      .annotation(position: .top, spacing: 4, overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
+        if self.hovered == bar.start {
+          HostChartCallout(count: metric.words(count), when: Self.name(of: bar.start, in: period))
+        }
+      }
+    }
+    .chartYScale(domain: 0...scale.top)
+    .chartXAxis {
+      // Each bar's place has a mark, as places along a chart all do, but only some say what it is.
+      AxisMarks(values: bars.map { Self.key(of: $0.start) }) { value in
+        if let key = value.as(String.self), labeled.contains(key), let start = Self.start(ofKey: key) {
+          AxisValueLabel {
+            Text(start, format: Self.label(for: period))
+          }
+        }
+      }
+    }
+    .chartYAxis {
+      AxisMarks(position: .trailing, values: Array(stride(from: 0, through: scale.top, by: scale.step))) { value in
+        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+        AxisValueLabel {
+          if let count = value.as(Int.self) {
+            Text(count.formatted(.number.notation(.compactName)))
+          }
+        }
+      }
+    }
+    .chartOverlay { proxy in
+      GeometryReader { geometry in
+        Rectangle()
+          .fill(.clear)
+          .contentShape(.rect)
+          .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+              self.hovered = self.bar(at: location, proxy: proxy, geometry: geometry)
+            case .ended:
+              self.hovered = nil
+            }
+          }
+      }
+    }
+    .overlay {
+      if stats != nil, tallest == 0 {
+        Text(metric.nothing(in: period))
+          .foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  /// The bar the pointer's on, by when it starts.
+  private func bar(at location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) -> Date? {
+    guard let plot = proxy.plotFrame.map({ geometry[$0] }) else {
+      return nil
+    }
+    let x = location.x - plot.minX
+    guard x >= 0, x < plot.width, let key: String = proxy.value(atX: x) else {
+      return nil
+    }
+    return Self.start(ofKey: key)
+  }
+
+  private func load() async {
+    let period = self.period
+    guard let since = HostActivityStats.starts(of: period, now: .now).first,
+      let hours = try? await self.host.hourlyStatistics(since: since),
+      !Task.isCancelled
+    else {
+      return
+    }
+    let stats = HostActivityStats(period: period, hours: hours)
+    if stats != self.stats {
+      self.stats = stats
+    }
+  }
+
+  /// What a bar's for, as it's said over it: the hour, with its day, or the day.
+  static func name(of start: Date, in period: HostActivityStats.Period) -> String {
+    period.isHourly
+      ? start.formatted(.dateTime.weekday(.abbreviated).hour())
+      : start.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+  }
+
+  /// How bars are labeled under the chart.
+  static func label(for period: HostActivityStats.Period) -> Date.FormatStyle {
+    switch period {
+    case .day:
+      .dateTime.hour()
+    case .week:
+      .dateTime.weekday(.abbreviated)
+    case .month:
+      .dateTime.month(.abbreviated).day()
+    }
+  }
+
+  /// The bars labeled under the chart, by when they start: every sixth hour, each day of a week,
+  /// and every seventh day of a month, back from today.
+  static func labeled(_ bars: [HostActivityStats.Bar], in period: HostActivityStats.Period, calendar: Calendar = .current) -> [Date] {
+    switch period {
+    case .day:
+      bars.map(\.start).filter { calendar.component(.hour, from: $0) % 6 == 0 }
+    case .week:
+      bars.map(\.start)
+    case .month:
+      bars.indices.filter { (bars.count - 1 - $0) % 7 == 0 }.map { bars[$0].start }
+    }
+  }
+
+  /// A bar's place along the chart, by when it starts, to the second.
+  static func key(of start: Date) -> String {
+    String(Int64(start.timeIntervalSince1970))
+  }
+
+  static func start(ofKey key: String) -> Date? {
+    Int64(key).map { Date(timeIntervalSince1970: Double($0)) }
+  }
+
+  /// What the bars are read again for: another period, and anything new written.
+  private struct Reload: Equatable {
+    let period: HostActivityStats.Period
+    let version: Int
+  }
+}
+
+/// One of the counts over the chart, as a tab: what it is, and how many, which its chart's shown
+/// for as it's clicked, lit while it is.
+private struct HostStatTab: View {
+  let title: String
+  /// How many, once they've been read.
+  let count: Int?
+  let isSelected: Bool
+  let select: () -> Void
+
+  @State private var isHovered = false
+
+  var body: some View {
+    Button(action: self.select) {
+      VStack(alignment: .leading, spacing: 1) {
+        Text(self.title)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+        Text(self.count.map { $0.formatted(.number.notation(.compactName)) } ?? "–")
+          .font(.title3.weight(.semibold))
+          .foregroundStyle(self.count == nil ? .tertiary : .primary)
+      }
+      .frame(minWidth: 56, alignment: .leading)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .background(Color.primary.opacity(self.isSelected ? 0.08 : self.isHovered ? 0.04 : 0), in: .rect(cornerRadius: 8, style: .continuous))
+      .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering in
+      self.isHovered = hovering
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(self.title)
+    .accessibilityValue(self.count.map { $0.formatted() } ?? "")
+    .accessibilityAddTraits(self.isSelected ? [.isButton, .isSelected] : .isButton)
+  }
+}
+
+/// One of the periods over the chart, as a small segmented control's segment: raised while it's
+/// chosen.
+private struct HostPeriodSegment: View {
+  let title: String
+  let isSelected: Bool
+  let select: () -> Void
+
+  @State private var isHovered = false
+
+  var body: some View {
+    Button(action: self.select) {
+      Text(self.title)
+        .font(.subheadline)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .background(Color.primary.opacity(self.isSelected ? 0.12 : self.isHovered ? 0.05 : 0), in: .rect(cornerRadius: 5, style: .continuous))
+        .contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering in
+      self.isHovered = hovering
+    }
+    .accessibilityAddTraits(self.isSelected ? [.isButton, .isSelected] : .isButton)
+  }
+}
+
+/// What a bar counted, over it while the pointer's on it: how many, and when.
+private struct HostChartCallout: View {
+  let count: String
+  let when: String
+
+  var body: some View {
+    HStack(spacing: 5) {
+      Text(self.count)
+        .fontWeight(.semibold)
+      Text(self.when)
+        .foregroundStyle(.secondary)
+    }
+    .font(.callout)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 3)
+    .background(.background, in: .rect(cornerRadius: 6, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 6, style: .continuous)
+        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+    }
+    .shadow(color: .black.opacity(0.1), radius: 2, y: 1)
+    .fixedSize()
   }
 }
 
