@@ -370,7 +370,10 @@ struct Application: App {
     // MARK: Settings Window
     Window("Settings", id: "settings") {
       SettingsView()
-        .frame(width: 570, height: 500)
+        // As wide as it's laid out for, and as tall as you like, though no shorter than its
+        // sheets are made to fit in.
+        .frame(width: 570)
+        .frame(minHeight: 500, idealHeight: 500, maxHeight: .infinity)
         .focusedSceneValue(\.focusedAppWindow, .settings)
     }
     .windowResizability(.contentSize)
