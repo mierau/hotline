@@ -85,22 +85,23 @@ extension HotlineServerDatabase {
   }
 
   /// Everyone seen since `date`, the most recently seen first: how often they came, were turned
-  /// away and failed to log in, who they were last, and the other names they've used. Those only
-  /// named in accounts, and never seen, aren't.
+  /// away, as by a scan or otherwise, and failed to log in, who they were last, and the other names
+  /// they've used. Those only named in accounts, and never seen, aren't.
   public func visitors(since date: Date, limit: Int = 500) throws -> [HotlineServerVisitor] {
     let since = Value.double(date.timeIntervalSince1970)
     let accounts = "('accountCreated', 'accountChanged', 'accountDeleted')"
     var visitors = try self.rows("""
       SELECT visitor, MAX(COALESCE(ended, started)) AS seen, SUM(kind = 'visit'),
         SUM(CASE WHEN kind = 'turnedAway' THEN count ELSE 0 END),
-        SUM(CASE WHEN kind = 'failedLogin' THEN count ELSE 0 END)
+        SUM(CASE WHEN kind = 'failedLogin' THEN count ELSE 0 END),
+        SUM(CASE WHEN kind = 'turnedAway' AND detail = 'notHotline' THEN count ELSE 0 END)
       FROM activity WHERE visitor IS NOT NULL AND started >= ?1
       GROUP BY visitor HAVING SUM(kind NOT IN \(accounts)) > 0
       ORDER BY seen DESC LIMIT ?2
       """, [since, .integer(Int64(max(0, limit)))]) { row in
       HotlineServerVisitor(
         id: row.text(0) ?? "", lastSeen: Date(timeIntervalSince1970: row.double(1)),
-        visits: row.int(2), turnedAway: row.int(3), failedLogins: row.int(4)
+        visits: row.int(2), turnedAway: row.int(3), failedLogins: row.int(4), scans: row.int(5)
       )
     }
     guard !visitors.isEmpty else {

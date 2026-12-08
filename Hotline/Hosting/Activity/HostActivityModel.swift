@@ -118,10 +118,73 @@ final class HostActivityModel {
     }
   }
 
-  /// Everyone else seen, the most recently seen first.
+  /// Everyone else seen, the most recently seen first, but for addresses that only ever scanned
+  /// for what's on the server, which the timeline folds together.
   var notOnNow: [HotlineServerVisitor] {
     let on = Set(self.host.people.map(\.visitor))
-    return self.visitors.filter { !on.contains($0.id) }
+    return self.visitors.filter { !on.contains($0.id) && !$0.onlyScanned }
+  }
+
+  /// How many people have been seen: everyone but addresses that only ever scanned.
+  var seen: Int {
+    self.visitors.count { !$0.onlyScanned }
+  }
+
+  // MARK: - Timeline
+
+  /// A row in the timeline: something that happened, or scans folded together.
+  enum Row: Identifiable {
+    case entry(HotlineServerActivity)
+    /// Scans one after another, the latest first, and whether they're shown, each in a row of
+    /// its own under this one.
+    case scans([HotlineServerActivity], isOpen: Bool)
+
+    var id: String {
+      switch self {
+      case .entry(let entry):
+        "entry \(entry.id)"
+      case .scans(let entries, _):
+        "scans \(entries.first?.id ?? 0)"
+      }
+    }
+  }
+
+  /// The rows `entries` are shown in: each its own, but for two or more scans one after another,
+  /// folded into one, under which they're shown while it's open, `open` saying which are, by the
+  /// first's id. Unless `folding`, as for one person's activity, every entry's its own.
+  static func rows(of entries: [HotlineServerActivity], folding: Bool, open: Set<Int64> = []) -> [Row] {
+    guard folding else {
+      return entries.map(Row.entry)
+    }
+    var rows: [Row] = []
+    var run: [HotlineServerActivity] = []
+    func finish() {
+      if run.count > 1, let first = run.first {
+        let isOpen = open.contains(first.id)
+        rows.append(.scans(run, isOpen: isOpen))
+        if isOpen {
+          rows += run.map(Row.entry)
+        }
+      } else {
+        rows += run.map(Row.entry)
+      }
+      run = []
+    }
+    for entry in entries {
+      if self.isScan(entry) {
+        run.append(entry)
+      } else {
+        finish()
+        rows.append(.entry(entry))
+      }
+    }
+    finish()
+    return rows
+  }
+
+  /// Whether an entry is connections turned away that weren't Hotline apps, from one address.
+  static func isScan(_ entry: HotlineServerActivity) -> Bool {
+    entry.kind == .turnedAway && entry.reason == .notHotline && !entry.isFromManyPlaces
   }
 
   func visitor(_ id: HotlineServerVisitor.ID) -> HotlineServerVisitor? {

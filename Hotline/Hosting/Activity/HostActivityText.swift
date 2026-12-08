@@ -60,7 +60,9 @@ enum HostActivityText {
       let reason = entry.isFromManyPlaces ? "From many places" : self.reason(entry.reason)
       let times = count == 1 ? "Turned away" : "Turned away \(count.formatted()) times"
       let title = everyone && !entry.isFromManyPlaces ? "\(subject) was \(self.lowercasedFirst(times))" : times
-      return HostActivityLine(symbol: "hand.raised", tone: .warning, title: title, subtitle: self.joined(reason, self.span(entry)))
+      // Something that isn't a Hotline app is most likely a scan, which is nothing to worry about.
+      let tone: HostActivityLine.Tone = entry.reason == .notHotline ? .plain : .warning
+      return HostActivityLine(symbol: "hand.raised", tone: tone, title: title, subtitle: self.joined(reason, self.span(entry)))
 
     case .busy:
       let title = count == 1 ? "Turned away a connection" : "Turned away \(count.formatted()) connections"
@@ -466,7 +468,7 @@ enum HostActivityText {
     case .insecure:
       "Not connecting securely"
     case .notHotline:
-      "Not a Hotline app"
+      "Not a Hotline client"
     case .tooSlow:
       "Taking too long to come in"
     case .full:
@@ -496,17 +498,65 @@ enum HostActivityText {
     return patch == 0 ? "Hotline \(major).\(minor)" : "Hotline \(major).\(minor).\(patch)"
   }
 
+  /// Everyone's, under their heading: how many people have been seen, and how many are connected,
+  /// for a server that's on, or that it's off, for nil.
+  static func everyone(seen: Int, connected: Int?) -> String {
+    let seen = seen == 1 ? "1 person seen" : "\(seen.formatted()) people seen"
+    guard let connected else {
+      return "\(seen) · your server's off"
+    }
+    switch connected {
+    case 0:
+      return "\(seen) · nobody is connected right now"
+    case 1:
+      return "\(seen) · 1 person connected"
+    default:
+      return "\(seen) · \(connected.formatted()) people connected"
+    }
+  }
+
+  /// A day's heading: Today or Yesterday, with its date, as "Monday, December 1", or for days
+  /// before, the date alone, with its year when it isn't this one's.
+  static func heading(of day: Date, now: Date = .now, calendar: Calendar = .current) -> (title: String, date: String?) {
+    let sameYear = calendar.isDate(day, equalTo: now, toGranularity: .year)
+    let date = day.formatted(sameYear ? .dateTime.weekday(.wide).month(.wide).day() : .dateTime.weekday(.wide).month(.wide).day().year())
+    if calendar.isDate(day, inSameDayAs: now) {
+      return ("Today", date)
+    }
+    if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(day, inSameDayAs: yesterday) {
+      return ("Yesterday", date)
+    }
+    return (date, nil)
+  }
+
   /// How long something kept happening, for things counted together, as "In 2 minutes".
   static func span(_ entry: HotlineServerActivity) -> String? {
     guard entry.count > 1, let ended = entry.ended else {
       return nil
     }
-    let seconds = ended.timeIntervalSince(entry.started)
+    return self.span(from: entry.started, to: ended)
+  }
+
+  /// How long it was from one time to another, as "In under a minute" or "Over 2 hours".
+  static func span(from start: Date, to end: Date) -> String {
+    let seconds = end.timeIntervalSince(start)
     guard seconds >= 60 else {
       return "In under a minute"
     }
-    let duration = self.duration(from: entry.started, to: ended)
+    let duration = self.duration(from: start, to: end)
     return seconds < 3_600 ? "In \(duration)" : "Over \(duration)"
+  }
+
+  /// Scans folded together, as their row says them: from how many addresses, how many times in
+  /// all, and over how long, and what they most likely were.
+  static func scans(_ entries: [HotlineServerActivity]) -> HostActivityLine {
+    let addresses = Set(entries.map { $0.address ?? $0.visitor ?? "" }).count
+    let tries = entries.reduce(0) { $0 + $1.count }
+    let who = addresses == 1 ? "1 address was turned away" : "\(addresses.formatted()) addresses were turned away"
+    let title = tries > addresses ? "\(who) \(tries.formatted()) times" : who
+    let start = entries.map(\.started).min() ?? .now
+    let end = entries.map { $0.ended ?? $0.started }.max() ?? start
+    return HostActivityLine(symbol: "hand.raised", title: title, subtitle: self.joined("Not Hotline clients, most likely automated scans", self.span(from: start, to: end)))
   }
 
   /// How long something's been on, once it's been a minute, as "1 minute" or "3 hours", or nil

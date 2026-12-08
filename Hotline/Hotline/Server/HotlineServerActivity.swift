@@ -411,8 +411,10 @@ public struct HotlineServerVisitor: Sendable, Equatable, Identifiable {
   /// Connections from them that were turned away, and their logins that failed.
   public var turnedAway: Int = 0
   public var failedLogins: Int = 0
+  /// Those turned away that weren't Hotline apps, as when the internet's scanned for what's on it.
+  public var scans: Int = 0
 
-  public init(id: ID, name: String? = nil, otherNames: [String] = [], iconID: UInt16? = nil, login: String? = nil, address: String? = nil, lastSeen: Date, visits: Int = 0, turnedAway: Int = 0, failedLogins: Int = 0) {
+  public init(id: ID, name: String? = nil, otherNames: [String] = [], iconID: UInt16? = nil, login: String? = nil, address: String? = nil, lastSeen: Date, visits: Int = 0, turnedAway: Int = 0, failedLogins: Int = 0, scans: Int = 0) {
     self.id = id
     self.name = name
     self.otherNames = otherNames
@@ -423,6 +425,13 @@ public struct HotlineServerVisitor: Sendable, Equatable, Identifiable {
     self.visits = visits
     self.turnedAway = turnedAway
     self.failedLogins = failedLogins
+    self.scans = scans
+  }
+
+  /// Whether all that came from them was a scan: connections that weren't Hotline apps, and
+  /// nothing else, not a visit, or a login tried.
+  public var onlyScanned: Bool {
+    self.visits == 0 && self.failedLogins == 0 && self.scans > 0 && self.scans == self.turnedAway
   }
 
   public var kind: Kind {

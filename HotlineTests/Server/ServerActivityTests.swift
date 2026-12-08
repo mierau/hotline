@@ -232,6 +232,94 @@ struct ServerActivityTests {
     #expect(banned.detail == "604800")
   }
 
+  @Test func everyoneSaysHowManyHaveBeenSeenAndAreConnected() {
+    #expect(HostActivityText.everyone(seen: 6, connected: 0) == "6 people seen · nobody is connected right now")
+    #expect(HostActivityText.everyone(seen: 6, connected: 1) == "6 people seen · 1 person connected")
+    #expect(HostActivityText.everyone(seen: 1, connected: 3) == "1 person seen · 3 people connected")
+    #expect(HostActivityText.everyone(seen: 6, connected: nil) == "6 people seen · your server's off")
+  }
+
+  @Test func daysAreHeadedTodayYesterdayOrByTheirDate() throws {
+    let calendar = Calendar(identifier: .gregorian)
+    let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 10)))
+    func date(_ days: Int) throws -> Date {
+      try #require(calendar.date(byAdding: .day, value: days, to: now))
+    }
+    let full = Date.FormatStyle.dateTime.weekday(.wide).month(.wide).day()
+    // Today and yesterday say which they are, with the date beside.
+    #expect(HostActivityText.heading(of: now, now: now, calendar: calendar) == ("Today", now.formatted(full)))
+    let yesterday = try date(-1)
+    #expect(HostActivityText.heading(of: yesterday, now: now, calendar: calendar) == ("Yesterday", yesterday.formatted(full)))
+    // Days before are their date, with the year when it isn't this one.
+    let friday = try date(-4)
+    #expect(HostActivityText.heading(of: friday, now: now, calendar: calendar) == (friday.formatted(full), nil))
+    let lastYear = try date(-400)
+    #expect(HostActivityText.heading(of: lastYear, now: now, calendar: calendar) == (lastYear.formatted(full.year()), nil))
+  }
+
+  @Test func addressesThatOnlyScannedAreToldApartFromPeople() async throws {
+    let addresses = TestAddresses()
+    let local = try await LocalServer.start(addresses: addresses)
+    defer { Task { await local.stop() } }
+    // Something that isn't a Hotline app, from two places, as a scan of the internet is.
+    for place in ["198.51.100.1", "198.51.100.2"] {
+      addresses.current = place
+      let scanner = try await RawClient.connect(to: local.port)
+      try await scanner.socket.write(Data("GET / HTTP/1.1\r\n\r\n".utf8))
+      #expect(await written(local, of: HotlineServerVisitor.address(place)) { $0.kind == .turnedAway && $0.reason == .notHotline } != nil)
+      await scanner.close()
+    }
+    // And someone who is.
+    addresses.current = "192.0.2.10"
+    let ada = try await local.connect(name: "Ada")
+    defer { Task { await ada.disconnect() } }
+    _ = await written(local, of: HotlineServerVisitor.address("192.0.2.10")) { $0.kind == .visit }
+
+    let seen = try await local.database.visitors(since: .distantPast)
+    let scanned = seen.filter(\.onlyScanned)
+    #expect(Set(scanned.compactMap(\.address)) == ["198.51.100.1", "198.51.100.2"])
+    #expect(scanned.allSatisfy { $0.scans == 1 && $0.turnedAway == 1 })
+    #expect(seen.first { $0.address == "192.0.2.10" }?.onlyScanned == false)
+  }
+
+  @MainActor
+  @Test func scansOneAfterAnotherAreFoldedIntoOneRow() {
+    let now = Date.now
+    func scan(_ id: Int64, from address: String, count: Int = 1, started: TimeInterval, ended: TimeInterval? = nil) -> HotlineServerActivity {
+      HotlineServerActivity(
+        id: id, kind: .turnedAway, visitor: HotlineServerVisitor.address(address), started: now - started, ended: now - (ended ?? started),
+        address: address, detail: "notHotline", count: count
+      )
+    }
+    let visit = HotlineServerActivity(id: 6, kind: .visit, visitor: HotlineServerVisitor.address("192.0.2.10"), started: now, address: "192.0.2.10")
+    let banned = HotlineServerActivity(id: 3, kind: .turnedAway, visitor: HotlineServerVisitor.address("192.0.2.11"), started: now - 200, ended: now - 200, address: "192.0.2.11", detail: "banned")
+    let entries = [visit, scan(5, from: "198.51.100.1", started: 100), scan(4, from: "198.51.100.2", count: 2, started: 130, ended: 110), banned, scan(2, from: "198.51.100.3", started: 300)]
+    func shown(_ rows: [HostActivityModel.Row]) -> [String] {
+      rows.map { row in
+        switch row {
+        case .entry(let entry):
+          "\(entry.id)"
+        case .scans(let entries, let isOpen):
+          "scans " + entries.map { "\($0.id)" }.joined(separator: ",") + (isOpen ? " open" : "")
+        }
+      }
+    }
+
+    // Two or more one after another are one row, and one alone is its own.
+    #expect(shown(HostActivityModel.rows(of: entries, folding: true)) == ["6", "scans 5,4", "3", "2"])
+    // Open, each is shown under it.
+    #expect(shown(HostActivityModel.rows(of: entries, folding: true, open: [5])) == ["6", "scans 5,4 open", "5", "4", "3", "2"])
+    // One person's activity isn't folded.
+    #expect(shown(HostActivityModel.rows(of: entries, folding: false)) == ["6", "5", "4", "3", "2"])
+
+    // Said by how many addresses, how many times, and over how long.
+    let line = HostActivityText.scans([entries[1], entries[2]])
+    #expect(line.title == "2 addresses were turned away 3 times")
+    #expect(line.subtitle == "Not Hotline clients, most likely automated scans · In under a minute")
+    #expect(HostActivityText.scans([scan(8, from: "198.51.100.9", started: 900), scan(7, from: "198.51.100.9", started: 2_000)]).title == "1 address was turned away 2 times")
+    #expect(HostActivityText.scans([entries[1], entries[4]]).title == "2 addresses were turned away")
+  }
+
   @Test func everyoneSeenIsSummedUp() async throws {
     let addresses = TestAddresses()
     let local = try await LocalServer.start(addresses: addresses) { $0.limits.newConnectionsPerMinutePerAddress = 1 }
