@@ -225,6 +225,39 @@ struct ServerHostTests {
     }
   }
 
+  @Test func aLinkToYourServerIsKnownWhateverItWasLinkedBy() async throws {
+    try await withHost { host in
+      await host.start()
+      let port = Int(try #require(host.status.port))
+      let tls = Int(try #require(host.status.encryptedPort))
+      let connected = Server(name: nil, description: nil, address: "127.0.0.1", port: port)
+      @MainActor func isSame(_ string: String, as server: Server = connected, securePort: Int? = nil) throws -> Bool {
+        let url = try #require(URL(string: string))
+        let link = try #require(Server(url: url))
+        return link.isSameServer(as: server, securePort: securePort, host: host)
+      }
+      // Linked by someone connected to it another way, it's still this server, on its ports.
+      #expect(try isSame("hotline://localhost:\(port)/files/Shot.png"))
+      #expect(try isSame("hotlines://localhost:\(tls)/files/Shot.png"))
+      #expect(try !isSame("hotline://localhost:\(port + 9)/files/Shot.png"))
+      #expect(try !isSame("hotline://hotline.example.com:\(port)/files/Shot.png"))
+      // Connected to it securely, too.
+      let secure = Server(name: nil, description: nil, address: "localhost", port: port, tlsPort: tls)
+      #expect(try isSame("hotline://127.0.0.1:\(port)/files/Shot.png", as: secure, securePort: tls))
+
+      // Another server's links are by its address and port, as they always were, a secure one's by
+      // the TLS port.
+      let elsewhere = Server(name: nil, description: nil, address: "hotline.example.com")
+      #expect(try isSame("hotline://HOTLINE.example.com/files/Shot.png", as: elsewhere))
+      #expect(try isSame("hotlines://hotline.example.com/files/Shot.png", as: elsewhere, securePort: 5600))
+      #expect(try !isSame("hotlines://hotline.example.com:5601/files/Shot.png", as: elsewhere, securePort: 5600))
+      #expect(try !isSame("hotline://hotline.example.com:5502/files/Shot.png", as: elsewhere))
+      await host.stop()
+      // Once it's off, it's nothing but its address.
+      #expect(try !isSame("hotline://localhost:\(port)/files/Shot.png"))
+    }
+  }
+
   /// A tracker on this Mac that answers each request for its list with `servers`, as trackers do
   /// over TCP, counting how many times it's asked.
   static func listingTracker(_ servers: [(name: String, port: UInt16)], counting asked: TrackerAsks) async throws -> NetSocket.Listener {

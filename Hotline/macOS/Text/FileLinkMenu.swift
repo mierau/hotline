@@ -24,12 +24,12 @@ struct FileLinkMenu {
     }
   }
 
-  /// Whether a link's server is the one this is connected to.
+  /// Whether a link's server is the one this is connected to, whatever it was linked by.
   func isThisServer(_ server: Server) -> Bool {
     guard let currentServer = self.model.server else {
       return false
     }
-    return server.address == currentServer.address && server.port == currentServer.port
+    return server.isSameServer(as: currentServer, securePort: self.model.secureConnection?.port)
   }
 
   func menu(for url: URL) -> NSMenu? {

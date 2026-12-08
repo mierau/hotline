@@ -102,8 +102,7 @@ struct ChatView: View {
           guard let linkServer = Server(url: url) else {
             return nil
           }
-          guard let currentServer = self.model.server,
-                linkServer.address == currentServer.address && linkServer.port == currentServer.port else {
+          guard self.isThisServer(linkServer) else {
             return "Connect to \(linkServer.displayAddress)"
           }
           switch linkServer.initialSection {
@@ -526,11 +525,12 @@ struct ChatView: View {
     }
   }
 
+  /// Whether a link's server is the one this is connected to, whatever it was linked by.
   private func isThisServer(_ server: Server) -> Bool {
     guard let currentServer = self.model.server else {
       return false
     }
-    return server.address == currentServer.address && server.port == currentServer.port
+    return server.isSameServer(as: currentServer, securePort: self.model.secureConnection?.port)
   }
 
   /// What can be done with a file or folder a message links to, as anywhere else it's linked to.

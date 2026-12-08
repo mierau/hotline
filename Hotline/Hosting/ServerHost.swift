@@ -802,6 +802,23 @@ final class ServerHost {
     return found == self.hostName?.lowercased() || ["127.0.0.1", "::1", "localhost"].contains(found)
   }
 
+  /// Whether a link's address and port reach this server, while it's running, as people share
+  /// links to it from wherever they connected: on this Mac, by its name or an address on the
+  /// network, on the port it listens on, plain or secure as the link is, or from the internet, by
+  /// its domain or address there, on that port or the one the router opened for it.
+  func isThisServer(linkAddress address: String, port: Int, secure: Bool) -> Bool {
+    guard self.isRunning, let listening = secure ? self.status.encryptedPort : self.status.port else {
+      return false
+    }
+    let found = address.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    let onThisMac = ["127.0.0.1", "::1", "localhost", self.hostName?.lowercased()].compactMap { $0 } + HostInternet.localAddresses
+    if onThisMac.contains(found) {
+      return port == Int(listening)
+    }
+    let fromInternet = [self.internet.host, self.internet.domainInUse, self.internet.address].compactMap { $0?.lowercased() }
+    return fromInternet.contains(found) && (port == Int(self.internet.outsidePort(listening)) || port == Int(listening))
+  }
+
   // MARK: - Moving
 
   /// Writes the whole server, but its shared files, to one file locked with `password`.
@@ -1078,6 +1095,32 @@ extension ServerHost {
       return "Didn't answer as a tracker"
     }
     return "Couldn't be reached"
+  }
+}
+
+extension Server {
+  /// The port a link's for: its TLS port, for a secure one, or else the server's.
+  var linkPort: Int {
+    self.tlsRequired ? (self.tlsPort ?? HotlinePorts.DefaultTLSPort) : self.port
+  }
+
+  /// Whether a link's server is `connected`, the one connected to, securely on `securePort` when it
+  /// is: at the same address, on the port the link's for, or for the server this Mac hosts, both
+  /// reaching it, however each does, as people share links to it from wherever they connected.
+  @MainActor
+  func isSameServer(as connected: Server, securePort: Int?) -> Bool {
+    self.isSameServer(as: connected, securePort: securePort, host: .shared)
+  }
+
+  /// Whether a link's server is `connected`, as above, with `host` as the server this Mac hosts.
+  /// (A default of `.shared` would be read off the main actor, as default arguments are.)
+  @MainActor
+  func isSameServer(as connected: Server, securePort: Int?, host: ServerHost) -> Bool {
+    if self.address.caseInsensitiveCompare(connected.address) == .orderedSame {
+      return self.tlsRequired ? self.linkPort == (securePort ?? connected.tlsPort ?? HotlinePorts.DefaultTLSPort) : self.port == connected.port
+    }
+    return host.isThisServer(linkAddress: self.address, port: self.linkPort, secure: self.tlsRequired)
+      && host.isThisServer(linkAddress: connected.address, port: securePort ?? connected.port, secure: securePort != nil)
   }
 }
 
