@@ -573,23 +573,22 @@ private struct HostInviteRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 8) {
-        // Room for all of it first, before the space between.
-        HostLinkButton(link: self.link, others: self.otherLinks)
-          .layoutPriority(1)
-        Spacer(minLength: 8)
-        if let url = URL(string: self.link) {
-          let name = self.host.configuration.name
-          ShareLink(item: url, subject: Text(name), message: Text("Join me on \(name), in Hotline.")) {
-            Image(systemName: "square.and.arrow.up")
+      // The whole address and the whole buttons: on one line when they fit, or else the buttons
+      // under the address, still at the right. Only an address too long for a line of its own is
+      // shortened, in the middle.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          self.linkButton
+          Spacer(minLength: 8)
+          self.buttons
+        }
+        VStack(alignment: .leading, spacing: 8) {
+          self.linkButton
+          HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            self.buttons
           }
-          .help("Share your link with Messages, Mail or AirDrop")
-          .accessibilityLabel("Share Link")
         }
-        Button("Connect") {
-          HostServerRow.connectAsAdmin(self.host, with: self.openWindow)
-        }
-        .help("Connect to your server as its admin")
       }
       .buttonBorderShape(.capsule)
       if let note = self.note {
@@ -598,6 +597,29 @@ private struct HostInviteRow: View {
           .foregroundStyle(.secondary)
       }
     }
+  }
+
+  private var linkButton: some View {
+    HostLinkButton(link: self.link, others: self.otherLinks)
+  }
+
+  /// Sharing the link and connecting, which are never squeezed.
+  private var buttons: some View {
+    HStack(spacing: 8) {
+      if let url = URL(string: self.link) {
+        let name = self.host.configuration.name
+        ShareLink(item: url, subject: Text(name), message: Text("Join me on \(name), in Hotline.")) {
+          Image(systemName: "square.and.arrow.up")
+        }
+        .help("Share your link with Messages, Mail or AirDrop")
+        .accessibilityLabel("Share Link")
+      }
+      Button("Connect") {
+        HostServerRow.connectAsAdmin(self.host, with: self.openWindow)
+      }
+      .help("Connect to your server as its admin")
+    }
+    .fixedSize()
   }
 
   /// The other links there are, for the link's menu: the one for this network, while the link's
