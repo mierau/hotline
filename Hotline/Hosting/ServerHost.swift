@@ -968,6 +968,48 @@ extension ServerHost {
     }
   }
 
+  /// Asks a tracker for its list, as `checkTrackers` does, whether or not your server's listed on
+  /// it yet, as one's checked before it's added or changed.
+  func checkTracker(_ tracker: HotlineServerConfiguration.Tracker) async -> HostTrackerCheck {
+    await Self.check(tracker, yours: self.trackerIdentity)
+  }
+
+  /// Adds a tracker to list your server on, or changes the one with its id, with how it answered
+  /// when it was checked, unless there are as many as there can be.
+  func saveTracker(_ tracker: HotlineServerConfiguration.Tracker, check: HostTrackerCheck) {
+    var saved = false
+    self.update { configuration in
+      if let index = configuration.trackers.firstIndex(where: { $0.id == tracker.id }) {
+        configuration.trackers[index] = tracker
+        saved = true
+      } else if configuration.trackers.count < HotlineServerConfiguration.maxTrackers {
+        configuration.trackers.append(tracker)
+        saved = true
+      }
+    }
+    if saved {
+      self.trackerChecks[tracker.id] = check
+      self.trackerResults[tracker.id] = nil
+    }
+  }
+
+  /// Stops listing your server on a tracker.
+  func removeTracker(_ id: UUID) {
+    self.update { $0.trackers.removeAll { $0.id == id } }
+    self.trackerChecks[id] = nil
+    self.trackerResults[id] = nil
+  }
+
+  /// Lists your server on a tracker with a password, for one that only lists servers that know it,
+  /// or with none, for an empty one.
+  func setTrackerPassword(_ password: String, for id: UUID) {
+    self.update { configuration in
+      if let index = configuration.trackers.firstIndex(where: { $0.id == id }) {
+        configuration.trackers[index].password = password
+      }
+    }
+  }
+
   /// How it's listed on trackers, while it's being listed: running, for everyone to find.
   private var trackerIdentity: TrackerIdentity? {
     guard self.isRunning, self.configuration.listsOnTrackers else {
@@ -1036,6 +1078,65 @@ extension ServerHost {
       return "Didn't answer as a tracker"
     }
     return "Couldn't be reached"
+  }
+}
+
+extension HotlineServerConfiguration.Tracker {
+  /// Where it is, as it's shown and typed: its name or address, with its port after a colon when
+  /// it isn't the usual one, and an IPv6 address in brackets then.
+  var address: String {
+    guard self.port != Self.defaultPort else {
+      return self.host
+    }
+    return self.host.contains(":") ? "[\(self.host)]:\(self.port)" : "\(self.host):\(self.port)"
+  }
+
+  /// A tracker's name or address, and its port, from what's typed, as `address` shows them: the
+  /// usual port when there's none, an IPv6 address alone or in brackets, or nil, for anything
+  /// that isn't one.
+  static func parse(_ typed: String) -> (host: String, port: UInt16)? {
+    let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    func port(_ typed: Substring) -> UInt16? {
+      guard typed.allSatisfy(\.isASCII), let port = UInt16(typed), port > 0 else {
+        return nil
+      }
+      return port
+    }
+    if text.hasPrefix("[") {
+      guard let close = text.firstIndex(of: "]") else {
+        return nil
+      }
+      let host = String(text[text.index(after: text.startIndex)..<close])
+      let rest = text[text.index(after: close)...]
+      guard IPv6Address(host) != nil else {
+        return nil
+      }
+      if rest.isEmpty {
+        return (host, Self.defaultPort)
+      }
+      guard rest.hasPrefix(":"), let port = port(rest.dropFirst()) else {
+        return nil
+      }
+      return (host, port)
+    }
+    let colons = text.count { $0 == ":" }
+    if colons > 1 {
+      return IPv6Address(text) == nil ? nil : (text, Self.defaultPort)
+    }
+    var host = Substring(text)
+    var found = Self.defaultPort
+    if let colon = text.firstIndex(of: ":") {
+      guard let typed = port(text[text.index(after: colon)...]) else {
+        return nil
+      }
+      host = text[..<colon]
+      found = typed
+    }
+    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-"))
+    guard host.unicodeScalars.allSatisfy(allowed.contains), host.contains(where: { $0.isLetter || $0.isNumber }) else {
+      return nil
+    }
+    return (String(host), found)
   }
 }
 #endif

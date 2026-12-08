@@ -326,7 +326,7 @@ struct HostAudiencePage: View {
     guard let first = trackers.first else {
       return "None yet. Add one to list your server."
     }
-    return trackers.count == 1 ? first.host : "\(first.host) and \(trackers.count - 1) more"
+    return trackers.count == 1 ? first.address : "\(first.address) and \(trackers.count - 1) more"
   }
 }
 

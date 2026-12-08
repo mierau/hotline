@@ -158,66 +158,132 @@ struct HostBannerPreview: View {
 
 // MARK: - Trackers
 
-/// The trackers the server's listed on, each asked for its list as the sheet opens, to say
-/// whether it's online, and whether it lists your server, while it's being listed.
+/// The trackers your server's listed on: directories of servers that people browse in Hotline to
+/// find somewhere to join. Each is asked for its list as the sheet opens, and with Check Again, to
+/// say by a light and a line whether it's up, and whether it lists your server. A tracker's added
+/// in the list itself: + gives a row to type its address in, which is checked with Return, or as
+/// the row's left, and kept once the tracker answers, so one that never does is gone as the sheet
+/// closes. Its address is changed the same way, with Return or a double click. A password, for a
+/// tracker that asks for one, is a step of its own, from the tracker's menu.
 struct HostTrackersSheet: View {
   let host: ServerHost
 
+  /// A row in the list: a tracker, or one being added or changed.
+  enum Row: Hashable {
+    case tracker(UUID)
+    case draft(UUID)
+  }
+
   @Environment(\.dismiss) private var dismiss
-  @State private var selection: UUID?
-  @State private var newTracker = ""
-  @FocusState private var addingFocused: Bool
+  @State private var drafts: HostTrackerDrafts
+  @State private var selection: Row?
+  /// The row being typed in.
+  @FocusState private var typingIn: UUID?
+  /// The tracker whose password is being set, and what's typed for it.
+  @State private var passwordFor: HotlineServerConfiguration.Tracker?
+  @State private var password = ""
+
+  /// The trackers, with any being added or changed, as a test has them.
+  init(host: ServerHost, drafts: HostTrackerDrafts? = nil) {
+    self.host = host
+    self._drafts = State(initialValue: drafts ?? HostTrackerDrafts())
+  }
 
   var body: some View {
     let trackers = self.host.configuration.trackers
+    let canAdd = trackers.count < HotlineServerConfiguration.maxTrackers
     VStack(alignment: .leading, spacing: 12) {
-      HStack(alignment: .top, spacing: 12) {
-        HostSheetHeader(title: "Trackers", explanation: "Trackers list servers for anyone to find, so yours has to be reachable from the internet. They hear from it every five minutes, and soon after anyone comes or goes.")
-        Button("Check Again") {
-          Task {
-            await self.host.checkTrackers()
-          }
-        }
-        .disabled(trackers.isEmpty || trackers.contains { self.host.trackerChecks[$0.id] == .checking })
-      }
+      HostSheetHeader(title: "Trackers", explanation: "Hotline trackers are independent server directories that Hotline servers can list themselves on so people can browse and find them. Your server will be automatically listed on each Hotline tracker you add.")
 
       List(selection: self.$selection) {
         ForEach(trackers) { tracker in
-          HStack(spacing: 8) {
-            HostTrackerLight(check: self.host.trackerChecks[tracker.id], failed: self.isFailing(tracker))
-            VStack(alignment: .leading, spacing: 1) {
-              Text(tracker.port == HotlineServerConfiguration.Tracker.defaultPort ? tracker.host : "\(tracker.host):\(tracker.port)")
-              self.status(of: tracker)
-                .font(.caption)
-            }
+          if let draft = self.drafts.draft(changing: tracker.id) {
+            self.draftRow(draft)
+          } else {
+            HostTrackerRow(tracker: tracker, check: self.host.trackerChecks[tracker.id], failure: self.failure(of: tracker))
+              .tag(Row.tracker(tracker.id))
           }
-          .padding(.vertical, 2)
-          .tag(tracker.id)
+        }
+        ForEach(self.drafts.drafts.filter { $0.changing == nil }) { draft in
+          self.draftRow(draft)
         }
       }
       .listStyle(.bordered)
       .alternatingRowBackgrounds()
       .overlay {
-        if trackers.isEmpty {
-          Text("No trackers yet.")
+        if trackers.isEmpty, self.drafts.drafts.isEmpty {
+          Text("No trackers yet")
             .foregroundStyle(.secondary)
         }
       }
-      .frame(height: 160)
-
-      HStack {
-        HostListButtons(canRemove: self.selection != nil) {
-          self.addingFocused = true
-        } remove: {
-          self.host.update { $0.trackers.removeAll { $0.id == self.selection } }
-          self.selection = nil
+      .frame(height: 200)
+      .contextMenu(forSelectionType: Row.self) { rows in
+        self.menu(for: rows)
+      } primaryAction: { rows in
+        if rows.count == 1, case .tracker(let id)? = rows.first {
+          self.startChanging(id)
         }
-        TextField("Tracker", text: self.$newTracker, prompt: Text("Tracker address"))
-          .labelsHidden()
-          .focused(self.$addingFocused)
-          .onSubmit(self.addTracker)
-        Button("Add", action: self.addTracker)
-          .disabled(self.newTracker.trimmingCharacters(in: .whitespaces).isEmpty)
+      }
+      .onDeleteCommand(perform: self.removeSelected)
+      // Return changes the selected tracker's address, as it renames in the Finder.
+      .onKeyPress(.return) {
+        guard case .tracker(let id)? = self.selection else {
+          return .ignored
+        }
+        self.startChanging(id)
+        return .handled
+      }
+      // Checked as a row's left, as with Return, and gone, with nothing typed in it.
+      .onChange(of: self.typingIn) { left, _ in
+        if let left {
+          self.commit(left, again: false)
+        }
+      }
+
+      HStack(spacing: 8) {
+        HStack(spacing: 4) {
+          // Popular trackers, a click away, ticked once they're in the list, and below them, a row
+          // to type any other in.
+          Menu {
+            Section("Popular Trackers") {
+              ForEach(Tracker.popular, id: \.self) { address in
+                let added = trackers.contains { $0.host.caseInsensitiveCompare(address) == .orderedSame && $0.port == HotlineServerConfiguration.Tracker.defaultPort }
+                Toggle(address, isOn: Binding {
+                  added
+                } set: { on in
+                  if on {
+                    self.addPopular(address)
+                  }
+                })
+                .disabled(added || !canAdd)
+              }
+            }
+            Divider()
+            Button("Add Tracker…", action: self.startAdding)
+              .disabled(!canAdd)
+          } label: {
+            Image(systemName: "plus")
+              .frame(width: 14, height: 14)
+          }
+          .menuStyle(.button)
+          .menuIndicator(.hidden)
+          .fixedSize()
+          .help(canAdd ? "Add a tracker" : "Your server can be listed on up to \(HotlineServerConfiguration.maxTrackers) trackers")
+          Button(action: self.removeSelected) {
+            Image(systemName: "minus")
+              .frame(width: 14, height: 14)
+          }
+          .disabled(self.selection == nil)
+          .help("Remove")
+        }
+        Spacer(minLength: 8)
+        Button("Check Again") {
+          Task {
+            await self.host.checkTrackers()
+          }
+        }
+        .help("Ask each tracker whether it's up and listing your server")
+        .disabled(trackers.isEmpty || trackers.contains { self.host.trackerChecks[$0.id] == .checking })
       }
     }
     .padding(20)
@@ -232,25 +298,202 @@ struct HostTrackersSheet: View {
         }
       }
     }
-  }
-
-  /// Whether listing your server on it failed, which is said first, as it's why it isn't listed.
-  private func isFailing(_ tracker: HotlineServerConfiguration.Tracker) -> Bool {
-    if case .failed? = self.host.trackerResults[tracker.id] {
-      return true
+    .alert(self.passwordFor.map { "Password for \($0.address)" } ?? "", isPresented: Binding {
+      self.passwordFor != nil
+    } set: { shown in
+      if !shown {
+        self.passwordFor = nil
+      }
+    }) {
+      SecureField("Password", text: self.$password)
+      Button("Save") {
+        if let tracker = self.passwordFor {
+          self.host.setTrackerPassword(self.password, for: tracker.id)
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Only for a tracker that lists servers that know its password.")
     }
-    return false
   }
 
-  /// How it is: why listing your server on it failed, or how it answered when it was asked for
-  /// its list, as "Online, listing your server and 76 more".
+  private func draftRow(_ draft: HostTrackerDrafts.Draft) -> some View {
+    HostTrackerDraftRow(draft: draft, address: self.drafts.binding(for: draft.id), typingIn: self.$typingIn) {
+      self.commit(draft.id, again: true)
+    } cancel: {
+      self.drafts.remove(draft.id)
+      self.selection = draft.changing.map(Row.tracker)
+    }
+    .tag(Row.draft(draft.id))
+  }
+
+  /// A tracker's menu: checking it, changing its address or password, copying its address, and
+  /// taking it off.
   @ViewBuilder
-  private func status(of tracker: HotlineServerConfiguration.Tracker) -> some View {
+  private func menu(for rows: Set<Row>) -> some View {
+    if rows.count == 1, case .tracker(let id)? = rows.first, let tracker = self.host.configuration.trackers.first(where: { $0.id == id }) {
+      Button("Check Again") {
+        Task {
+          await self.host.checkTrackers(only: [id])
+        }
+      }
+      Button("Edit Address") {
+        self.startChanging(id)
+      }
+      Button(tracker.password.isEmpty ? "Set Password…" : "Change Password…") {
+        self.password = tracker.password
+        self.passwordFor = tracker
+      }
+      if !tracker.password.isEmpty {
+        Button("Remove Password") {
+          self.host.setTrackerPassword("", for: id)
+        }
+      }
+      Button("Copy Address") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(tracker.address, forType: .string)
+      }
+      Divider()
+      Button("Remove") {
+        self.remove(id)
+      }
+    }
+  }
+
+  /// A popular tracker, added at once, on the usual port, and asked whether it's up.
+  private func addPopular(_ address: String) {
+    let tracker = HotlineServerConfiguration.Tracker(host: address)
+    self.host.saveTracker(tracker, check: .checking)
+    self.selection = .tracker(tracker.id)
+    Task {
+      await self.host.checkTrackers(only: [tracker.id])
+    }
+  }
+
+  /// Add Tracker…: a row to type a new tracker's address in, or the empty one there is, with the
+  /// keys.
+  private func startAdding() {
+    let id = self.drafts.start()
+    self.selection = .draft(id)
+    // Once the row's there to take them.
+    Task { @MainActor in
+      self.typingIn = id
+    }
+  }
+
+  /// Return, a double click, or Edit Address: a tracker's address in a row to change it.
+  private func startChanging(_ id: UUID) {
+    guard let tracker = self.host.configuration.trackers.first(where: { $0.id == id }) else {
+      return
+    }
+    let draft = self.drafts.change(tracker)
+    self.selection = .draft(draft)
+    Task { @MainActor in
+      self.typingIn = draft
+    }
+  }
+
+  /// −, or Delete: the selected tracker taken off, or the row being typed in gone.
+  private func removeSelected() {
+    switch self.selection {
+    case .tracker(let id)?:
+      self.remove(id)
+    case .draft(let id)?:
+      let changing = self.drafts.drafts.first { $0.id == id }?.changing
+      self.drafts.remove(id)
+      self.selection = changing.map(Row.tracker)
+    case nil:
+      NSSound.beep()
+    }
+  }
+
+  private func remove(_ id: UUID) {
+    self.host.removeTracker(id)
+    if self.selection == .tracker(id) {
+      self.selection = nil
+    }
+  }
+
+  /// Checks what's typed in a row, and keeps it once the tracker answers, selected in the row's
+  /// place. `again` tries what's typed even when it was just tried, as Return does.
+  private func commit(_ id: UUID, again: Bool) {
+    Task {
+      guard let tracker = await self.drafts.commit(id, host: self.host, again: again) else {
+        return
+      }
+      if self.selection == .draft(id) || self.selection == nil {
+        self.selection = .tracker(tracker)
+      }
+    }
+  }
+
+  /// Why listing your server on a tracker failed, which is said before how it answered.
+  private func failure(of tracker: HotlineServerConfiguration.Tracker) -> String? {
     if case .failed(let reason)? = self.host.trackerResults[tracker.id] {
-      Text(reason)
+      return reason
+    }
+    return nil
+  }
+}
+
+/// A tracker, as its row says it: the tracker icon, its address, a lock when it has a password,
+/// and under it, a light and how it answered when it was asked for its list, or why listing your
+/// server on it failed.
+private struct HostTrackerRow: View {
+  let tracker: HotlineServerConfiguration.Tracker
+  let check: HostTrackerCheck?
+  let failure: String?
+
+  var body: some View {
+    HStack(spacing: 8) {
+      HostTrackerIcon()
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 4) {
+          Text(self.tracker.address)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          if !self.tracker.password.isEmpty {
+            Image(systemName: "lock.fill")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+              .help("Listed with a password")
+              .accessibilityLabel("Password")
+          }
+        }
+        HStack(spacing: 5) {
+          HostTrackerLight(check: self.check, failed: self.failure != nil)
+          HostTrackerStatus(check: self.check, failure: self.failure)
+        }
+        .font(.caption)
+      }
+    }
+    .padding(.vertical, 2)
+  }
+}
+
+/// The tracker icon, as the Servers window shows trackers.
+private struct HostTrackerIcon: View {
+  var body: some View {
+    Image("Tracker")
+      .resizable()
+      .scaledToFit()
+      .frame(width: 16, height: 16)
+      .accessibilityHidden(true)
+  }
+}
+
+/// How a tracker is, as its row says it: why listing your server on it failed, or how it answered
+/// when it was asked for its list, as "Online, listing your server and 76 more".
+private struct HostTrackerStatus: View {
+  let check: HostTrackerCheck?
+  let failure: String?
+
+  var body: some View {
+    if let failure = self.failure {
+      Text(failure)
         .foregroundStyle(.red)
     } else {
-      switch self.host.trackerChecks[tracker.id] {
+      switch self.check {
       case .checking?, nil:
         Text("Checking…")
           .foregroundStyle(.secondary)
@@ -269,23 +512,179 @@ struct HostTrackersSheet: View {
       }
     }
   }
+}
 
-  /// Adds what's typed, as "host" or "host:port".
-  private func addTracker() {
-    let typed = self.newTracker.trimmingCharacters(in: .whitespaces)
-    guard !typed.isEmpty, self.host.configuration.trackers.count < HotlineServerConfiguration.maxTrackers else {
+/// A tracker being added or changed, as its row has it: the tracker icon, a field for its address,
+/// and under it, that it's being checked, or why it couldn't be kept. Escape leaves it as it was.
+private struct HostTrackerDraftRow: View {
+  let draft: HostTrackerDrafts.Draft
+  @Binding var address: String
+  var typingIn: FocusState<UUID?>.Binding
+  let submit: () -> Void
+  let cancel: () -> Void
+
+  var body: some View {
+    HStack(spacing: 8) {
+      HostTrackerIcon()
+      VStack(alignment: .leading, spacing: 3) {
+        TextField("Tracker", text: self.$address, prompt: Text("Tracker address"))
+          .labelsHidden()
+          .textFieldStyle(.roundedBorder)
+          .focused(self.typingIn, equals: self.draft.id)
+          .disabled(self.draft.isChecking)
+          .onSubmit(self.submit)
+          .onExitCommand(perform: self.cancel)
+        Group {
+          if self.draft.isChecking {
+            HStack(spacing: 5) {
+              ProgressView()
+                .controlSize(.mini)
+              Text("Checking…")
+            }
+            .foregroundStyle(.secondary)
+          } else if let problem = self.draft.problem {
+            HStack(spacing: 5) {
+              HostTrackerLight(check: nil, failed: true)
+              Text(problem)
+                .foregroundStyle(.red)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+        .font(.caption)
+      }
+    }
+    .padding(.vertical, 2)
+  }
+}
+
+/// Trackers being added or changed in the Trackers sheet, as rows to type in, before each answers:
+/// what's typed, whether it's being checked, and why it couldn't be kept. A tracker's kept once it
+/// answers, so rows left are gone as the sheet closes, and a tracker being changed stays as it was.
+@MainActor @Observable
+final class HostTrackerDrafts {
+  struct Draft: Identifiable, Equatable {
+    let id = UUID()
+    /// The tracker it changes, or nil, for a new one.
+    var changing: UUID?
+    var address = ""
+    var isChecking = false
+    var problem: String?
+    /// What was tried last, which isn't tried again as the row's left, until it's changed.
+    var tried: String?
+  }
+
+  private(set) var drafts: [Draft] = []
+
+  /// A new row to type in, or the empty one there is.
+  func start() -> UUID {
+    if let empty = self.drafts.first(where: { $0.changing == nil && $0.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.isChecking }) {
+      return empty.id
+    }
+    let draft = Draft()
+    self.drafts.append(draft)
+    return draft.id
+  }
+
+  /// A row to change a tracker's address in, with its address in it, or the one there is.
+  func change(_ tracker: HotlineServerConfiguration.Tracker) -> UUID {
+    if let draft = self.draft(changing: tracker.id) {
+      return draft.id
+    }
+    var draft = Draft()
+    draft.changing = tracker.id
+    draft.address = tracker.address
+    self.drafts.append(draft)
+    return draft.id
+  }
+
+  func draft(changing id: UUID) -> Draft? {
+    self.drafts.first { $0.changing == id }
+  }
+
+  func remove(_ id: UUID) {
+    self.drafts.removeAll { $0.id == id }
+  }
+
+  /// What's typed in a row, for its field.
+  func binding(for id: UUID) -> Binding<String> {
+    Binding {
+      self.drafts.first { $0.id == id }?.address ?? ""
+    } set: { typed in
+      self.type(typed, in: id)
+    }
+  }
+
+  /// Types in a row, which clears why it couldn't be kept, as that was of what was there.
+  func type(_ typed: String, in id: UUID) {
+    guard let index = self.drafts.firstIndex(where: { $0.id == id }), self.drafts[index].address != typed else {
       return
     }
-    var tracker = HotlineServerConfiguration.Tracker(host: typed)
-    if let colon = typed.lastIndex(of: ":"), let port = UInt16(typed[typed.index(after: colon)...]) {
-      tracker = HotlineServerConfiguration.Tracker(host: String(typed[..<colon]), port: port)
+    self.drafts[index].address = typed
+    self.drafts[index].problem = nil
+    self.drafts[index].tried = nil
+  }
+
+  /// Checks the tracker typed in a row and, once it answers, adds it, or changes the one the row's
+  /// for, keeping its password, and takes the row away, giving back the tracker's id. Or keeps why
+  /// it couldn't be, for the row to say. A row with nothing typed is taken away, as is one changing
+  /// a tracker to the address it has. What was tried last isn't tried again, unless it's `again`.
+  func commit(_ id: UUID, host: ServerHost, again: Bool = true) async -> UUID? {
+    guard let index = self.drafts.firstIndex(where: { $0.id == id }), !self.drafts[index].isChecking else {
+      return nil
     }
-    self.host.update { $0.trackers.append(tracker) }
-    self.newTracker = ""
-    // Asked at once, to say whether it's there.
-    Task {
-      await self.host.checkTrackers(only: [tracker.id])
+    let draft = self.drafts[index]
+    let typed = draft.address.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trackers = host.configuration.trackers
+    let changing = draft.changing.flatMap { changing in trackers.first { $0.id == changing } }
+    guard !typed.isEmpty else {
+      self.remove(id)
+      return nil
     }
+    guard again || typed != draft.tried else {
+      return nil
+    }
+    self.drafts[index].tried = typed
+    guard let address = HotlineServerConfiguration.Tracker.parse(typed) else {
+      self.drafts[index].problem = "That isn't a valid address."
+      return nil
+    }
+    func isAt(_ tracker: HotlineServerConfiguration.Tracker) -> Bool {
+      tracker.host.caseInsensitiveCompare(address.host) == .orderedSame && tracker.port == address.port
+    }
+    if let changing, isAt(changing) {
+      self.remove(id)
+      return changing.id
+    }
+    guard !trackers.contains(where: { $0.id != changing?.id && isAt($0) }) else {
+      self.drafts[index].problem = "It's already in the list."
+      return nil
+    }
+    guard changing != nil || trackers.count < HotlineServerConfiguration.maxTrackers else {
+      self.drafts[index].problem = "Your server can be listed on up to \(HotlineServerConfiguration.maxTrackers) trackers."
+      return nil
+    }
+    var tracker = changing ?? HotlineServerConfiguration.Tracker(host: address.host, port: address.port)
+    tracker.host = address.host
+    tracker.port = address.port
+    self.drafts[index].isChecking = true
+    self.drafts[index].problem = nil
+    let check = await host.checkTracker(tracker)
+    // Taken away while it was checked, as with Escape.
+    guard let index = self.drafts.firstIndex(where: { $0.id == id }) else {
+      return nil
+    }
+    self.drafts[index].isChecking = false
+    guard case .online = check else {
+      if case .offline(let reason) = check {
+        self.drafts[index].problem = reason
+      }
+      return nil
+    }
+    host.saveTracker(tracker, check: check)
+    self.remove(id)
+    return tracker.id
   }
 }
 
@@ -299,7 +698,7 @@ private struct HostTrackerLight: View {
   var body: some View {
     Circle()
       .fill(self.color)
-      .frame(width: 8, height: 8)
+      .frame(width: 7, height: 7)
       .accessibilityLabel(self.label)
   }
 
@@ -320,13 +719,16 @@ private struct HostTrackerLight: View {
   }
 
   private var label: String {
+    if self.failed {
+      return "Not working"
+    }
     switch self.check {
     case .online?:
-      "Online"
+      return "Online"
     case .offline?:
-      "Not responding"
+      return "Not responding"
     case .checking?, nil:
-      "Checking"
+      return "Checking"
     }
   }
 }

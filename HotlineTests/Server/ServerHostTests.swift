@@ -136,6 +136,95 @@ struct ServerHostTests {
     }
   }
 
+  @Test func trackerAddressesAreReadAsTheyreTyped() {
+    typealias Tracker = HotlineServerConfiguration.Tracker
+    func parsed(_ typed: String) -> String? {
+      Tracker.parse(typed).map { "\($0.host) \($0.port)" }
+    }
+    #expect(parsed("tracker.example.com") == "tracker.example.com 5499")
+    #expect(parsed("  tracker.example.com:5500 ") == "tracker.example.com 5500")
+    #expect(parsed("10.0.0.1:5499") == "10.0.0.1 5499")
+    #expect(parsed("[2001:db8::1]:5500") == "2001:db8::1 5500")
+    #expect(parsed("[2001:db8::1]") == "2001:db8::1 5499")
+    #expect(parsed("2001:db8::1") == "2001:db8::1 5499")
+    for typed in ["", ":5499", "tracker.example.com:", "tracker.example.com:port", "tracker.example.com:70000", "tracker.example.com:0", "tracker example.com", "hotline://tracker.example.com", "[2001:db8::1", "[2001:db8::1]5500", "a:b:c", "..."] {
+      #expect(parsed(typed) == nil, "\(typed)")
+    }
+    // The popular ones offered under + are each an address, once.
+    let popular = Hotline.Tracker.popular
+    #expect(popular.allSatisfy { parsed($0) == "\($0) 5499" })
+    #expect(Set(popular).count == popular.count)
+    // Shown as it's typed, with its port when it isn't the usual one.
+    #expect(Tracker(host: "tracker.example.com").address == "tracker.example.com")
+    #expect(Tracker(host: "tracker.example.com", port: 5500).address == "tracker.example.com:5500")
+    #expect(Tracker(host: "2001:db8::1", port: 5500).address == "[2001:db8::1]:5500")
+  }
+
+  @Test func aTrackerIsKeptOnceItAnswersAndChangedTheSameWay() async throws {
+    try await withHost { host in
+      let asked = TrackerAsks()
+      let listing = try await Self.listingTracker([("Elsewhere", 5500)], counting: asked)
+      defer { Task { await listing.stop() } }
+      let other = try await Self.listingTracker([("Elsewhere", 5500), ("Another", 5501)], counting: asked)
+      defer { Task { await other.stop() } }
+      let closed = try await NetSocket.listen(interface: .loopback)
+      let closedPort = closed.port
+      await closed.stop()
+      let drafts = HostTrackerDrafts()
+
+      // Typed in a row, it's checked, and kept once it answers, with how it answered.
+      let first = drafts.start()
+      drafts.type("127.0.0.1:\(listing.port + 1)", in: first)
+      let id = try #require(await drafts.commit(first, host: host))
+      #expect(host.configuration.trackers.map(\.address) == ["127.0.0.1:\(listing.port + 1)"])
+      #expect(host.trackerChecks[id] == .online(servers: 1, listsYours: nil))
+      #expect(drafts.drafts.isEmpty)
+
+      // One that doesn't answer, isn't an address, or is there already isn't kept, and says why.
+      let second = drafts.start()
+      drafts.type("127.0.0.1:\(closedPort + 1)", in: second)
+      #expect(await drafts.commit(second, host: host) == nil)
+      #expect(drafts.drafts.first?.problem == "Isn't taking connections")
+      drafts.type("127.0.0.1:port", in: second)
+      #expect(await drafts.commit(second, host: host) == nil)
+      #expect(drafts.drafts.first?.problem == "That isn't a valid address.")
+      drafts.type("127.0.0.1:\(listing.port + 1)", in: second)
+      #expect(await drafts.commit(second, host: host) == nil)
+      #expect(drafts.drafts.first?.problem == "It's already in the list.")
+      // Left without a change, it isn't tried again, and with nothing in it, it's gone.
+      #expect(await drafts.commit(second, host: host, again: false) == nil)
+      #expect(drafts.drafts.first?.problem == "It's already in the list.")
+      drafts.type("", in: second)
+      #expect(await drafts.commit(second, host: host) == nil)
+      #expect(drafts.drafts.isEmpty)
+      #expect(host.configuration.trackers.count == 1)
+
+      // Changed, it's checked the same way, keeping its password, and left as it was, it just goes.
+      host.setTrackerPassword("secret", for: id)
+      let tracker = try #require(host.configuration.trackers.first)
+      let unchanged = drafts.change(tracker)
+      #expect(drafts.drafts.first?.address == "127.0.0.1:\(listing.port + 1)")
+      #expect(await drafts.commit(unchanged, host: host) == id)
+      #expect(drafts.drafts.isEmpty)
+      let changed = drafts.change(tracker)
+      drafts.type("127.0.0.1:\(other.port + 1)", in: changed)
+      #expect(await drafts.commit(changed, host: host) == id)
+      #expect(host.configuration.trackers.map(\.address) == ["127.0.0.1:\(other.port + 1)"])
+      #expect(host.configuration.trackers.first?.password == "secret")
+      #expect(host.trackerChecks[id] == .online(servers: 2, listsYours: nil))
+
+      // Taken off, and no more than there can be.
+      host.removeTracker(id)
+      #expect(host.configuration.trackers.isEmpty)
+      #expect(host.trackerChecks[id] == nil)
+      host.update { $0.trackers = (0..<HotlineServerConfiguration.maxTrackers).map { .init(host: "tracker\($0).example.com") } }
+      let more = drafts.start()
+      drafts.type("127.0.0.1:\(listing.port + 1)", in: more)
+      #expect(await drafts.commit(more, host: host) == nil)
+      #expect(drafts.drafts.first?.problem == "Your server can be listed on up to 32 trackers.")
+    }
+  }
+
   /// A tracker on this Mac that answers each request for its list with `servers`, as trackers do
   /// over TCP, counting how many times it's asked.
   static func listingTracker(_ servers: [(name: String, port: UInt16)], counting asked: TrackerAsks) async throws -> NetSocket.Listener {

@@ -348,9 +348,27 @@ struct TrackerView: View {
         .help("Refresh Trackers")
       }
       
+      // Popular trackers, a click away, ticked once they're in the list, and below them, the way to
+      // add any other.
       ToolbarItem(placement: .primaryAction) {
-        Button {
-          trackerSheetPresented = true
+        Menu {
+          Section("Popular Trackers") {
+            ForEach(Tracker.popular, id: \.self) { address in
+              let added = self.hasTracker(address)
+              Toggle(address, isOn: Binding {
+                added
+              } set: { on in
+                if on {
+                  self.addTracker(address)
+                }
+              })
+              .disabled(added)
+            }
+          }
+          Divider()
+          Button("Add Tracker…") {
+            self.trackerSheetPresented = true
+          }
         } label: {
           Label("Add Tracker", systemImage: "point.3.filled.connected.trianglepath.dotted")
         }
@@ -379,6 +397,18 @@ struct TrackerView: View {
       .disabled(self.selection == nil)
       .hidden()
     }
+  }
+
+  /// Whether a tracker's in the list, on its usual port.
+  private func hasTracker(_ address: String) -> Bool {
+    self.bookmarks.contains { bookmark in
+      bookmark.type == .tracker && bookmark.address.caseInsensitiveCompare(address) == .orderedSame && bookmark.port == HotlinePorts.DefaultTrackerPort
+    }
+  }
+
+  /// Adds a tracker to the list, by its address, on its usual port.
+  private func addTracker(_ address: String) {
+    Bookmark.add(Bookmark(type: .tracker, name: address, address: address, port: HotlinePorts.DefaultTrackerPort), context: self.modelContext)
   }
 
   /// Opens an item in the list: connects to a server, or shows or hides a tracker's servers. With
