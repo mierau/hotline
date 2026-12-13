@@ -20,6 +20,7 @@ import AppKit
 struct ChatInputField: NSViewRepresentable {
   @Binding var text: String
   @Binding var height: CGFloat
+  var textSize: ChatTextSize = .standard
   var maxLines: Int = 5
   /// Your icon, where the chat has the senders', or nil for none.
   var iconID: Int? = nil
@@ -39,13 +40,21 @@ struct ChatInputField: NSViewRepresentable {
 
   /// How what's typed is laid out: in the chat's font, with lines as close as plain text's, so the
   /// field's as tall as it was before it was styled.
-  static let layout = Markdown.Layout(font: .systemFont(ofSize: NSFont.systemFontSize), lineSpacing: 0, imagePreviews: 0)
+  static func layout(for size: ChatTextSize) -> Markdown.Layout {
+    Markdown.Layout(font: size.font, lineSpacing: 0, imagePreviews: 0)
+  }
+
+  private static let lineMetrics = NSLayoutManager()
 
   /// A line's height, with nothing on it.
-  static let lineHeight: CGFloat = ceil(NSLayoutManager().defaultLineHeight(for: Self.layout.font))
+  static func lineHeight(for size: ChatTextSize) -> CGFloat {
+    ceil(self.lineMetrics.defaultLineHeight(for: size.font))
+  }
 
   /// Single-line height matching what `recalculateHeight` computes for an empty field.
-  static let defaultHeight: CGFloat = Self.lineHeight + ChatInputTextView.verticalInset * 2
+  static func defaultHeight(for size: ChatTextSize) -> CGFloat {
+    self.lineHeight(for: size) + ChatInputTextView.verticalInset * 2
+  }
 
   func makeCoordinator() -> Coordinator {
     Coordinator(self)
@@ -82,7 +91,8 @@ struct ChatInputField: NSViewRepresentable {
     textView.allowsUndo = true
     textView.isAutomaticLinkDetectionEnabled = false
     textView.isAutomaticDataDetectionEnabled = false
-    textView.font = Self.layout.font
+    textView.textSize = self.textSize
+    textView.font = self.textSize.font
     textView.drawsBackground = false
     textView.updateInsets()
     textView.textContainer?.lineFragmentPadding = 0
@@ -144,14 +154,21 @@ struct ChatInputField: NSViewRepresentable {
     if textView.hasMarkedText() {
       return
     }
-    if textView.string != self.text {
+    let sizeChanged = textView.textSize != self.textSize
+    if sizeChanged {
+      context.coordinator.updateTextSize(in: textView)
+    }
+    let textChanged = textView.string != self.text
+    if textChanged {
       textView.string = self.text
+    }
+    if textChanged || sizeChanged {
       // Defer recalculation so the @Binding height update is not dropped
       // by SwiftUI (setting state during an update pass can be silently ignored).
       DispatchQueue.main.async {
         context.coordinator.recalculateHeight()
         // As it is now, as for a draft that's come back, or an empty field once it's sent.
-        context.coordinator.updateCommands(edited: true)
+        context.coordinator.updateCommands(edited: textChanged)
       }
     }
   }
@@ -189,11 +206,24 @@ struct ChatInputField: NSViewRepresentable {
 
     init(_ parent: ChatInputField) {
       self.parent = parent
-      super.init(editor: parent.markdownEditor, layout: ChatInputField.layout)
+      super.init(editor: parent.markdownEditor, layout: ChatInputField.layout(for: parent.textSize))
+    }
+
+    func updateTextSize(in textView: ChatInputTextView) {
+      textView.textSize = self.parent.textSize
+      self.use(layout: ChatInputField.layout(for: textView.textSize), in: textView)
+      if let storage = textView.textStorage {
+        self.highlightCommand(in: storage)
+      }
+      textView.updateIconPosition()
     }
 
     override func textDidChange(_ notification: Notification) {
       guard let textView = self.textView else { return }
+      // A size change during composition was deferred until this edit.
+      if textView.textSize != self.parent.textSize, !textView.hasMarkedText() {
+        self.updateTextSize(in: textView)
+      }
       self.parent.text = textView.string
       self.recalculateHeight()
       self.updateCommands(edited: true)
@@ -257,7 +287,7 @@ struct ChatInputField: NSViewRepresentable {
     func recalculateHeight() {
       guard let textView = self.textView else { return }
 
-      let lineHeight = ChatInputField.lineHeight
+      let lineHeight = textView.lineHeight
       let maxContentHeight = ceil(lineHeight * CGFloat(self.parent.maxLines))
 
       // TextKit 2 first, as asking for the layout manager switches a text view to TextKit 1, which
@@ -630,6 +660,9 @@ extension ChatInputField.Coordinator {
 /// Laid out like the messages above: your icon where they have their senders', and the text where
 /// theirs starts.
 class ChatInputTextView: MarkdownEditingTextView {
+  var textSize: ChatTextSize = .standard
+  var lineHeight: CGFloat { ChatInputField.lineHeight(for: self.textSize) }
+
   var submitHandler: ((_ announce: Bool) -> Void)?
   var frameResizeHandler: (() -> Void)?
   /// The names Tab completes, best first.
@@ -770,7 +803,7 @@ class ChatInputTextView: MarkdownEditingTextView {
     (hint as NSString).draw(
       with: NSRect(x: caret.maxX, y: caret.minY, width: room, height: caret.height),
       options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-      attributes: [.font: ChatInputField.layout.font, .foregroundColor: self.hintColor, .paragraphStyle: paragraph]
+      attributes: [.font: self.textSize.font, .foregroundColor: self.hintColor, .paragraphStyle: paragraph]
     )
   }
 
@@ -877,7 +910,7 @@ class ChatInputTextView: MarkdownEditingTextView {
     }
     // The first line, or with no text, where it would be. TextKit 2 first, as asking for the layout
     // manager switches a text view to TextKit 1.
-    var lineRect = NSRect(x: 0, y: 0, width: 0, height: ChatInputField.lineHeight)
+    var lineRect = NSRect(x: 0, y: 0, width: 0, height: self.lineHeight)
     if let textLayoutManager = self.textLayoutManager {
       if let fragment = textLayoutManager.textLayoutFragment(for: textLayoutManager.documentRange.location),
          let line = fragment.textLineFragments.first {

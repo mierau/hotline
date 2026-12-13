@@ -133,6 +133,7 @@ enum PrefsKeys: String {
   case useServerThemedColors = "use server themed colors"
   case showJoinLeaveMessages = "show join leave messages"
   case showChatIcons = "show chat icons"
+  case chatTextSize = "chat text size"
   case playsGIFs = "plays gifs"
   /// Previews on or off, as they were before there was a choice of sites, read only for
   /// `ImagePreviews.saved(in:)`.
@@ -193,6 +194,7 @@ class Prefs {
       PrefsKeys.useServerThemedColors.rawValue: true,
       PrefsKeys.showJoinLeaveMessages.rawValue: true,
       PrefsKeys.showChatIcons.rawValue: true,
+      PrefsKeys.chatTextSize.rawValue: ChatTextSize.standard.rawValue,
       PrefsKeys.playsGIFs.rawValue: true,
       PrefsKeys.chatHistoryRetention.rawValue: ChatHistoryRetention.standard.rawValue,
       PrefsKeys.filesViewMode.rawValue: "grid",
@@ -233,6 +235,7 @@ class Prefs {
     self.useServerThemedColors = UserDefaults.standard.bool(forKey: PrefsKeys.useServerThemedColors.rawValue)
     self.showJoinLeaveMessages = UserDefaults.standard.bool(forKey: PrefsKeys.showJoinLeaveMessages.rawValue)
     self.showChatIcons = UserDefaults.standard.bool(forKey: PrefsKeys.showChatIcons.rawValue)
+    self.chatTextSize = ChatTextSize.saved()
     self.playsGIFs = UserDefaults.standard.bool(forKey: PrefsKeys.playsGIFs.rawValue)
     self.imagePreviews = ImagePreviews.saved()
     self.hideOffensiveWords = UserDefaults.standard.object(forKey: PrefsKeys.hideOffensiveWords.rawValue) as? Bool
@@ -406,6 +409,10 @@ class Prefs {
     didSet { UserDefaults.standard.set(self.showChatIcons, forKey: PrefsKeys.showChatIcons.rawValue) }
   }
 
+  var chatTextSize: ChatTextSize {
+    didSet { UserDefaults.standard.set(self.chatTextSize.rawValue, forKey: PrefsKeys.chatTextSize.rawValue) }
+  }
+
   /// Whether GIFs, and other animated pictures, play by themselves in previews, unless the system's
   /// Animated Images setting is off, or only while the pointer's over them.
   var playsGIFs: Bool {
@@ -551,6 +558,31 @@ class Prefs {
     return url.lastPathComponent
   }
 
+}
+
+enum ChatTextSize: String, CaseIterable, Identifiable, Sendable {
+  case small, standard, large, larger, largest
+
+  static func saved(in defaults: UserDefaults = .standard) -> ChatTextSize {
+    defaults.string(forKey: PrefsKeys.chatTextSize.rawValue).flatMap(ChatTextSize.init(rawValue:)) ?? .standard
+  }
+
+  var id: String { self.rawValue }
+  var title: String { self.rawValue.capitalized }
+
+  var pointSize: CGFloat {
+    switch self {
+    case .small: NSFont.systemFontSize - 2
+    case .standard: NSFont.systemFontSize
+    case .large: NSFont.systemFontSize + 2
+    case .larger: NSFont.systemFontSize + 4
+    case .largest: NSFont.systemFontSize + 6
+    }
+  }
+
+  var font: NSFont {
+    NSFont.systemFont(ofSize: self.pointSize)
+  }
 }
 
 /// How long chat, and private messages, are kept on this Mac, for when you're back on a server.

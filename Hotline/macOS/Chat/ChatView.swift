@@ -26,7 +26,7 @@ struct ChatView: View {
   @State private var searchTask: Task<Void, Never>?
   @State private var stableBannerFileURL: URL?
   @State private var stableBannerIsAnimated: Bool = false
-  @State private var inputHeight: CGFloat = ChatInputField.defaultHeight
+  @State private var inputHeight: CGFloat = ChatInputField.defaultHeight(for: Prefs.shared.chatTextSize)
   @State private var fileDetails: FileDetails?
   @State private var linkIndex = ChatLinkIndex()
   /// What the Format menu works through while you're typing.
@@ -83,6 +83,7 @@ struct ChatView: View {
       // MARK: Chat Text View
       ChatTranscriptView(
         messages: self.displayedMessages,
+        textSize: Prefs.shared.chatTextSize,
         searchQuery: self.debouncedQuery,
         watchWords: HighlightWord.chatWords,
         isFiltered: !self.debouncedQuery.isEmpty,
@@ -279,6 +280,7 @@ struct ChatView: View {
     return ChatInputField(
       text: input,
       height: self.$inputHeight,
+      textSize: Prefs.shared.chatTextSize,
       // Yours as the user list shows it, when the chat shows icons.
       iconID: Prefs.shared.showChatIcons ? self.model.ownIconID : nil,
       namesToComplete: { self.namesToComplete() },

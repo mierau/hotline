@@ -5,6 +5,7 @@ import AppKit
 /// links to Hotline servers do.
 struct ChatTranscriptView: NSViewRepresentable {
   let messages: [ChatMessage]
+  var textSize: ChatTextSize = .standard
   var searchQuery: String = ""
   var watchWords: [HighlightWord] = []
   var isFiltered: Bool = false
@@ -65,7 +66,17 @@ struct ChatTranscriptView: NSViewRepresentable {
     let coordinator = context.coordinator
     coordinator.onCacheUpdate = self.onCacheUpdate
     let theme = context.environment.serverTheme
-    coordinator.options = ChatMessageRenderer.Options(showsIcons: self.showsIcons, previewsImages: self.previewsImages, imageSources: context.environment.imageSources, showsConnections: self.showsConnections, adminColor: theme?.admin, secondaryColor: theme?.secondaryText, tertiaryColor: theme?.tertiaryText, hidesWords: self.hidesWords)
+    coordinator.options = ChatMessageRenderer.Options(
+      font: self.textSize.font,
+      showsIcons: self.showsIcons,
+      previewsImages: self.previewsImages,
+      imageSources: context.environment.imageSources,
+      showsConnections: self.showsConnections,
+      adminColor: theme?.admin,
+      secondaryColor: theme?.secondaryText,
+      tertiaryColor: theme?.tertiaryText,
+      hidesWords: self.hidesWords
+    )
 
     if let textView = coordinator.textView {
       textView.applyServerTheme(theme)
@@ -235,7 +246,7 @@ struct ChatTranscriptView: NSViewRepresentable {
     private static let renderingKey = NSAttributedString.Key("chatRendering")
 
     private var rendering: String {
-      "icons \(self.options.showsIcons), previews \(self.options.previewsImages), connections \(self.options.showsConnections), hidden words \(self.options.hidesWords), admins \(self.options.adminColor?.description ?? "red"), secondary \(self.options.secondaryColor?.description ?? "system"), tertiary \(self.options.tertiaryColor?.description ?? "system")"
+      "font \(self.options.font.fontName) \(self.options.font.pointSize), icons \(self.options.showsIcons), previews \(self.options.previewsImages), connections \(self.options.showsConnections), hidden words \(self.options.hidesWords), admins \(self.options.adminColor?.description ?? "red"), secondary \(self.options.secondaryColor?.description ?? "system"), tertiary \(self.options.tertiaryColor?.description ?? "system")"
     }
 
     /// Keeps the chat's text for when it's shown again, as it goes, rather than copying all of it

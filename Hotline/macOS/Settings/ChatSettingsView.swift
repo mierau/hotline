@@ -16,6 +16,11 @@ struct ChatSettingsView: View {
     @Bindable var preferences = Prefs.shared
 
     Form {
+      Picker("Text size", selection: $preferences.chatTextSize) {
+        ForEach(ChatTextSize.allCases) { size in
+          Text(size.title).tag(size)
+        }
+      }
       Toggle("Show connections in chat", isOn: $preferences.showJoinLeaveMessages)
       Toggle("Show user icons in chat", isOn: $preferences.showChatIcons)
       // Off, and said why, while the system's Animated Images setting has them stop.

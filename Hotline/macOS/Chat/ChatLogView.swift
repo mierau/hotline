@@ -63,6 +63,7 @@ struct ChatLogView: View {
   private var transcript: some View {
     ChatTranscriptView(
       messages: self.debouncedQuery.isEmpty ? self.messages : self.searchResults,
+      textSize: Prefs.shared.chatTextSize,
       searchQuery: self.debouncedQuery,
       watchWords: HighlightWord.chatWords,
       isFiltered: !self.debouncedQuery.isEmpty,
