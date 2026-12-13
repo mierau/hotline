@@ -35,6 +35,65 @@ struct ChatFormattingTests {
     #expect(self.render("mars: just a plain message").string == "mars: just a plain message")
   }
 
+  // MARK: Text Size
+
+  @Test func chatTextSizeAppliesToNamesAndMessages() throws {
+    #expect(ChatTextSize.standard.pointSize == NSFont.systemFontSize)
+    #expect(ChatTextSize.largest.pointSize > ChatTextSize.standard.pointSize)
+    for size in ChatTextSize.allCases {
+      for body in ["こんにちは", "**漢字**"] {
+        let message = ChatMessage(text: "mars: \(body)", type: .message, date: Date())
+        let text = ChatMessageRenderer.render(message, options: .init(font: size.font))
+        let sender = try #require(text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let words = try #require(text.attribute(.font, at: text.length - 1, effectiveRange: nil) as? NSFont)
+        #expect(sender.pointSize == size.pointSize)
+        #expect(words.pointSize == size.pointSize)
+      }
+    }
+  }
+
+  @Test func savedChatTextSizeFallsBackToStandard() throws {
+    let suite = "ChatFormattingTests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(ChatTextSize.saved(in: defaults) == .standard)
+    defaults.set(ChatTextSize.largest.rawValue, forKey: PrefsKeys.chatTextSize.rawValue)
+    #expect(ChatTextSize.saved(in: defaults) == .largest)
+    defaults.set("unknown", forKey: PrefsKeys.chatTextSize.rawValue)
+    #expect(ChatTextSize.saved(in: defaults) == .standard)
+  }
+
+  @MainActor
+  @Test func chatInputGrowsAndRestylesTheDraft() throws {
+    #expect(ChatInputField.lineHeight(for: .largest) > ChatInputField.lineHeight(for: .standard))
+    let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+    let coordinator = MarkdownTextCoordinator(editor: MarkdownEditor(), layout: ChatInputField.layout(for: .standard))
+    coordinator.attach(view)
+    view.string = "こんにちは"
+    coordinator.use(layout: ChatInputField.layout(for: .largest), in: view)
+    let font = try #require(view.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+    #expect(font.pointSize == ChatTextSize.largest.pointSize)
+    #expect((view.typingAttributes[.font] as? NSFont)?.pointSize == ChatTextSize.largest.pointSize)
+  }
+
+  @MainActor
+  @Test func changingChatTextSizeRebuildsCachedMessages() throws {
+    let messages = [ChatMessage(text: "mars: こんにちは", type: .message, date: Date())]
+    let view = ChatTranscriptTextView(usingTextLayoutManager: true)
+    view.configure()
+    let coordinator = ChatTranscriptView.Coordinator()
+    coordinator.textView = view
+    var saved: NSAttributedString?
+    coordinator.onCacheUpdate = { text, _ in saved = text }
+    coordinator.update(messages: messages, isFiltered: false, cachedText: nil, cachedCount: 0)
+    coordinator.saveForLater()
+    let cached = try #require(saved)
+    coordinator.options.font = ChatTextSize.largest.font
+    coordinator.update(messages: messages, isFiltered: false, cachedText: cached, cachedCount: messages.count)
+    let font = try #require(view.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+    #expect(font.pointSize == ChatTextSize.largest.pointSize)
+  }
+
   // MARK: Who It's From
 
   @Test func fromTheLongestNameOnTheServer() {

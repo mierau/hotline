@@ -34,6 +34,7 @@ enum ChatMessageRenderer {
 
   /// How messages are shown: what the settings ask for, and which server the chat is on.
   struct Options: Equatable {
+    var font: NSFont = ChatMessageRenderer.baseFont
     /// Whether messages have their sender's icon before them. Without, there's no icon column.
     var showsIcons = true
     /// Whether links to images have a preview under them.
@@ -54,12 +55,20 @@ enum ChatMessageRenderer {
     /// Whether swearing and slurs are hidden, as Settings can have it.
     var hidesWords = false
 
+    var semiboldFont: NSFont {
+      NSFont.systemFont(ofSize: self.font.pointSize, weight: .semibold)
+    }
+
+    var smallFont: NSFont {
+      NSFont.systemFont(ofSize: self.font.pointSize - NSFont.systemFontSize + NSFont.smallSystemFontSize)
+    }
+
     /// How what's said is laid out: in chat's font, starting after the icon column, and further in
     /// than the name, where a message's wrapped lines start, with code blocks closer to what's
     /// around them, previews, if images are previewed, and in the server's theme's colors.
     var layout: Markdown.Layout {
       Markdown.Layout(
-        font: ChatMessageRenderer.baseFont,
+        font: self.font,
         lineSpacing: 3,
         indent: (self.showsIcons ? ChatMessageRenderer.textIndent : 0) + ChatMessageRenderer.hangingIndent,
         codePadding: ChatMessageRenderer.codeBlockPadding,
@@ -95,8 +104,7 @@ enum ChatMessageRenderer {
   /// message's wrapped lines do.
   static let codeBlockPadding = NSSize(width: 8, height: 6)
 
-  static let baseFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-  static let semiboldFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+  static let baseFont = ChatTextSize.standard.font
   static let linkColor = NSColor(named: "Link Color") ?? .linkColor
   private static let adminColor = NSColor(named: "Hotline Red") ?? .systemRed
 
@@ -182,7 +190,7 @@ enum ChatMessageRenderer {
     let startsWithWords = text.length == 0
       || (text.attribute(Markdown.blockKey, at: 0, effectiveRange: nil) == nil && !(text.attribute(.attachment, at: 0, effectiveRange: nil) is ImageAttachment))
     if named, !startsWithWords {
-      text.insert(NSAttributedString(string: "\n", attributes: [.font: self.baseFont, .paragraphStyle: layout.paragraph()]), at: 0)
+      text.insert(NSAttributedString(string: "\n", attributes: [.font: options.font, .paragraphStyle: layout.paragraph()]), at: 0)
     }
     // Room before the message, from the one before it, but for one going on from it, and after it,
     // as much as messages from the same person have between them, or more, after code.
@@ -211,7 +219,7 @@ enum ChatMessageRenderer {
       // In the first line's style, or a message's, with nothing after the name.
       let paragraph = text.length > 0 ? text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle : nil
       let nameAttributes: [NSAttributedString.Key: Any] = [
-        .font: self.semiboldFont,
+        .font: options.semiboldFont,
         .foregroundColor: message.isAdmin ? options.adminColor ?? self.adminColor : NSColor.textColor,
         .paragraphStyle: paragraph ?? self.messageParagraph(showsIcons: options.showsIcons),
         self.skipHighlightKey: true,
@@ -254,7 +262,7 @@ enum ChatMessageRenderer {
   /// quicker.
   private static func words(_ message: ChatMessage, continuing: Bool, options: Options) -> NSMutableAttributedString {
     var attributes: [NSAttributedString.Key: Any] = [
-      .font: self.baseFont,
+      .font: options.font,
       .foregroundColor: NSColor.textColor,
       .paragraphStyle: self.messageParagraph(continuing: continuing, showsIcons: options.showsIcons),
       self.messageIDKey: message.id,
@@ -281,7 +289,7 @@ enum ChatMessageRenderer {
     let text = NSMutableAttributedString(string: String(words), attributes: attributes)
 
     if let username = message.username, !continuing {
-      attributes[.font] = self.semiboldFont
+      attributes[.font] = options.semiboldFont
       attributes[.foregroundColor] = message.isAdmin ? options.adminColor ?? self.adminColor : NSColor.textColor
       attributes[self.skipHighlightKey] = true
       let name = NSMutableAttributedString(string: "\(username): ", attributes: attributes)
@@ -307,7 +315,7 @@ enum ChatMessageRenderer {
 
   private static func emote(_ message: ChatMessage, options: Options) -> NSMutableAttributedString {
     let paragraph = self.messageParagraph(showsIcons: options.showsIcons)
-    let italic = NSFont(descriptor: self.baseFont.fontDescriptor.withSymbolicTraits(.italic), size: self.baseFont.pointSize) ?? self.baseFont
+    let italic = Markdown.font(options.font, adding: .italic)
 
     // Without the "*** " that marks an emote.
     let displayText = self.lineSeparated(message.text.firstMatch(of: ChatMessage.emoteParser).map { String($0.1) } ?? message.text)
@@ -346,9 +354,9 @@ enum ChatMessageRenderer {
     switch marker {
     case .arrow(let arrow):
       mark = NSAttributedString(string: arrow)
-      markWidth = (arrow as NSString).size(withAttributes: [.font: self.baseFont]).width
+      markWidth = (arrow as NSString).size(withAttributes: [.font: options.font]).width
     case .symbol(let name):
-      let attachment = self.symbolAttachment(name, color: color)
+      let attachment = self.symbolAttachment(name, color: color, font: options.font)
       mark = NSAttributedString(attachment: attachment)
       markWidth = attachment.bounds.width
     }
@@ -368,7 +376,7 @@ enum ChatMessageRenderer {
     let text = NSMutableAttributedString(attributedString: mark)
     text.append(NSAttributedString(string: "\t\(message.text)"))
     text.addAttributes([
-      .font: self.baseFont,
+      .font: options.font,
       .foregroundColor: color,
       .paragraphStyle: paragraph,
       self.skipHighlightKey: true,
@@ -376,15 +384,12 @@ enum ChatMessageRenderer {
     return text
   }
 
-  /// How big an SF Symbol marking a line is, to look as big as the arrows marking the others. A
-  /// narrow one, like the pin, is taller than they are.
-  private static let markerSymbolSize: CGFloat = 10
-
   /// An SF Symbol marking a line, in the line's color, its middle level with the arrows' on the
   /// lines around it.
-  private static func symbolAttachment(_ name: String, color: NSColor) -> NSTextAttachment {
+  private static func symbolAttachment(_ name: String, color: NSColor, font: NSFont) -> NSTextAttachment {
     let attachment = NSTextAttachment()
-    let configuration = NSImage.SymbolConfiguration(pointSize: self.markerSymbolSize, weight: .regular)
+    let markerSize = 10 * font.pointSize / self.baseFont.pointSize
+    let configuration = NSImage.SymbolConfiguration(pointSize: markerSize, weight: .regular)
     guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration) else {
       // Rather than the 32 points square an attachment without bounds takes.
       attachment.bounds = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -401,14 +406,14 @@ enum ChatMessageRenderer {
     // Drawn each time, for a color that's different in dark mode.
     image.cacheMode = .never
     attachment.image = image
-    let y = self.arrowMidY - symbol.alignmentRect.midY
+    let y = self.arrowMidY(for: font) - symbol.alignmentRect.midY
     attachment.bounds = CGRect(x: 0, y: y.rounded(), width: symbol.size.width, height: symbol.size.height)
     return attachment
   }
 
   /// How far above the baseline the middle of the arrows marking lines is.
-  private static var arrowMidY: CGFloat {
-    let font = self.baseFont as CTFont
+  private static func arrowMidY(for font: NSFont) -> CGFloat {
+    let font = font as CTFont
     var character = UniChar(0x2192)
     var glyph = CGGlyph()
     CTFontGetGlyphsForCharacters(font, &character, &glyph, 1)
@@ -429,7 +434,7 @@ enum ChatMessageRenderer {
     let text = NSMutableAttributedString(
       string: self.dividerDate(message.date),
       attributes: [
-        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+        .font: options.smallFont,
         .foregroundColor: options.tertiaryColor ?? NSColor.tertiaryLabelColor,
         .paragraphStyle: paragraph,
       ]
@@ -465,7 +470,7 @@ enum ChatMessageRenderer {
     // line from where it's centered, without the spaces it starts with.
     let lines = message.text.replacingOccurrences(of: "[\\r\\n]\\s*", with: "\u{2028}", options: .regularExpression)
     let layout = Markdown.Layout(
-      font: self.baseFont,
+      font: options.font,
       lineSpacing: 3,
       imagePreviews: 0,
       blocks: false,

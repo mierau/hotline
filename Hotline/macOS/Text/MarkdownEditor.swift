@@ -495,7 +495,7 @@ class MarkdownTextCoordinator: NSObject, NSTextViewDelegate, NSTextStorageDelega
   let editor: MarkdownEditor
   /// How what's written is laid out, as the board's posts are, or chat's messages, but for its
   /// colors.
-  let layout: Markdown.Layout
+  private(set) var layout: Markdown.Layout
   /// For code blocks' backgrounds and quotes' bars.
   let fragments = MarkdownFragments.editor()
   /// What's written is styled in, a server's theme's colors, or the system's.
@@ -577,6 +577,19 @@ class MarkdownTextCoordinator: NSObject, NSTextViewDelegate, NSTextStorageDelega
     // The editor's text only changes on the main thread.
     MainActor.assumeIsolated {
       self.editor.textChanged(in: editedRange, changeInLength: delta)
+    }
+  }
+
+  /// Leave the composition intact until the input method commits it.
+  func use(layout: Markdown.Layout, in textView: NSTextView) {
+    guard layout != self.layout, !textView.hasMarkedText() else {
+      return
+    }
+    self.layout = layout
+    textView.font = layout.font
+    textView.typingAttributes = layout.attributes
+    if let storage = textView.textStorage {
+      self.code = Markdown.style(storage, layout: layout, colors: self.colors)
     }
   }
 
