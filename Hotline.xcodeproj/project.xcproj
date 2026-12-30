@@ -263,6 +263,7 @@
               ],
             },
             { "path": "HotlineProtocol.swift", "target-membership": [ "Hotline/compile-sources" ] },
+            { "path": "HotlineFileSearch.swift", "target-membership": [ "Hotline/compile-sources" ] },
             { "path": "HotlineExtensions.swift", "target-membership": [ "Hotline/compile-sources" ] },
             { "path": "HotlineDataBuilder.swift", "target-membership": [ "Hotline/compile-sources" ] },
             {

@@ -48,8 +48,14 @@ enum FileSearchStatus: Equatable {
   case idle
   case searching(processed: Int, pending: Int)
   case completed(processed: Int)
+  case partial
   case cancelled(processed: Int)
   case failed(String)
+
+  var hasWarning: Bool {
+    if case .failed = self { return true }
+    return self == .partial
+  }
 
   var isActive: Bool {
     if case .searching = self {
@@ -541,6 +547,7 @@ class HotlineState: Equatable {
   var fileSearchResults: [FileInfo] = []
   var fileSearchStatus: FileSearchStatus = .idle
   var fileSearchQuery: String = ""
+  var supportsFileSearch = false
   var fileSearchConfig = FileSearchConfig()
   var fileSearchScannedFolders: Int = 0
   var fileSearchCurrentPath: [String]? = nil

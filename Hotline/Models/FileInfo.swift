@@ -147,7 +147,14 @@ import UniformTypeIdentifiers
     return false
   }
   
-  init(hotlineFile: HotlineFile) {
+  /// Only hits have a location label. Keep the components separate for file actions.
+  private(set) var searchParent: String?
+
+  init(hotlineFile: HotlineFile, searchResult: Bool = false) {
+    if searchResult {
+      let parent = hotlineFile.path.dropLast()
+      self.searchParent = parent.isEmpty ? "/" : parent.joined(separator: " › ")
+    }
     self.id = UUID()
     self.path = hotlineFile.path
     self.name = hotlineFile.name

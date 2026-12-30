@@ -702,12 +702,20 @@ public class HotlineFile: Identifiable, Hashable {
   
   /// A file or folder as the server lists it, or nil if it's cut short. Its reserved four bytes and
   /// its name's script are between its size and its name.
-  init?(from data: [UInt8]) {
+  init?(from data: [UInt8], fileEncoding: String.Encoding? = nil) {
     guard let typeRaw = data.read(UInt32.self, at: 0),
           let creatorRaw = data.read(UInt32.self, at: 4),
           let fileSize = data.read(UInt32.self, at: 8),
           let nameLength = data.read(UInt16.self, at: 18),
-          let name = data.readString(at: 20, length: Int(nameLength)) else {
+          20 + Int(nameLength) <= data.count else {
+      return nil
+    }
+    let decoded = if let fileEncoding {
+      String(bytes: data[20..<(20 + Int(nameLength))], encoding: fileEncoding)
+    } else {
+      data.readString(at: 20, length: Int(nameLength))
+    }
+    guard let name = decoded else {
       return nil
     }
     self.type = typeRaw.fourCharCode()
@@ -895,7 +903,7 @@ struct HotlineTransactionField {
 
   /// A path, or nil for one the protocol can't say: one with a name of more than 255 bytes, or too
   /// much for a field. Cutting it short would make it a different path.
-  init?(type: HotlineTransactionFieldType, pathComponents: [String]) {
+  init?(type: HotlineTransactionFieldType, pathComponents: [String], fileEncoding: String.Encoding? = nil) {
     var pathData: [UInt8] = []
 
     guard let count = UInt16(exactly: pathComponents.count) else {
@@ -905,8 +913,9 @@ struct HotlineTransactionField {
     for name in pathComponents {
       pathData.append(UInt16(0), endian: .big)
 
-      let nameData = name.data(using: .macOSRoman, allowLossyConversion: true) ?? Data()
-      guard let nameLength = UInt8(exactly: nameData.count) else {
+      guard let nameData = name.data(using: fileEncoding ?? .macOSRoman, allowLossyConversion: fileEncoding == nil),
+            fileEncoding == nil || (!nameData.isEmpty && !nameData.contains(0)),
+            let nameLength = UInt8(exactly: nameData.count) else {
         return nil
       }
       pathData.append(nameLength)
@@ -977,8 +986,8 @@ struct HotlineTransactionField {
     return HotlineUser(from: self.data)
   }
 
-  func getFile() -> HotlineFile? {
-    return HotlineFile(from: self.data)
+  func getFile(encoding: String.Encoding? = nil) -> HotlineFile? {
+    return HotlineFile(from: self.data, fileEncoding: encoding)
   }
 
   func getNewsCategory() -> HotlineNewsCategory? {
@@ -1028,8 +1037,14 @@ struct HotlineTransaction {
     self.init(type: HotlineTransactionType(rawValue: type) ?? .unknown, flags: flags, isReply: isReply, id: id, errorCode: errorCode, totalSize: totalSize, dataSize: dataSize)
   }
   
+  // Classic transactions tolerate a short list. Negotiated operations can insist
+  // on a complete one, even when the broken field is one we don't recognize.
+  var completeFields = true
+
   mutating func decodeFields(from data: [UInt8]) {
-    self.fields.append(contentsOf: Self.fields(in: data))
+    let list = Self.fieldList(in: data)
+    self.completeFields = list.complete
+    self.fields.append(contentsOf: list.fields)
   }
 
   /// The fields in a list of them, as transactions and the records in them have it: a count, then
@@ -1038,8 +1053,12 @@ struct HotlineTransaction {
   /// It's read in one pass, and only as far as the bytes go, however many the count says, so the
   /// time it takes only grows with the bytes.
   static func fields(in bytes: [UInt8]) -> [HotlineTransactionField] {
+    self.fieldList(in: bytes).fields
+  }
+
+  static func fieldList(in bytes: [UInt8]) -> (fields: [HotlineTransactionField], complete: Bool) {
     guard bytes.count >= 2 else {
-      return []
+      return ([], false)
     }
     let count = Int(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
     var fields: [HotlineTransactionField] = []
@@ -1047,21 +1066,21 @@ struct HotlineTransaction {
     var offset = 2
     for _ in 0..<count {
       guard offset + 4 <= bytes.count else {
-        break
+        return (fields, false)
       }
       let type = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
       let size = UInt16(bytes[offset + 2]) << 8 | UInt16(bytes[offset + 3])
       let start = offset + 4
       let end = start + Int(size)
       guard end <= bytes.count else {
-        break
+        return (fields, false)
       }
       offset = end
       if let fieldType = HotlineTransactionFieldType(rawValue: type) {
         fields.append(HotlineTransactionField(type: fieldType, dataSize: size, data: Array(bytes[start..<end])))
       }
     }
-    return fields
+    return (fields, offset == bytes.count)
   }
   
   init(type: HotlineTransactionType, flags: UInt8, isReply: UInt8, id: UInt32, errorCode: UInt32, totalSize: UInt32, dataSize: UInt32) {
@@ -1104,8 +1123,8 @@ struct HotlineTransaction {
   }
   
   /// Adds a path, or throws `tooLong` for one the protocol can't say, rather than a different one.
-  mutating func setFieldPath(type: HotlineTransactionFieldType, val: [String]) throws {
-    guard let field = HotlineTransactionField(type: type, pathComponents: val) else {
+  mutating func setFieldPath(type: HotlineTransactionFieldType, val: [String], fileEncoding: String.Encoding? = nil) throws {
+    guard let field = HotlineTransactionField(type: type, pathComponents: val, fileEncoding: fileEncoding) else {
       throw HotlineClientError.tooLong
     }
     self.fields.append(field)
@@ -1308,7 +1327,7 @@ extension HotlineTransaction: NetSocketDecodable {
     guard dataSize > 0 else { return }
 
     let bodyData = try await socket.read(Int(dataSize))
-    self.fields = Self.fields(in: [UInt8](bodyData))
+    self.decodeFields(from: [UInt8](bodyData))
   }
 }
 
@@ -1374,6 +1393,10 @@ enum HotlineTransactionFieldType: UInt16 {
   case newsArticleParentArticle = 335 // Integer
   case newsArticleFirstChildArticle = 336 // Integer
   case newsArticleRecursiveDelete = 337 // Integer
+  case capabilities = 496
+  case fileSize64 = 497
+  case fileSearchResult = 1072
+  case fileSearchError = 1073
   // This app's own, in a block no classic server, nor any extension of the protocol we know of, uses.
   case serverFeatures = 0x4801 // Integer: HotlineServerFeatures, in a login's reply
   case banLength = 0x4802 // Integer: seconds a temporary ban lasts, for a server that says it takes it
@@ -1443,6 +1466,7 @@ enum HotlineTransactionType: UInt16 {
   case postNewsArticle = 410
   case deleteNewsArticle = 411
   case connectionKeepAlive = 500
+  case searchFiles = 1030
 
   case unknown = 15000
 }

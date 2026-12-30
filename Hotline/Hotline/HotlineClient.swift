@@ -180,11 +180,13 @@ public struct HotlineServerInfo: Sendable {
   let version: UInt16
   /// What it says it does beyond classic servers, or nothing, as classic servers don't say.
   let features: HotlineServerFeatures
+  let supportsFileSearch: Bool
 
-  public init(name: String?, version: UInt16, features: HotlineServerFeatures = []) {
+  public init(name: String?, version: UInt16, features: HotlineServerFeatures = [], supportsFileSearch: Bool = false) {
     self.name = name
     self.version = version
     self.features = features
+    self.supportsFileSearch = supportsFileSearch
   }
 }
 
@@ -225,6 +227,11 @@ public actor HotlineClient {
 
   private let socket: NetSocket
   private var serverInfo: HotlineServerInfo?
+  private var pendingFileSearchIDs: Set<UInt32> = []
+  private var listingEncoding: String.Encoding?
+  private var fileEncoding: String.Encoding? {
+    self.serverInfo?.supportsFileSearch == true ? (self.listingEncoding ?? .macOSRoman) : nil
+  }
   private var loginInfo: HotlineLogin?
   private var isConnected: Bool = true
 
@@ -503,6 +510,7 @@ public actor HotlineClient {
     transaction.setFieldUInt16(type: .userIconID, val: login.iconID)
     transaction.setFieldString(type: .userName, val: login.username)
     transaction.setFieldUInt32(type: .versionNumber, val: 123)
+    transaction.setFieldUInt32(type: .capabilities, val: HotlineFileSearch.capability)
 
     let reply = try await sendTransaction(transaction)
     
@@ -520,7 +528,12 @@ public actor HotlineClient {
     // Servers that do more than classic ones say what.
     let features = HotlineServerFeatures(rawValue: reply.getField(type: .serverFeatures)?.getUInt32() ?? 0)
 
-    return HotlineServerInfo(name: serverName, version: serverVersion, features: features)
+    return HotlineServerInfo(
+      name: serverName,
+      version: serverVersion,
+      features: features,
+      supportsFileSearch: HotlineFileSearch.negotiated(reply)
+    )
   }
 
   // MARK: - Disconnect
@@ -600,7 +613,7 @@ public actor HotlineClient {
       return
     }
 
-    if transaction.errorCode != 0 {
+    if transaction.errorCode != 0 && !self.pendingFileSearchIDs.contains(transaction.id) {
       let errorText = transaction.getField(type: .errorText)?.getString()
       continuation.resume(throwing: HotlineClientError.serverError(
         code: transaction.errorCode,
@@ -1090,6 +1103,17 @@ public actor HotlineClient {
 
   // MARK: - Files
 
+  /// Search after completing the normal login and any required agreement.
+  public func searchFiles(query: String, path: [String] = []) async throws -> (files: [HotlineFile], incomplete: Bool) {
+    guard let encoding = self.fileEncoding else { throw HotlineFileSearch.Failure.declined }
+    let request = try HotlineFileSearch.request(id: self.generateTransactionID(), query: query, path: path, encoding: encoding)
+    // Keep the full reply so search can read its failure reason from field 1073.
+    self.pendingFileSearchIDs.insert(request.id)
+    defer { self.pendingFileSearchIDs.remove(request.id) }
+    let reply = try await self.sendTransaction(request)
+    return try HotlineFileSearch.results(reply, scope: path, encoding: encoding)
+  }
+
   /// Get the file list for a directory
   ///
   /// - Parameter path: Directory path (empty for root)
@@ -1097,19 +1121,31 @@ public actor HotlineClient {
   public func getFileList(path: [String] = []) async throws -> [HotlineFile] {
     var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .getFileNameList)
     if !path.isEmpty {
-      try transaction.setFieldPath(type: .filePath, val: path)
+      try transaction.setFieldPath(type: .filePath, val: path, fileEncoding: self.fileEncoding)
     }
 
     let reply = try await self.sendTransaction(transaction)
 
+    let entries = reply.getFieldList(type: .fileNameWithInfo)
+    if self.serverInfo?.supportsFileSearch == true, self.listingEncoding == nil {
+      self.listingEncoding = HotlineFileSearch.listingEncoding(entries)
+    }
     // Without any that are cut short.
-    let files = reply.getFieldList(type: .fileNameWithInfo).compactMap { $0.getFile() }
+    let files = entries.compactMap { $0.getFile(encoding: self.fileEncoding) }
     for file in files {
       file.path = path + [file.name]
     }
     return files
   }
   
+  /// Address an existing item with the same bytes used to list it, including search hits.
+  private func fileRequest(_ type: HotlineTransactionType, name: String, path: [String]) throws -> HotlineTransaction {
+    var request = HotlineTransaction(id: self.generateTransactionID(), type: type)
+    try request.setFileName(name, encoding: self.fileEncoding)
+    try request.setFieldPath(type: .filePath, val: path, fileEncoding: self.fileEncoding)
+    return request
+  }
+
   /// Get detailed information about a file
   ///
   /// - Parameters:
@@ -1117,9 +1153,7 @@ public actor HotlineClient {
   ///   - path: Directory path containing the file
   /// - Returns: File details or nil if not found
   public func getFileInfo(name: String, path: [String]) async throws -> FileDetails? {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .getFileInfo)
-    transaction.setFieldString(type: .fileName, val: name)
-    try transaction.setFieldPath(type: .filePath, val: path)
+    let transaction = try self.fileRequest(.getFileInfo, name: name, path: path)
 
     let reply = try await sendTransaction(transaction)
 
@@ -1138,7 +1172,9 @@ public actor HotlineClient {
     let fileComment = reply.getField(type: .fileComment)?.getString() ?? ""
 
     return FileDetails(
-      name: fileName,
+      // Get Info edits must address the selected hit, even if the server
+      // spells it differently in its response.
+      name: self.fileEncoding == nil ? fileName : name,
       path: path,
       size: fileSize,
       comment: fileComment,
@@ -1157,12 +1193,10 @@ public actor HotlineClient {
   ///   - newName: Name to set the file to
   ///   - comment: Comment to set on the file
   public func setFileInfo(name: String, path: [String], newName: String? = nil, comment: String? = nil, encoding: String.Encoding = .utf8) async throws {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .setFileInfo)
-    transaction.setFieldString(type: .fileName, val: name)
-    try transaction.setFieldPath(type: .filePath, val: path)
+    var transaction = try self.fileRequest(.setFileInfo, name: name, path: path)
     
     if let newName {
-      transaction.setFieldString(type: .fileNewName, val: newName)
+      try transaction.setFileName(newName, type: .fileNewName, encoding: self.fileEncoding)
     }
     
     if let comment {
@@ -1179,9 +1213,7 @@ public actor HotlineClient {
   ///   - path: Directory path containing the item
   /// - Returns: True if deletion succeeded
   public func deleteFile(name: String, path: [String]) async throws {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .deleteFile)
-    transaction.setFieldString(type: .fileName, val: name)
-    try transaction.setFieldPath(type: .filePath, val: path)
+    let transaction = try self.fileRequest(.deleteFile, name: name, path: path)
 
     try await self.sendTransaction(transaction)
   }
@@ -1206,10 +1238,8 @@ public actor HotlineClient {
   ///   - path: Directory path it's in
   ///   - newPath: Directory path to move it into (empty for root)
   public func moveFile(name: String, path: [String], to newPath: [String]) async throws {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .moveFile)
-    transaction.setFieldString(type: .fileName, val: name)
-    try transaction.setFieldPath(type: .filePath, val: path)
-    try transaction.setFieldPath(type: .fileNewPath, val: newPath)
+    var transaction = try self.fileRequest(.moveFile, name: name, path: path)
+    try transaction.setFieldPath(type: .fileNewPath, val: newPath, fileEncoding: self.fileEncoding)
     try await self.sendTransaction(transaction)
   }
 
@@ -1975,9 +2005,7 @@ public actor HotlineClient {
   ///     sends only what's after it
   /// - Returns: Tuple of (referenceNumber, transferSize, fileSize, waitingCount) for the download
   public func downloadFile(name: String, path: [String], preview: Bool = false, dataOffset: Int = 0) async throws -> (referenceNumber: UInt32, transferSize: UInt32, fileSize: Int, waitingCount: Int)? {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .downloadFile)
-    transaction.setFieldString(type: .fileName, val: name)
-    try transaction.setFieldPath(type: .filePath, val: path)
+    var transaction = try self.fileRequest(.downloadFile, name: name, path: path)
 
     if preview {
       transaction.setFieldUInt32(type: .fileTransferOptions, val: 2)
@@ -2011,9 +2039,7 @@ public actor HotlineClient {
   ///   - path: Directory path containing the folder
   /// - Returns: Tuple of (referenceNumber, transferSize, itemCount, waitingCount) for the download
   public func downloadFolder(name: String, path: [String]) async throws -> (referenceNumber: UInt32, transferSize: UInt32, itemCount: Int, waitingCount: Int)? {
-    var transaction = HotlineTransaction(id: self.generateTransactionID(), type: .downloadFolder)
-    transaction.setFieldString(type: .fileName, val: name)
-    try transaction.setFieldPath(type: .filePath, val: path)
+    let transaction = try self.fileRequest(.downloadFolder, name: name, path: path)
 
     let reply = try await self.sendTransaction(transaction)
 
