@@ -415,20 +415,18 @@ struct FilesView: View {
       }
       #endif
 
-      let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !trimmed.isEmpty else {
-        model.cancelFileSearch()
-        return
-      }
-      searchText = trimmed
-      model.startFileSearch(query: trimmed, startPath: self.folderPath)
+      self.selection = []
+      model.startFileSearch(query: searchText, startPath: self.folderPath)
     }
     .onChange(of: searchText) { _, newValue in
-      if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      if !HotlineFileSearch.validQuery(newValue) {
         if isShowingSearchResults {
           model.cancelFileSearch()
         }
       }
+    }
+    .onChange(of: model.fileSearchResults) {
+      if model.supportsFileSearch && isShowingSearchResults { self.selection = [] }
     }
     .onChange(of: model.fileSearchQuery) { _, newValue in
       if newValue != searchText {
@@ -468,7 +466,7 @@ struct FilesView: View {
               .aspectRatio(contentMode: .fit)
               .frame(width: 16, height: 16)
           }
-          else if case .failed = model.fileSearchStatus {
+          else if model.fileSearchStatus.hasWarning {
             Image(systemName: "exclamationmark.triangle.fill")
               .resizable()
               .symbolRenderingMode(.monochrome)
@@ -1006,11 +1004,17 @@ struct FilesView: View {
 
   private var searchStatusMessage: String? {
     switch model.fileSearchStatus {
+    case .partial:
+      return "Partial results (\(model.fileSearchResults.count)). Try a narrower search."
     case .searching(let processed, _):
+      if model.supportsFileSearch { return "Searching server…" }
       let scanned = processed == 1 ? "folder" : "folders"
       return "Searched \(processed) \(scanned)..."
     case .completed(let processed):
       let count = model.fileSearchResults.count
+      if model.supportsFileSearch {
+        return count == 0 ? "No matches" : count == 1 ? "1 match" : "\(count) matches"
+      }
       let folderWord = processed == 1 ? "folder" : "folders"
       if count == 0 {
         return "No files found in \(processed) \(folderWord)"
@@ -1036,6 +1040,22 @@ struct FilesView: View {
       return "/"
     }
     return path.joined(separator: "/")
+  }
+}
+
+struct FileSearchParent: View {
+  let file: FileInfo
+
+  var body: some View {
+    if let parent = file.searchParent {
+      Text(parent.hidingOffensiveWords)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .help(parent.hidingOffensiveWords)
+        .padding(.horizontal, 4)
+    }
   }
 }
 

@@ -85,7 +85,7 @@ struct FileGridItemView: View {
       else {
         Text(self.rename?.name(of: self.file) ?? self.file.name.hidingOffensiveWords)
           .font(.subheadline)
-          .lineLimit(2)
+          .lineLimit(self.file.searchParent == nil ? 2 : 1)
           .truncationMode(.middle)
           .multilineTextAlignment(.center)
           .foregroundStyle(self.isSelected && self.emphasized ? Color.white : Color.primary)
@@ -105,6 +105,7 @@ struct FileGridItemView: View {
           .help(self.file.isIncomplete ? "Incomplete" : self.file.name.count > 10 ? self.file.name : "")
           .accessibilityValue(self.file.isIncomplete ? "Incomplete" : "")
       }
+      FileSearchParent(file: self.file)
     }
     .opacity(self.file.isUnavailable || self.file.isIncomplete ? 0.5 : 1.0)
     .frame(width: 100, height: 90, alignment: .top)

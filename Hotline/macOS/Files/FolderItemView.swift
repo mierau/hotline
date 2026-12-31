@@ -96,6 +96,7 @@ struct FolderItemView: View {
           // Where its name is, for a click on it, once it's selected, to rename it.
           .filePlace(self.file, in: self.namePlaces)
       }
+      FileSearchParent(file: self.file)
       
       if loading {
         ProgressView().controlSize(.mini).padding([.leading, .trailing], 5)

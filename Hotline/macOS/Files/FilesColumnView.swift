@@ -756,6 +756,7 @@ private struct FileColumnRow: View {
           .help(name.count > 24 ? name : "")
           .accessibilityValue(self.file.isIncomplete ? "Incomplete" : "")
       }
+      FileSearchParent(file: self.file)
 
       Spacer(minLength: 0)
 

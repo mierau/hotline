@@ -169,13 +169,15 @@ struct FileActions {
     var parents: Set<[String]> = []
     for file in Self.outermost(files) {
       do {
-        try await model.deleteFile(file.name, path: file.path)
-        parents.insert(Array(file.path.dropLast()))
+        if try await model.deleteFile(file.name, path: file.path) {
+          parents.insert(Array(file.path.dropLast()))
+        }
       }
       catch {
         print("Error deleting file: \(error)")
       }
     }
+    if !parents.isEmpty { model.refreshServerSearch() }
     for parent in parents {
       let _ = try? await model.getFileList(path: parent)
     }

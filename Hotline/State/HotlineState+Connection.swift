@@ -142,6 +142,7 @@ extension HotlineState {
       if let serverInfo = await client.server {
         self.serverVersion = serverInfo.version
         self.serverFeatures = serverInfo.features
+        self.supportsFileSearch = serverInfo.supportsFileSearch
         if let name = serverInfo.name {
           self.serverName = name
         }
@@ -570,6 +571,7 @@ extension HotlineState {
     self.status = .disconnected
     self.serverVersion = 123
     self.serverFeatures = []
+    self.supportsFileSearch = false
     self.serverName = nil
     self.access = nil
     self.agreed = false

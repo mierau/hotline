@@ -77,6 +77,11 @@ extension HotlineState {
       newFiles = Self.merged(newFiles, into: parentFile?.children)
       parentFile?.children = newFiles
       parentFile?.loaded = true
+      // Expanded search hits live outside the browser tree.
+      if let hit = self.fileSearchResults.first(where: { $0.searchParent != nil && $0.path == path }) {
+        hit.children = newFiles
+        hit.loaded = true
+      }
     }
 
     // Cache the result
@@ -146,6 +151,7 @@ extension HotlineState {
     do {
       try await client.setFileInfo(name: fileName, path: filePath, newName: fileNewName, comment: comment)
       self.invalidateFileListCache(for: filePath, includingAncestors: true)
+      if fileNewName != nil, self.client === client { self.refreshServerSearch() }
       return true
     }
     catch let error as HotlineClientError {
@@ -164,6 +170,7 @@ extension HotlineState {
     do {
       try await client.newFolder(name: name, path: parentPath)
       self.invalidateFileListCache(for: parentPath, includingAncestors: true)
+      if self.client === client { self.refreshServerSearch() }
       return true
     }
     catch let error as HotlineClientError {
@@ -1124,6 +1131,7 @@ extension HotlineState {
     if let failure {
       self.displayError(failure, message: (failure as? HotlineClientError)?.userMessage)
     }
+    if !changed.isEmpty, self.client === client { self.refreshServerSearch() }
     for path in changed.union(changed.filter { !$0.isEmpty }.map { Array($0.dropLast()) }) {
       self.invalidateFileListCache(for: path)
       let _ = try? await self.getFileList(path: path)
@@ -1379,23 +1387,28 @@ extension HotlineState {
 
   @MainActor
   func startFileSearch(query: String, startPath: [String] = []) {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
+    let text = self.supportsFileSearch ? query : query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard HotlineFileSearch.validQuery(text) else {
       self.cancelFileSearch()
       return
     }
 
     self.fileSearchSession?.cancel()
     self.resetFileSearchState()
-    self.fileSearchQuery = trimmed
+    self.fileSearchQuery = text
     self.fileSearchStatus = .searching(processed: 0, pending: 0)
     self.fileSearchScannedFolders = 0
-    self.fileSearchCurrentPath = []
+    self.fileSearchCurrentPath = self.supportsFileSearch ? nil : []
 
-    let session = HotlineStateFileSearchSession(hotlineState: self, query: trimmed, config: self.fileSearchConfig, startPath: startPath)
+    let session = HotlineStateFileSearchSession(hotlineState: self, query: text, config: self.fileSearchConfig, startPath: startPath)
     self.fileSearchSession = session
 
     Task { await session.start() }
+  }
+
+  func refreshServerSearch() {
+    guard self.supportsFileSearch, let session = self.fileSearchSession else { return }
+    self.startFileSearch(query: self.fileSearchQuery, startPath: session.startPath)
   }
 
   @MainActor
@@ -1674,7 +1687,7 @@ final class HotlineStateFileSearchSession {
   private weak var hotlineState: HotlineState?
   private let queryTokens: [String]
   private let config: FileSearchConfig
-  private let startPath: [String]
+  fileprivate let startPath: [String]
 
   private var queue: [FolderTask] = []
   private var visited: Set<String> = []
@@ -1698,6 +1711,25 @@ final class HotlineStateFileSearchSession {
     }
 
     await Task.yield()
+    guard !self.isCancelled, hotlineState.fileSearchSession === self else { return }
+
+    if hotlineState.supportsFileSearch {
+      // The server owns matching and scope. Never fall back to walking the tree
+      // after a refusal, a timeout or an incomplete answer.
+      do {
+        guard let client = hotlineState.client else { throw HotlineClientError.notConnected }
+        let answer = try await client.searchFiles(query: hotlineState.fileSearchQuery, path: self.startPath)
+        guard hotlineState.fileSearchSession === self, hotlineState.client === client else { return }
+        hotlineState.fileSearchResults = answer.files.map { FileInfo(hotlineFile: $0, searchResult: true) }
+        hotlineState.fileSearchStatus = answer.incomplete ? .partial : .completed(processed: 0)
+      } catch {
+        guard hotlineState.fileSearchSession === self else { return }
+        hotlineState.fileSearchResults = []
+        hotlineState.fileSearchStatus = .failed((error as? HotlineClientError)?.userMessage ?? error.localizedDescription)
+        hotlineState.fileSearchSession = nil
+      }
+      return
+    }
 
     if !self.startPath.isEmpty {
       hotlineState.searchSession(self, didFocusOn: self.startPath)
